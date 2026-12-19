@@ -2,9 +2,9 @@
 // Both get the same mesh, matrices, light and shader math (OpenGL 3.3 core through EGL, no window needed),
 // the same buffers (8 bit color, 32 bit float depth) and the same textures with the same mip levels.
 //
-//   compare_llvmpipe bench <openrast|llvmpipe> <model.obj> <width> <height> [options]
+//   compare_llvmpipe bench <openrast|llvmpipe> <model> <width> <height> [options]
 //       renders the frames of one camera turn like -bench and prints one line of frame time stats
-//   compare_llvmpipe check <model.obj> <width> <height> [options]
+//   compare_llvmpipe check <model> <width> <height> [options]
 //       renders one frame with both and fails when the images differ more than rounding and edge pixels can explain
 //
 //   options: -frames <n> (100)  -threads <n> (0 = one per cpu core)  -shade <smooth|normals>  -zoom <f> (1, < 1 is closer)
@@ -546,8 +546,8 @@ int run_check(application_t *state, const options_t &options) {
 
 void usage() {
     fprintf(stderr,
-            "usage: compare_llvmpipe bench <openrast|llvmpipe> <model.obj> <width> <height> [options]\n"
-            "       compare_llvmpipe check <model.obj> <width> <height> [options]\n"
+            "usage: compare_llvmpipe bench <openrast|llvmpipe> <model> <width> <height> [options]\n"
+            "       compare_llvmpipe check <model> <width> <height> [options]\n"
             "options: -frames <n> (100)  -threads <n> (0 = one per cpu core)  -shade <smooth|normals>\n"
             "         -zoom <f> (1, smaller is closer)  -ppm <prefix>\n");
 }
@@ -597,7 +597,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    const int at = bench ? 3 : 2; // where <model.obj> is
+    const int at = bench ? 3 : 2; // where <model> is
     options_t options;
     options.model = argv[at];
     options.width = strtoull(argv[at + 1], nullptr, 10);
@@ -609,7 +609,7 @@ int main(int argc, char **argv) {
     }
 
     application_t state{};
-    state.obj_file_path = options.model;
+    state.model_path = options.model;
     state.width = options.width;
     state.height = options.height;
     state.settings.shade = options.shade;
