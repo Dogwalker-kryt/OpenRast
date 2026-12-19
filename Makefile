@@ -39,8 +39,10 @@ MODEL  ?= $(MODELS_DIR)/knot_100k.obj
 FRAMES ?= 200
 SIZE_ARGS = $(if $(W),-w $(W)) $(if $(H),-h $(H))
 
-# float-cast-overflow is not part of gcc's undefined, nan or huge floats converted to integers are undefined too
-ASAN_FLAGS := -fsanitize=address,undefined,float-cast-overflow -fno-omit-frame-pointer -g
+# float-cast-overflow is not part of gcc's undefined, nan or huge floats converted to integers are undefined too.
+# -g1 has the line numbers the sanitizers' backtraces need, and no local variables: with -g, tracking them through
+# the big pixel loops makes gcc take three times as long
+ASAN_FLAGS := -fsanitize=address,undefined,float-cast-overflow -fno-omit-frame-pointer -g1
 
 .PHONY: all build clean rebuild gtk bench test asan fuzz compare docs media release models help
 
