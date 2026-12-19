@@ -22,6 +22,7 @@ The C++ names are in namespace `openrast`, which the tables and the text here le
 | Lights | `lighting_t`, `directional_light_t`, `lighting_preset()` in `render/lighting.hpp`, `render_settings_t::lighting` |
 | Shadows | `shadow_map_t`, `shadow_map_aim()` in `render/shadow_map.hpp`, `renderer_t::render_shadow_map()` |
 | Normal maps | `material_t::normal_image`, `normal_map_from_heights()`, `normal_map_from_normals()` in `render/normal_map.hpp`, `mesh_t::tangents`, `render_settings_t::normal_maps` |
+| Cutouts | `material_t::alpha_cutoff`, `texture_t::alpha_cutoff`, `texture_keep_coverage()`, `mesh_t::has_cutouts()`, `alpha8_t` from the samplers in `render/texture_sample.hpp` |
 | Shading | The shaders in `render/shading.hpp` |
 | Textures | `texture_t`, `texture_build()` in `render/texture.hpp`, the samplers in `render/texture_sample.hpp` |
 | Decode images | `image_load()`, `image_decode()` and `image_t` in `image/image.hpp` |
@@ -131,6 +132,32 @@ openrast::mesh_build(&model, &library, openrast::MESH_DEFAULT_CREASE_ANGLE, &mes
 
 A normal map image (`normal_map_from_normals()`) has to follow OpenGL's convention: green points up in the image,
 toward where v of the OBJ file grows. Maps made for DirectX have green the other way.
+
+## Cutouts
+
+A cutout material has holes where the alpha of its texture is below `material_t::alpha_cutoff`, from 0 to 1 (0, the
+default, ignores the alpha). `materials_load()` makes one of every material with `map_d`, and the glTF loader of every
+material with `alphaMode` `MASK`, both with the cutoff 0.5 unless the file says otherwise. For a library of your own,
+put the alpha into the texture's image and set the cutoff before `mesh_build()`:
+
+```cpp
+openrast::image_t leaves; // a png with an alpha channel
+std::string error;
+if (openrast::image_load("leaves.png", &leaves, &error)) {
+    library.images.push_back(leaves);
+    library.image_paths.push_back("leaves.png");
+    library.materials[0].image = static_cast<int>(library.images.size()) - 1;
+    library.materials[0].alpha_cutoff = 0.5f;
+}
+openrast::mesh_build(&model, &library, openrast::MESH_DEFAULT_CREASE_ANGLE, &mesh);
+```
+
+The cutoff goes into the mesh's texture (`texture_t::alpha_cutoff`); an image that materials use with different
+cutoffs gets a texture for each, and `texture_keep_coverage()` makes its smaller mip levels as solid as the full size
+one, so thin things don't vanish in the distance (call it yourself for a `texture_t` you build and give a cutoff). The renderer leaves out a pixel where the texture, filtered like its color, is more
+see-through than the cutoff, before it writes the depth, so the order of the triangles doesn't matter.
+`render_shadow_map()` cuts the same holes into the shadow map, and the normals view shows them too. Each pixel is in
+or out as a whole: with MSAA the test is made once per pixel, and nothing is blended.
 
 ## Conventions
 

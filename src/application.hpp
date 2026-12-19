@@ -215,10 +215,15 @@ inline bool load_model(application_t *state) {
         log_info("              " ANSI_BOLD "%zu" ANSI_RESET ANSI_GRAY " materials · " ANSI_RESET ANSI_BOLD "%zu" ANSI_RESET
                  ANSI_GRAY " textures%s · %s" ANSI_RESET,
                  material_count, library.images.size(), mesh.textured() ? "" : " (none used)", loaded);
+        // the images of cutout materials
+        std::vector<bool> cutout(library.images.size(), false);
+        for (const material_t &m : library.materials) {
+            if (m.image >= 0 && static_cast<size_t>(m.image) < cutout.size() && m.alpha_cutoff > 0.0f) cutout[static_cast<size_t>(m.image)] = true;
+        }
         for (size_t i = 0; i < library.images.size(); ++i) {
-            log_info("              " ANSI_GRAY "texture " ANSI_RESET "%s" ANSI_GRAY " · %u × %u · %d mip levels" ANSI_RESET,
+            log_info("              " ANSI_GRAY "texture " ANSI_RESET "%s" ANSI_GRAY " · %u × %u · %d mip levels%s" ANSI_RESET,
                      library.image_paths[i].c_str(), library.images[i].width, library.images[i].height,
-                     mesh.textured() ? mesh.textures[i + 1].levels : 0);
+                     mesh.textured() ? mesh.textures[i + 1].levels : 0, cutout[i] ? " · cutout" : "");
         }
     }
     for (const std::string &warning : warnings) log_warn("%s", warning.c_str());

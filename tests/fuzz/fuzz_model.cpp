@@ -1,6 +1,7 @@
 /**
  * libFuzzer target: a flag byte, obj text, a NUL byte, mtl text. The model goes through mesh_build() and gets
  * rendered by fuzz_render(), the flags pick the shading, culling, filter, camera, lights and shadows. Bump maps of the mtl text become normal maps made from the checkerboard, as heights or as normals.
+ * map_d makes a cutout of a checkerboard with see-through texels, the x of its -s is the alpha cutoff.
  * Build and run with `make fuzz`, see the README.
  */
 #include "../../src/render/material.hpp"
@@ -51,6 +52,11 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     library.images.push_back(normal_map_from_normals(checker, multiplier));
     library.image_paths.push_back("checker heights");
     library.image_paths.push_back("checker normals");
+    // and with an alpha from 0 to 255, for cutouts
+    image_t holes = checker;
+    for (uint32_t i = 0; i < 12; ++i) holes.pixels[i] = (holes.pixels[i] & 0x00FFFFFFu) | ((i * 23u) << 24);
+    library.images.push_back(holes);
+    library.image_paths.push_back("checker with holes");
     for (size_t i = 0; i < model.material_name_count; ++i) {
         material_t m;
         if (!parsed_mtl.empty()) {
@@ -60,6 +66,10 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             m.uv_offset = p.uv_offset;
             if (!p.diffuse_map.empty()) m.image = 0;
             if (!p.bump_map.empty()) m.normal_image = p.bump_is_normal_map ? 2 : 1;
+            if (!p.alpha_map.empty()) {
+                m.image = 3;
+                m.alpha_cutoff = p.alpha_uv_scale.x;
+            }
         }
         library.materials.push_back(m);
     }

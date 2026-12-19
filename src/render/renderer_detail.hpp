@@ -310,6 +310,8 @@ struct textured_flat_policy_t {
 
         shader_t s;
         s.texture = &frame.mesh->textures[frame.mesh->triangle_textures[triangle]];
+        s.cutout = s.texture->alpha_cutoff > 0.0f;
+        s.cutoff = _mm256_set1_ps(s.texture->alpha_cutoff * 255.0f);
         s.light = nullptr;
         s.lit[0] = _mm256_set1_ps(lit.x);
         s.lit[1] = _mm256_set1_ps(lit.y);
@@ -378,6 +380,8 @@ struct textured_smooth_policy_t {
     __always_inline shader_t shader(const frame_t &frame, const size_t triangle, [[maybe_unused]] const float facing) const {
         shader_t s;
         s.texture = &frame.mesh->textures[frame.mesh->triangle_textures[triangle]];
+        s.cutout = s.texture->alpha_cutoff > 0.0f;
+        s.cutoff = _mm256_set1_ps(s.texture->alpha_cutoff * 255.0f);
         s.normal_map = nullptr;
         s.bitangent_sign = _mm256_setzero_ps();
         if constexpr (NormalMap) {
@@ -413,6 +417,44 @@ struct depth_policy_t {
     __always_inline depth_only_shader_t shader(const frame_t &, size_t, float) const { return {}; }
 };
 
+/**
+ * @brief only the depth, for shadow maps of a mesh with cutout textures: the holes in them let the light through
+ */
+struct depth_cutout_shader_t {
+    static constexpr bool DEPTH_ONLY = true;
+    static constexpr bool CUTOUT = true;
+    static constexpr int VARYINGS = 2; // u v
+    static constexpr int DERIVATIVE_FIRST = 0;
+    static constexpr int DERIVATIVES = 2;
+
+    const texture_t *texture;
+    bool cutout;
+    __m256 cutoff;
+
+    __always_inline __m256i cover(const __m256 *var, const __m256 *ddx, const __m256 *ddy) const {
+        return alpha_cover(*texture, var[0], var[1], ddx, ddy, FILTER_TRILINEAR, cutoff);
+    }
+    __always_inline __m256i shade(const __m256 *, const __m256 *, const __m256 *) const { return _mm256_setzero_si256(); }
+};
+
+struct depth_cutout_policy_t {
+    static constexpr int N = depth_cutout_shader_t::VARYINGS;
+
+    __always_inline void load(const frame_t &frame, const uint32_t vertex, float, float *out) const {
+        const vec2f_t uv = frame.mesh->uvs[vertex];
+        out[0] = uv.x;
+        out[1] = uv.y;
+    }
+    __always_inline void copy(const float *var, float, float *out) const {
+        out[0] = var[0];
+        out[1] = var[1];
+    }
+    __always_inline depth_cutout_shader_t shader(const frame_t &frame, const size_t triangle, float) const {
+        const texture_t &texture = frame.mesh->textures[frame.mesh->triangle_textures[triangle]];
+        return {&texture, texture.alpha_cutoff > 0.0f, _mm256_set1_ps(texture.alpha_cutoff * 255.0f)};
+    }
+};
+
 struct normals_policy_t {
     static constexpr int N = normal_shader_t::VARYINGS;
     normal_shader_t normal_shader;
@@ -431,6 +473,54 @@ struct normals_policy_t {
     }
 
     __always_inline const normal_shader_t &shader(const frame_t &, size_t, float) const { return normal_shader; }
+};
+
+/**
+ * @brief the normals of a mesh with cutout textures: their holes stay holes
+ */
+struct normal_cutout_shader_t {
+    static constexpr bool CUTOUT = true;
+    static constexpr int VARYINGS = 5; // normal xyz, u v
+    static constexpr int DERIVATIVE_FIRST = 3;
+    static constexpr int DERIVATIVES = 2;
+
+    const texture_t *texture;
+    bool cutout;
+    __m256 cutoff;
+    texture_filter_t filter;
+
+    __always_inline __m256i cover(const __m256 *var, const __m256 *ddx, const __m256 *ddy) const {
+        return alpha_cover(*texture, var[3], var[4], ddx, ddy, filter, cutoff);
+    }
+    __always_inline __m256i shade(const __m256 *var, const __m256 *, const __m256 *) const { return normal_shader_t{}.shade(var); }
+};
+
+struct normals_cutout_policy_t {
+    static constexpr int N = normal_cutout_shader_t::VARYINGS;
+    texture_filter_t filter;
+
+    __always_inline void load(const frame_t &frame, const uint32_t vertex, const float facing, float *out) const {
+        const vec3f_t n = frame.scratch->normals[vertex];
+        const vec2f_t uv = frame.mesh->uvs[vertex];
+        out[0] = n.x * facing;
+        out[1] = n.y * facing;
+        out[2] = n.z * facing;
+        out[3] = uv.x;
+        out[4] = uv.y;
+    }
+
+    __always_inline void copy(const float *var, const float facing, float *out) const {
+        out[0] = var[0] * facing;
+        out[1] = var[1] * facing;
+        out[2] = var[2] * facing;
+        out[3] = var[3];
+        out[4] = var[4];
+    }
+
+    __always_inline normal_cutout_shader_t shader(const frame_t &frame, const size_t triangle, float) const {
+        const texture_t &texture = frame.mesh->textures[frame.mesh->triangle_textures[triangle]];
+        return {&texture, texture.alpha_cutoff > 0.0f, _mm256_set1_ps(texture.alpha_cutoff * 255.0f), filter};
+    }
 };
 
 template <int N>

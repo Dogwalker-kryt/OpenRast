@@ -108,6 +108,7 @@ struct uv_transform_t {
 struct material_uv_t {
     int set = 0;
     uv_transform_t transform;
+    bool hidden = false; // a cutout that is see-through everywhere: its primitives are left out
 };
 
 // the texture coordinate sets a material can name, TEXCOORD_0 to TEXCOORD_7
@@ -702,6 +703,7 @@ struct reader_t {
             warn(name + " names a material that doesn't exist, it gets the default one");
         }
         const material_uv_t uv = material < material_uvs.size() ? material_uvs[material] : material_uv_t{};
+        if (uv.hidden) return true;
         const std::string texcoord_name = "TEXCOORD_" + std::to_string(uv.set);
 
         accessor_t accessor;
@@ -1023,7 +1025,7 @@ struct reader_t {
             const bool diffuse = glossy.is_object() && pbr["baseColorFactor"].is_null() && pbr["baseColorTexture"].is_null();
             const json_t &factor_json = diffuse ? glossy["diffuseFactor"] : pbr["baseColorFactor"];
             const json_t &texture_json = diffuse ? glossy["diffuseTexture"] : pbr["baseColorTexture"];
-            double factor[4];
+            double factor[4] = {1.0, 1.0, 1.0, 1.0};
             if (get_numbers(factor_json, 4, factor)) {
                 material.diffuse = {linear_to_srgb(factor[0]), linear_to_srgb(factor[1]), linear_to_srgb(factor[2])};
             }
@@ -1046,6 +1048,24 @@ struct reader_t {
                     warn(label + " has another KHR_texture_transform on its normal map than on its texture, it uses the texture's");
                 }
             }
+
+            // a cutout: solid where the alpha of the factor times the texture is at least alphaCutoff. the
+            // factor moves into the cutoff the texture's alpha gets, without a texture it decides alone
+            const json_t &mode = json["alphaMode"];
+            if (mode.is_string() && mode.string == "MASK") {
+                const double cutoff = json["alphaCutoff"].number_or(0.5);
+                const double alpha = std::max(0.0, std::min(factor[3], 1.0));
+                if (!(cutoff >= 0.0) || !std::isfinite(cutoff)) {
+                    warn(label + " has a bad alphaCutoff, it is drawn solid");
+                } else if (alpha < cutoff) {
+                    uv.hidden = true;
+                } else if (material.image >= 0 && cutoff > 0.0) {
+                    material.alpha_cutoff = static_cast<float>(cutoff / alpha);
+                }
+            } else if (mode.is_string() && mode.string == "BLEND") {
+                warn(label + " is see-through (alphaMode BLEND), OpenRast draws it solid");
+            }
+
             // the texture coordinates carry the transform, see add_primitive()
             library->materials.push_back(material);
             material_uvs.push_back(uv);

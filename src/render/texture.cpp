@@ -5,6 +5,8 @@
 
 #include "texture.hpp"
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
 
 namespace openrast {
 
@@ -138,6 +140,51 @@ texture_t texture_build(const image_t &image) {
     }
 
     return texture;
+}
+
+void texture_keep_coverage(texture_t *texture) {
+    // a texel is solid where its alpha (a whole number) reaches k. the same float product as the shaders compare with
+    const double cutoff = static_cast<double>(texture->alpha_cutoff * 255.0f);
+    if (!(cutoff > 0.0) || cutoff > 255.0 || texture->levels < 2) return;
+    const int k = static_cast<int>(std::ceil(cutoff));
+
+    const auto level_texels = [texture](const int level) {
+        return static_cast<size_t>(texture->level_width[level]) * static_cast<size_t>(texture->level_height[level]);
+    };
+    const uint32_t *level0 = texture->texels.data();
+    size_t solid = 0;
+    for (size_t i = 0; i < level_texels(0); ++i) solid += (level0[i] >> 24) >= static_cast<uint32_t>(k);
+    const double coverage = static_cast<double>(solid) / static_cast<double>(level_texels(0));
+
+    for (int level = 1; level < texture->levels; ++level) {
+        uint32_t *texels = &texture->texels[static_cast<size_t>(texture->level_offset[level])];
+        const size_t n = level_texels(level);
+        // at_least[t]: the texels with alpha >= t
+        size_t at_least[257] = {};
+        for (size_t i = 0; i < n; ++i) ++at_least[texels[i] >> 24];
+        for (int t = 255; t >= 0; --t) at_least[t] += at_least[t + 1];
+
+        // the threshold t whose texels come closest to the coverage of level 0, the nearest one to k of those
+        const double wanted = coverage * static_cast<double>(n);
+        int best = k;
+        double best_error = std::fabs(static_cast<double>(at_least[k]) - wanted);
+        for (int t = 1; t <= 256; ++t) {
+            const double error = std::fabs(static_cast<double>(at_least[t]) - wanted);
+            if (error < best_error || (error == best_error && std::abs(t - k) < std::abs(best - k))) {
+                best = t;
+                best_error = error;
+            }
+        }
+        if (best == k) continue;
+
+        // alpha times scale, rounded: from best up it comes out at least k, below it less than k. at 256 even an
+        // alpha of 255 has to stay below k
+        const double scale = best == 256 ? (k - 1) / 255.0 : (k - 0.5) / (best - 0.5);
+        for (size_t i = 0; i < n; ++i) {
+            const uint32_t alpha = static_cast<uint32_t>(std::min(std::lround((texels[i] >> 24) * scale), 255L));
+            texels[i] = (texels[i] & 0x00FFFFFFu) | (alpha << 24);
+        }
+    }
 }
 
 texture_t texture_white() {

@@ -19,6 +19,14 @@ struct texel8_t {
     __m256 r, g, b;
 };
 
+/**
+ * @brief the alpha of 8 texels, as floats from 0 (transparent) to 255. the samplers give it instead of texel8_t
+ *        when asked for it: texture_sample_bilinear<alpha8_t>(...)
+ */
+struct alpha8_t {
+    __m256 a;
+};
+
 namespace texture_detail {
 
 /**
@@ -34,13 +42,25 @@ __always_inline __m256i clamp_index(const __m256i v, const __m256i max) {
     return _mm256_min_epi32(_mm256_max_epi32(v, _mm256_setzero_si256()), max);
 }
 
-__always_inline texel8_t unpack(const __m256i t) {
+// the channels of 8 packed ARGB texels, the color or the alpha
+__always_inline void unpack(const __m256i t, texel8_t *out) {
     const __m256i mask = _mm256_set1_epi32(0xFF);
-    return {
+    *out = {
         _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32(t, 16), mask)),
         _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32(t, 8), mask)),
         _mm256_cvtepi32_ps(_mm256_and_si256(t, mask))
     };
+}
+
+__always_inline void unpack(const __m256i t, alpha8_t *out) {
+    *out = {_mm256_cvtepi32_ps(_mm256_srli_epi32(t, 24))};
+}
+
+template <typename Texel>
+__always_inline Texel unpack(const __m256i t) {
+    Texel out;
+    unpack(t, &out);
+    return out;
 }
 
 __always_inline texel8_t lerp(const texel8_t &a, const texel8_t &b, const __m256 f) {
@@ -49,6 +69,29 @@ __always_inline texel8_t lerp(const texel8_t &a, const texel8_t &b, const __m256
         _mm256_fmadd_ps(_mm256_sub_ps(b.g, a.g), f, a.g),
         _mm256_fmadd_ps(_mm256_sub_ps(b.b, a.b), f, a.b)
     };
+}
+
+__always_inline alpha8_t lerp(const alpha8_t &a, const alpha8_t &b, const __m256 f) {
+    return {_mm256_fmadd_ps(_mm256_sub_ps(b.a, a.a), f, a.a)};
+}
+
+// sum + s * weight, channel by channel
+__always_inline void add_weighted(texel8_t *sum, const texel8_t &s, const __m256 weight) {
+    sum->r = _mm256_fmadd_ps(s.r, weight, sum->r);
+    sum->g = _mm256_fmadd_ps(s.g, weight, sum->g);
+    sum->b = _mm256_fmadd_ps(s.b, weight, sum->b);
+}
+
+__always_inline void add_weighted(alpha8_t *sum, const alpha8_t &s, const __m256 weight) {
+    sum->a = _mm256_fmadd_ps(s.a, weight, sum->a);
+}
+
+__always_inline void set_zero(texel8_t *t) {
+    t->r = t->g = t->b = _mm256_setzero_ps();
+}
+
+__always_inline void set_zero(alpha8_t *t) {
+    t->a = _mm256_setzero_ps();
 }
 
 __always_inline __m256i gather(const texture_t &t, const __m256i index) {
@@ -67,8 +110,10 @@ __always_inline __m256 texture_wrap(const __m256 u) {
 
 /**
  * @param u, v from texture_wrap()
+ * @tparam Texel texel8_t for the color, alpha8_t for the alpha
  */
-__always_inline texel8_t texture_sample_nearest(const texture_t &t, const __m256 u, const __m256 v) {
+template <typename Texel = texel8_t>
+__always_inline Texel texture_sample_nearest(const texture_t &t, const __m256 u, const __m256 v) {
     using namespace texture_detail;
     const __m256i w = _mm256_set1_epi32(t.level_width[0]);
     const __m256i h = _mm256_set1_epi32(t.level_height[0]);
@@ -77,7 +122,7 @@ __always_inline texel8_t texture_sample_nearest(const texture_t &t, const __m256
     // u = 1 can come out of the wrap, the clamp keeps it on the last texel
     const __m256i x = clamp_index(_mm256_cvttps_epi32(_mm256_mul_ps(u, _mm256_cvtepi32_ps(w))), _mm256_sub_epi32(w, one));
     const __m256i y = clamp_index(_mm256_cvttps_epi32(_mm256_mul_ps(v, _mm256_cvtepi32_ps(h))), _mm256_sub_epi32(h, one));
-    return unpack(gather(t, _mm256_add_epi32(_mm256_mullo_epi32(y, w), x)));
+    return unpack<Texel>(gather(t, _mm256_add_epi32(_mm256_mullo_epi32(y, w), x)));
 }
 
 /**
@@ -85,7 +130,8 @@ __always_inline texel8_t texture_sample_nearest(const texture_t &t, const __m256
  * @param u, v from texture_wrap()
  * @param level per lane, in [0, t.levels)
  */
-__always_inline texel8_t texture_sample_bilinear(const texture_t &t, const __m256 u, const __m256 v, const __m256i level) {
+template <typename Texel = texel8_t>
+__always_inline Texel texture_sample_bilinear(const texture_t &t, const __m256 u, const __m256 v, const __m256i level) {
     using namespace texture_detail;
     const __m256i w = lookup_level(t.level_width, level);
     const __m256i h = lookup_level(t.level_height, level);
@@ -122,10 +168,10 @@ __always_inline texel8_t texture_sample_bilinear(const texture_t &t, const __m25
 
     const __m256i row0 = _mm256_add_epi32(offset, _mm256_mullo_epi32(y0, w));
     const __m256i row1 = _mm256_add_epi32(offset, _mm256_mullo_epi32(y1, w));
-    const texel8_t t00 = unpack(gather(t, _mm256_add_epi32(row0, x0)));
-    const texel8_t t10 = unpack(gather(t, _mm256_add_epi32(row0, x1)));
-    const texel8_t t01 = unpack(gather(t, _mm256_add_epi32(row1, x0)));
-    const texel8_t t11 = unpack(gather(t, _mm256_add_epi32(row1, x1)));
+    const Texel t00 = unpack<Texel>(gather(t, _mm256_add_epi32(row0, x0)));
+    const Texel t10 = unpack<Texel>(gather(t, _mm256_add_epi32(row0, x1)));
+    const Texel t01 = unpack<Texel>(gather(t, _mm256_add_epi32(row1, x0)));
+    const Texel t11 = unpack<Texel>(gather(t, _mm256_add_epi32(row1, x1)));
 
     return lerp(lerp(t00, t10, fx), lerp(t01, t11, fx), fy);
 }
@@ -169,18 +215,19 @@ __always_inline __m256 texture_lod(const texture_t &t, const __m256 dudx, const 
  * @brief bilinear in the two levels around lod, blended by its fraction. below 0 the texture is magnified
  *        and only level 0 is used
  */
-__always_inline texel8_t texture_sample_trilinear(const texture_t &t, const __m256 u, const __m256 v, __m256 lod) {
+template <typename Texel = texel8_t>
+__always_inline Texel texture_sample_trilinear(const texture_t &t, const __m256 u, const __m256 v, __m256 lod) {
     // max returns its second operand for nan, so a nan lod becomes 0
     lod = _mm256_min_ps(_mm256_max_ps(lod, _mm256_setzero_ps()), _mm256_set1_ps(static_cast<float>(t.levels - 1)));
     const __m256 level_floor = _mm256_floor_ps(lod);
     const __m256 fraction = _mm256_sub_ps(lod, level_floor);
     const __m256i level0 = _mm256_cvttps_epi32(level_floor);
 
-    const texel8_t near = texture_sample_bilinear(t, u, v, level0);
+    const Texel near = texture_sample_bilinear<Texel>(t, u, v, level0);
     if (_mm256_movemask_ps(_mm256_cmp_ps(fraction, _mm256_setzero_ps(), _CMP_GT_OQ)) == 0) return near;
 
     const __m256i level1 = _mm256_min_epi32(_mm256_add_epi32(level0, _mm256_set1_epi32(1)), _mm256_set1_epi32(t.levels - 1));
-    return texture_detail::lerp(near, texture_sample_bilinear(t, u, v, level1), fraction);
+    return texture_detail::lerp(near, texture_sample_bilinear<Texel>(t, u, v, level1), fraction);
 }
 
 /**
@@ -237,28 +284,28 @@ __always_inline anisotropy8_t texture_anisotropy(const texture_t &t, const __m25
  * @param u, v from texture_wrap()
  * @param dudx etc how much u and v change from one pixel to the next
  */
-__always_inline texel8_t texture_sample_anisotropic(const texture_t &t, const __m256 u, const __m256 v, const __m256 dudx, const __m256 dvdx,
-                                                    const __m256 dudy, const __m256 dvdy) {
+template <typename Texel = texel8_t>
+__always_inline Texel texture_sample_anisotropic(const texture_t &t, const __m256 u, const __m256 v, const __m256 dudx, const __m256 dvdx,
+                                                 const __m256 dudy, const __m256 dvdy) {
     const anisotropy8_t a = texture_anisotropy(t, dudx, dvdx, dudy, dvdy);
     __m256 most = _mm256_max_ps(a.count, _mm256_permute2f128_ps(a.count, a.count, 1));
     most = _mm256_max_ps(most, _mm256_shuffle_ps(most, most, _MM_SHUFFLE(1, 0, 3, 2)));
     most = _mm256_max_ps(most, _mm256_shuffle_ps(most, most, _MM_SHUFFLE(2, 3, 0, 1)));
     const int samples = static_cast<int>(_mm256_cvtss_f32(most));
-    if (samples <= 1) return texture_sample_trilinear(t, u, v, a.lod);
+    if (samples <= 1) return texture_sample_trilinear<Texel>(t, u, v, a.lod);
 
     // lanes with fewer samples than the others give the extra ones no weight
     const __m256 weight = _mm256_div_ps(_mm256_set1_ps(1.0f), a.count);
     const __m256 half = _mm256_set1_ps(0.5f);
-    texel8_t sum = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+    Texel sum;
+    texture_detail::set_zero(&sum);
     for (int i = 0; i < samples; ++i) {
         const __m256 index = _mm256_set1_ps(static_cast<float>(i));
         const __m256 offset = _mm256_fmsub_ps(_mm256_add_ps(index, half), weight, half); // from -1/2 to 1/2
         const __m256 lane_weight = _mm256_and_ps(weight, _mm256_cmp_ps(index, a.count, _CMP_LT_OQ));
-        const texel8_t s = texture_sample_trilinear(t, texture_wrap(_mm256_fmadd_ps(offset, a.axis_u, u)),
-                                                    texture_wrap(_mm256_fmadd_ps(offset, a.axis_v, v)), a.lod);
-        sum.r = _mm256_fmadd_ps(s.r, lane_weight, sum.r);
-        sum.g = _mm256_fmadd_ps(s.g, lane_weight, sum.g);
-        sum.b = _mm256_fmadd_ps(s.b, lane_weight, sum.b);
+        const Texel s = texture_sample_trilinear<Texel>(t, texture_wrap(_mm256_fmadd_ps(offset, a.axis_u, u)),
+                                                        texture_wrap(_mm256_fmadd_ps(offset, a.axis_v, v)), a.lod);
+        texture_detail::add_weighted(&sum, s, lane_weight);
     }
     return sum;
 }

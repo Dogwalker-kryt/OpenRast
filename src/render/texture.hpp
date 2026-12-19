@@ -40,13 +40,28 @@ struct texture_t {
     alignas(32) int32_t level_offset[TEXTURE_MAX_LEVELS] = {};
     alignas(32) int32_t level_width[TEXTURE_MAX_LEVELS] = {};
     alignas(32) int32_t level_height[TEXTURE_MAX_LEVELS] = {};
+
+    // a cutout texture: where its alpha, filtered like the color, is less than this (from 0 to 1) the surface is
+    // left out, as if it had a hole there. 0 for a texture whose alpha doesn't matter. set it before
+    // texture_keep_coverage()
+    float alpha_cutoff = 0.0f;
 };
 
 /**
  * @brief copies the image and builds the mip levels with a 2 x 2 box filter
- * @note odd sizes round down, the last row or column of such a level only gets averaged with its neighbour
+ * @note odd sizes round down, a texel of such a level averages the area of the bigger level it covers (up to
+ *       3 x 3 texels, weighted by how much of each), so no row or column is left out
  */
 texture_t texture_build(const image_t &image);
+
+/**
+ * @brief for a cutout texture: scales the alpha of each smaller mip level so that about as much of it is solid
+ *        (alpha at or above alpha_cutoff) as of level 0. averaging alone thins the alpha out, so thin leaves and
+ *        fences would fade away in the distance, where the samplers take the smaller levels
+ * @note mesh_build() does this for the textures of cutout materials. nothing changes without an alpha_cutoff, and
+ *       level 0 and the colors never change
+ */
+void texture_keep_coverage(texture_t *texture);
 
 /**
  * @brief 1 x 1 white, for triangles without a texture in a textured mesh

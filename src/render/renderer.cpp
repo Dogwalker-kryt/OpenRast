@@ -77,8 +77,10 @@ void renderer_t::render_shadow_map(shadow_map_t *map, const mesh_t *mesh, const 
     frame.mvp = mat4f_mul(map->view_projection, *model_matrix);
     frame.half_width = static_cast<float>(map->size) * 0.5f;
     frame.half_height = frame.half_width;
-    // the first surface the light meets is always a front face of a closed mesh, an open one casts with both sides
-    frame.cull_backfaces = mesh->closed;
+    // the first surface the light meets is always a front face of a closed mesh, an open one casts with both sides,
+    // and so does one with cutout textures: the light comes in through their holes
+    const bool cutouts = mesh->has_cutouts();
+    frame.cull_backfaces = mesh->closed && !cutouts;
 
     // the first mesh after shadow_map_aim() clears the map, every thread its own tiles
     const color_t unused = 0;
@@ -93,7 +95,11 @@ void renderer_t::render_shadow_map(shadow_map_t *map, const mesh_t *mesh, const 
     state_->transform(frame, false);
     const bool threaded = state_->pool.size() > 1;
     if (!threaded && clear) std::fill(map->depth.begin(), map->depth.end(), INFINITY);
-    state_->draw(frame, depth_policy_t{}, grid, threaded, threaded ? clear : nullptr, nullptr);
+    if (cutouts) {
+        state_->draw(frame, depth_cutout_policy_t{}, grid, threaded, threaded ? clear : nullptr, nullptr);
+    } else {
+        state_->draw(frame, depth_policy_t{}, grid, threaded, threaded ? clear : nullptr, nullptr);
+    }
 }
 
 void renderer_t::render_mesh(openrast::FB2 *fb, openrast::DB *db, const mesh_t *mesh, const mat4f_t *model_matrix,
@@ -262,7 +268,11 @@ void renderer_t::render_mesh(openrast::FB2 *fb, openrast::DB *db, const mesh_t *
 
         case SHADE_NORMALS:
         default:
-            draw(normals_policy_t{});
+            if (mesh->has_cutouts()) {
+                draw(normals_cutout_policy_t{settings->filter});
+            } else {
+                draw(normals_policy_t{});
+            }
             break;
     }
 }

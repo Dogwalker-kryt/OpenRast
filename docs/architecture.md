@@ -105,14 +105,17 @@ their own thread to the C locale while they run (`uselocale()`).
    halfway between two floats goes to `strtof()`, which also gets everything longer. The corners of all faces end up
    in one array, `obj_model.corners`.
 2. **`materials_load()`** parses the MTL files the OBJ names. Only the diffuse color `Kd`, the texture `map_Kd` (with its
-   `-s` and `-o` options) and the bump or normal map (`norm`, `map_Bump`, `bump`, with `-bm`) are used. A bump map
-   becomes a normal map right away: a gray one holds heights, and `normal_map_from_heights()` takes the slopes between
-   neighbouring texels; a colored one, and any `norm`, is a normal map already and `normal_map_from_normals()` only
-   applies `-bm`. Paths written on Windows still resolve: backslashes become slashes and every path
-   component is matched without regard to case (`find_file()`). Each texture is decoded by `image_load()`, which picks
-   the decoder from the file's first bytes; TGA has no signature and is chosen by the `.tga` ending. Images with more
-   than `IMAGE_MAX_PIXELS` pixels (as many as 8192 × 8192) or a side longer than 16384 are rejected when the header is
-   read, before the pixels are allocated.
+   `-s` and `-o` options), the alpha map `map_d` and the bump or normal map (`norm`, `map_Bump`, `bump`, with `-bm`)
+   are used. A bump map becomes a normal map right away: a gray one holds heights, and `normal_map_from_heights()`
+   takes the slopes between neighbouring texels; a colored one, and any `norm`, is a normal map already and
+   `normal_map_from_normals()` only applies `-bm`. `map_d` makes the material a cutout: its image goes into the alpha
+   of the texture of `map_Kd` (a white one without `map_Kd`), resized to it by nearest texel, from the channel
+   `-imfchan` names, else from the image's own alpha when it has one and from its brightness when it hasn't. Each
+   pair of color and alpha image is built once. Paths written on Windows still resolve: backslashes become slashes
+   and every path component is matched without regard to case (`find_file()`). Each texture is decoded by
+   `image_load()`, which picks the decoder from the file's first bytes; TGA has no signature and is chosen by the
+   `.tga` ending. Images with more than `IMAGE_MAX_PIXELS` pixels (as many as 8192 × 8192) or a side longer than 16384
+   are rejected when the header is read, before the pixels are allocated.
 
    **glTF files** (`.gltf`, `.glb`) take the place of steps 1 and 2: **`gltf_load()`** fills the same `obj_model` and
    material library, so everything after it works the same for both formats.
@@ -136,6 +139,10 @@ their own thread to the C locale while they run (`uselocale()`).
      set its texture names (`TEXCOORD_n`), then their `v` is flipped to OBJ's, which counts from the bottom.
    - Materials keep their base color (glTF's linear factor turned into the sRGB value the shaders use), its texture
      and the normal map, which `normal_map_from_normals()` gets with its `scale`. Each image is decoded once.
+   - `alphaMode` `MASK` makes a cutout. glTF compares the factor's alpha times the texture's with `alphaCutoff`; the
+     shaders only look at the texture, so the factor moves into the cutoff the texture gets (`alphaCutoff / alpha`).
+     A material whose factor alone is below the cutoff is see-through everywhere, and its primitives are left out.
+     `BLEND` draws solid, with a warning.
    - The file can't make the loader take more than it may: more than `GLTF_MAX_TRIANGLES` triangles (2^25), three
      times as many vertices, or as many placements of primitives that add none, fail with a reason, since nodes and
      instances can place one mesh again and again.
@@ -163,7 +170,11 @@ their own thread to the C locale while they run (`uselocale()`).
      the same color (`uniform_color`), so the shaders can skip interpolating it.
    - If at least one triangle has a texture or a normal map, every image becomes a texture with **`texture_build()`**,
      plus a 1 × 1 white one at index 0 for the triangles without a texture and, with normal maps, a flat 1 × 1 normal
-     map at the end for the triangles without one. `texture_build()` builds the mip levels down to 1 × 1 (at most
+     map at the end for the triangles without one. A texture carries the alpha cutoff of the material that uses it;
+     an image used with several cutoffs gets a copy for each, and a normal map keeps none. Averaging thins out the
+     alpha of thin things, so in the smaller levels of a cutout less and less would be solid; `texture_keep_coverage()`
+     counts the solid texels of level 0 and scales the alpha of every other level so that about the same share of it
+     reaches the cutoff, as texture tools do with their "preserve alpha coverage" option. `texture_build()` builds the mip levels down to 1 × 1 (at most
      16) with a 2 × 2 box filter. All levels live in one array; `level_offset`, `level_width` and `level_height` hold
      16 entries each, so the sampler can look up the level of 8 pixels with two AVX2 registers.
 4. **`fit_model_matrix()`** and **`fit_camera_distance()`** put the model in a unit sphere at the origin and move the
@@ -249,6 +260,16 @@ checks it on jittered grids and fans around shared vertices.
 edge values; then z is interpolated (NDC z is linear in screen space) and compared with the depth buffer, using masked
 loads and stores so pixels outside the triangle are never touched. Only pixels that pass the depth test are shaded.
 
+**Cutouts.** A shader that declares `CUTOUT` can leave out pixels after the depth test: for a triangle whose texture
+is a cutout, `fill_triangle_shaded()` runs its own copy of the pixel loop (`fill_triangle_core()` with `Cut`), which
+interpolates the varyings first and asks the shader's `cover()` whether the texture's alpha, filtered like its color
+(`alpha_cover()`), reaches the cutoff. Only the pixels it keeps write their depth and get shaded, so a hole leaves the
+depth of what is behind it and a surface drawn later still shows through. The copy is a template, so every other
+triangle runs the loop without the test, and a mesh without cutouts runs exactly the code it ran before. Other
+triangles get one loop per kind of edge values; a cutout gets a single one for every size (`any_size_edges_t` picks
+the fast or the double edge values with a branch per row), which keeps the build from getting much slower. All of
+them are exact, so the pixels are the same either way.
+
 **Perspective-correct varyings.** Normals, colors and texture coordinates are linear in 3D, not on the screen. The
 rasterizer interpolates 1 / w linearly in screen space, weights every corner by its own 1 / w and divides by the
 interpolated value: the same result a GPU gets.
@@ -284,7 +305,8 @@ is skipped, a block entirely inside needs no per-sample edge values at all. Dept
 plus a constant per sample, so a sample's depth doesn't depend on which of these ways was taken.
 
 **Shaded once per pixel.** Like MSAA on a GPU, the shader runs once for the 8 pixels and its color is stored in every
-sample that passed the depth test. It runs at the pixel center when the triangle covers it, so the inside of a triangle
+sample that passed the depth test (a cutout's `cover()` runs there as well and keeps or drops all samples of the pixel
+together). It runs at the pixel center when the triangle covers it, so the inside of a triangle
 looks exactly like without MSAA, otherwise at the first sample that passed. A GPU would extrapolate to the center
 there; for a thin triangle seen at a steep angle, perspective division makes such extrapolated values run off far
 outside the triangle's range.
@@ -335,7 +357,8 @@ pixel loop without virtual calls.
   bakers following MikkTSpace expect; the light divides by the length anyway. `x · tangent` comes first and
   `z · normal` last, so a flat texel gives back the interpolated normal bit for bit and the image is the same as
   without the normal map. Seen from behind, the normal, the tangent and the handedness all flip with the facing.
-- **Normals**: the view-space normal as a color, without normal maps.
+- **Normals**: the view-space normal as a color, without normal maps. For a mesh with cutouts
+  `normals_cutout_policy_t` carries the texture coordinates as well, to cut the same holes.
 
 `pack_rgb()` clamps the result to [0, 1] and turns NaN into 0 before converting it to bytes, since converting NaN to
 an integer is undefined behavior.
@@ -350,7 +373,8 @@ and rasterizer as a frame, but with a shader that has no color (`depth_only_shad
 the depth test and store. For closed meshes (`mesh_t::closed`: every edge is shared by two triangles that run along
 it in opposite directions, and the front faces point outward) it skips the back faces. That changes no shadow: a ray
 from the light enters a closed mesh through a front face before it can reach a back face, so the nearest depth
-always belongs to a front face.
+always belongs to a front face. A mesh with cutouts is drawn with both sides, since the light can come in through a
+hole, and with `depth_cutout_policy_t`, which cuts the holes into the map (always trilinear).
 
 When `render_settings_t::shadows` is set, the vertex stage gives every vertex 3 more varyings, its texel x, y and
 depth in the map. They are affine in world space, so with perspective-correct interpolation they are exact at every

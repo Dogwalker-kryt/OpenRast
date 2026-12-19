@@ -29,7 +29,8 @@ struct mesh_t {
     std::vector<uint32_t> indexes;      // 3 per triangle
 
     // only when a material has a texture or a normal map: uv per vertex in image space ((0, 0) top left, (1, 1)
-    // bottom right, repeating outside), a texture per triangle, textures[0] is plain white for triangles without one
+    // bottom right, repeating outside), a texture per triangle, textures[0] is plain white for triangles without one.
+    // a cutout material's texture has its alpha_cutoff, an image used with several gets a texture for each
     std::vector<vec2f_t> uvs;
     std::vector<uint32_t> triangle_textures;
     std::vector<texture_t> textures;
@@ -58,6 +59,13 @@ struct mesh_t {
     size_t vertex_count() const { return positions.size(); }
     bool textured() const { return !textures.empty(); }
     bool normal_mapped() const { return !tangents.empty(); }
+    // some of its textures are cutouts (texture_t::alpha_cutoff)
+    bool has_cutouts() const {
+        for (const texture_t &t : textures) {
+            if (t.alpha_cutoff > 0.0f) return true;
+        }
+        return false;
+    }
 };
 
 /**

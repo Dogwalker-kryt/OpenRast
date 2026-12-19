@@ -8,6 +8,7 @@
 #include "normal_map.hpp"
 #include <dirent.h>
 #include <sys/stat.h>
+#include <algorithm>
 #include <cerrno>
 #include <cctype>
 #include <cstdlib>
@@ -48,6 +49,7 @@ struct texture_statement_t {
     vec2f_t scale = {1.0f, 1.0f};
     vec2f_t offset = {0.0f, 0.0f};
     float bump_multiplier = 1.0f;
+    char channel = 0; // -imfchan, 0 when not given
 };
 
 /**
@@ -65,6 +67,7 @@ texture_statement_t parse_texture_statement(const std::vector<std::string> &toke
         int count = 0;
         if (option == "-blendu" || option == "-blendv" || option == "-clamp" || option == "-cc" || option == "-imfchan" ||
             option == "-type" || option == "-texres") {
+            if (option == "-imfchan" && i < tokens.size() && tokens[i].size() == 1) statement.channel = tokens[i][0];
             if (i < tokens.size()) ++i; // one word argument
             continue;
         }
@@ -107,6 +110,30 @@ std::string file_name_of(const std::string &path) {
 
 bool same_transform(const vec2f_t a, const vec2f_t b) {
     return a.x == b.x && a.y == b.y;
+}
+
+/**
+ * @brief puts a channel of mask into the alpha of color, nearest texel where the sizes differ
+ * @param channel -imfchan of map_d: r, g or b, m for the alpha, l for the brightness. anything else picks the alpha
+ *        of a mask that has one and the brightness of one that doesn't
+ */
+void put_alpha(image_t *color, const image_t &mask, char channel) {
+    if (channel != 'r' && channel != 'g' && channel != 'b' && channel != 'm' && channel != 'l') {
+        const bool see_through = std::any_of(mask.pixels.begin(), mask.pixels.end(), [](const uint32_t p) { return (p >> 24) != 0xFF; });
+        channel = see_through ? 'm' : 'l';
+    }
+    for (uint32_t y = 0; y < color->height; ++y) {
+        const uint64_t my = (uint64_t{y} * 2 + 1) * mask.height / (uint64_t{color->height} * 2);
+        for (uint32_t x = 0; x < color->width; ++x) {
+            const uint64_t mx = (uint64_t{x} * 2 + 1) * mask.width / (uint64_t{color->width} * 2);
+            const uint32_t p = mask.pixels[static_cast<size_t>(my * mask.width + mx)];
+            const uint32_t r = (p >> 16) & 0xFF, g = (p >> 8) & 0xFF, b = p & 0xFF;
+            const uint32_t alpha = channel == 'r' ? r : channel == 'g' ? g : channel == 'b' ? b : channel == 'm' ? p >> 24
+                                                                                                  : (r * 299 + g * 587 + b * 114 + 500) / 1000;
+            uint32_t &out = color->pixels[static_cast<size_t>(y) * color->width + x];
+            out = (out & 0x00FFFFFFu) | (alpha << 24);
+        }
+    }
 }
 
 /**
@@ -167,6 +194,12 @@ std::vector<mtl_material_t> mtl_parse(const std::string &text) {
             material.bump_multiplier = statement.bump_multiplier;
             material.bump_uv_scale = statement.scale;
             material.bump_uv_offset = statement.offset;
+        } else if (keyword == "map_d") {
+            const texture_statement_t statement = parse_texture_statement(tokens);
+            material.alpha_map = statement.file;
+            material.alpha_channel = statement.channel;
+            material.alpha_uv_scale = statement.scale;
+            material.alpha_uv_offset = statement.offset;
         }
     }
 
@@ -299,6 +332,51 @@ bool materials_load(const char *obj_path, const obj_model *model, material_libra
         return index;
     };
 
+    // cutout textures, each combination once: the color of map_Kd (white without one) and the alpha of map_d
+    struct cutout_t {
+        std::string color_path;
+        std::string alpha_path;
+        char channel;
+        int image;
+    };
+    std::vector<cutout_t> cutouts;
+
+    // the index in library->images, -1 when a file is missing or broken: then the material gets its plain texture
+    const auto cutout_texture = [&](const std::string &directory, const std::string &color_file, const std::string &alpha_file,
+                                    const char channel, const char *material_name) {
+        const std::string alpha_path = locate(directory, alpha_file);
+        if (alpha_path.empty()) {
+            warnings->push_back("alpha map " + alpha_file + " of material " + material_name + " not found");
+            return -1;
+        }
+        // a missing map_Kd gets its warning from load_texture()
+        const std::string color_path = color_file.empty() ? std::string() : locate(directory, color_file);
+        if (!color_file.empty() && color_path.empty()) return -1;
+        for (const cutout_t &c : cutouts) {
+            if (c.color_path == color_path && c.alpha_path == alpha_path && c.channel == channel) return c.image;
+        }
+
+        image_t mask;
+        image_t color;
+        std::string error;
+        int index = -1;
+        if (!image_load(alpha_path.c_str(), &mask, &error)) {
+            warnings->push_back("alpha map " + alpha_path + ": " + error);
+        } else if (color_path.empty() || image_load(color_path.c_str(), &color, &error)) {
+            if (color_path.empty()) {
+                color.width = mask.width;
+                color.height = mask.height;
+                color.pixels.assign(mask.pixels.size(), 0xFFFFFFFFu);
+            }
+            put_alpha(&color, mask, channel);
+            index = static_cast<int>(library->images.size());
+            library->images.push_back(std::move(color));
+            library->image_paths.push_back(color_path.empty() ? alpha_path : color_path);
+        }
+        cutouts.push_back({color_path, alpha_path, channel, index});
+        return index;
+    };
+
     for (size_t i = 0; i < model->material_name_count; ++i) {
         const char *name = model->material_names[i];
         const parsed_t *source = nullptr;
@@ -316,16 +394,34 @@ bool materials_load(const char *obj_path, const obj_model *model, material_libra
         material_t &material = library->materials[i];
         const mtl_material_t &mtl = source->material;
         material.diffuse = mtl.diffuse;
-        material.uv_scale = mtl.uv_scale;
-        material.uv_offset = mtl.uv_offset;
-        if (!mtl.diffuse_map.empty()) material.image = load_texture(source->directory, mtl.diffuse_map, name, false, false, 1.0f);
+
+        // the texture: map_Kd, for a cutout with the alpha of map_d, which also makes one on its own (white). its
+        // texture coordinates are those of the first of them
+        const bool cutout = !mtl.alpha_map.empty();
+        const bool textured = cutout || !mtl.diffuse_map.empty();
+        const char *texture_keyword = mtl.diffuse_map.empty() ? "map_d" : "map_Kd";
+        material.uv_scale = mtl.diffuse_map.empty() && cutout ? mtl.alpha_uv_scale : mtl.uv_scale;
+        material.uv_offset = mtl.diffuse_map.empty() && cutout ? mtl.alpha_uv_offset : mtl.uv_offset;
+        if (cutout && !mtl.diffuse_map.empty() &&
+            (!same_transform(mtl.uv_scale, mtl.alpha_uv_scale) || !same_transform(mtl.uv_offset, mtl.alpha_uv_offset))) {
+            warnings->push_back(std::string("the alpha map of material ") + name + " has other -s or -o options than its map_Kd, it uses those of map_Kd");
+        }
+        if (cutout) {
+            const int image = cutout_texture(source->directory, mtl.diffuse_map, mtl.alpha_map, mtl.alpha_channel, name);
+            if (image >= 0) {
+                material.image = image;
+                material.alpha_cutoff = 0.5f;
+            }
+        }
+        if (material.image < 0 && !mtl.diffuse_map.empty()) material.image = load_texture(source->directory, mtl.diffuse_map, name, false, false, 1.0f);
 
         if (mtl.bump_map.empty()) continue;
-        if (mtl.diffuse_map.empty()) {
+        if (!textured) {
             material.uv_scale = mtl.bump_uv_scale;
             material.uv_offset = mtl.bump_uv_offset;
-        } else if (!same_transform(mtl.uv_scale, mtl.bump_uv_scale) || !same_transform(mtl.uv_offset, mtl.bump_uv_offset)) {
-            warnings->push_back(std::string("the bump map of material ") + name + " has other -s or -o options than its map_Kd, it uses those of map_Kd");
+        } else if (!same_transform(material.uv_scale, mtl.bump_uv_scale) || !same_transform(material.uv_offset, mtl.bump_uv_offset)) {
+            warnings->push_back(std::string("the bump map of material ") + name + " has other -s or -o options than its " + texture_keyword +
+                                ", it uses those of " + texture_keyword);
         }
         material.normal_image = load_texture(source->directory, mtl.bump_map, name, true, mtl.bump_is_normal_map, mtl.bump_multiplier);
     }

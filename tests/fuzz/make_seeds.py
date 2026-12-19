@@ -28,7 +28,7 @@ SMALL_MODELS = [
     b"usemtl a\nf 1/1/1 2/2/1 3/3/1 4/1/1\nusemtl b\nf -1 -2 -3\nf 1//1 3//1 4//1\n",
     b"v 0 0 3e38\nv 1 -3e38 0\nv 3e38 1 0\nv 0 0 -0.001\nf 1 2 3 4\nf 4 3 2\n",
 ]
-SMALL_MTL = (b"newmtl a\nKd 1 0 0\nmap_Kd -s 2 2 1 -o 0.5 0 0 x.png\nbump -bm 2.5 h.png\n"
+SMALL_MTL = (b"newmtl a\nKd 1 0 0\nmap_Kd -s 2 2 1 -o 0.5 0 0 x.png\nbump -bm 2.5 h.png\nmap_d -imfchan r -s 0.4 1 1 x.png\n"
              b"newmtl b\nKd 0.2 1 1\nnorm n.png\n")
 
 
@@ -93,7 +93,7 @@ def gltf_seeds(png):
     g.add("textures", {"source": 0})
     g.add("materials", {"name": "tiles", "pbrMetallicRoughness": {"baseColorFactor": [1, 0.5, 0.25, 1], "baseColorTexture": {
         "index": 0, "extensions": {"KHR_texture_transform": {"offset": [0.5, 0], "rotation": 0.4, "scale": [2, 2]}}}},
-        "normalTexture": {"index": 0, "scale": 0.5}})
+        "normalTexture": {"index": 0, "scale": 0.5}, "alphaMode": "MASK", "alphaCutoff": 0.3})
     g.add("meshes", {"primitives": [{"attributes": {"POSITION": position, "NORMAL": normal, "TEXCOORD_0": texcoord, "COLOR_0": color},
                                      "indices": indices, "material": 0}]})
     g.add("nodes", {"mesh": 0, "rotation": [0, 0.3826834, 0, 0.9238795]})
@@ -136,7 +136,7 @@ def gltf_seeds(png):
     position = g.accessor("h", [0, 0, 0, 0, 100, 0, 0, 0, 0, 100, 0, 0], 5122, 3, "VEC3", stride=8)
     normal = g.accessor("b", [0, 0, 127, 0] * 3, 5120, 3, "VEC3", stride=4, normalized=True)
     texcoord = g.accessor("B", [0, 0, 255, 0, 0, 255], 5121, 3, "VEC2", normalized=True)
-    g.add("materials", {"extensions": {"KHR_materials_pbrSpecularGlossiness": {"diffuseFactor": [0.2, 0.4, 0.8, 1]}}})
+    g.add("materials", {"extensions": {"KHR_materials_pbrSpecularGlossiness": {"diffuseFactor": [0.2, 0.4, 0.8, 1]}}, "alphaMode": "BLEND"})
     g.add("meshes", {"primitives": [{"attributes": {"POSITION": position, "NORMAL": normal, "TEXCOORD_0": texcoord}, "material": 0}]})
     g.add("nodes", {"mesh": 0, "scale": [0.01, 0.01, 0.01]})
     g.doc["extensionsUsed"] = g.doc["extensionsRequired"] = ["KHR_mesh_quantization", "KHR_materials_pbrSpecularGlossiness"]

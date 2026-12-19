@@ -390,6 +390,29 @@ __attribute__((noinline)) inline texel8_t sample_anisotropic(const texture_t &t,
 }
 
 /**
+ * @brief the lanes where a cutout texture is solid: its alpha at (u, v), filtered like the color, is at least cutoff.
+ *        kept out of line, so shaders that can cut out pixels are no bigger for the triangles that don't
+ * @param cutoff texture_t::alpha_cutoff times 255
+ * @param ddx, ddy the derivatives of u and v
+ */
+__attribute__((noinline)) inline __m256i alpha_cover(const texture_t &t, const __m256 u_raw, const __m256 v_raw, const __m256 *ddx,
+                                                     const __m256 *ddy, const texture_filter_t filter, const __m256 cutoff) {
+    const __m256 u = texture_wrap(u_raw);
+    const __m256 v = texture_wrap(v_raw);
+    alpha8_t alpha;
+    if (filter == FILTER_TRILINEAR) {
+        alpha = texture_sample_trilinear<alpha8_t>(t, u, v, texture_lod(t, ddx[0], ddx[1], ddy[0], ddy[1]));
+    } else if (filter == FILTER_ANISOTROPIC) {
+        alpha = texture_sample_anisotropic<alpha8_t>(t, u, v, ddx[0], ddx[1], ddy[0], ddy[1]);
+    } else if (filter == FILTER_BILINEAR) {
+        alpha = texture_sample_bilinear<alpha8_t>(t, u, v, _mm256_setzero_si256());
+    } else {
+        alpha = texture_sample_nearest<alpha8_t>(t, u, v);
+    }
+    return _mm256_castps_si256(_mm256_cmp_ps(alpha.a, cutoff, _CMP_GE_OQ));
+}
+
+/**
  * @brief a texture times the surface color, lit per triangle (flat) or per pixel (Smooth)
  * @note varyings: normal xyz when Smooth, then the tangent xyz with NormalMap, then u v, then rgb when VertexColor,
  *       then the shadow map coordinates when Shadow. u and v are in image space: (0, 0) is the top left corner of
@@ -398,10 +421,13 @@ __attribute__((noinline)) inline texel8_t sample_anisotropic(const texture_t &t,
  *       x * tangent + y * bitangent + z * normal, the bitangent is bitangent_sign * cross(normal, tangent). none of
  *       them gets made unit length first, the light takes care of the length (that is also how bakers that follow
  *       MikkTSpace expect it). a flat texel (128, 128, 255) leaves the normal exactly as it is
+ * @note with a cutout texture (texture_t::alpha_cutoff) the rasterizer asks cover() first, and leaves out the pixels
+ *       where the texture is see-through before it writes their depth
  */
 template <bool Smooth, bool VertexColor, bool Shadow = false, bool NormalMap = false>
 struct textured_shader_t {
     static_assert(Smooth || !NormalMap, "normal maps need per pixel lighting");
+    static constexpr bool CUTOUT = true;
     static constexpr int TANGENT = 3;
     static constexpr int UV = Smooth ? (NormalMap ? 6 : 3) : 0;
     static constexpr int COLOR = UV + 2;
@@ -419,6 +445,15 @@ struct textured_shader_t {
     __m256 base_r, base_g, base_b;    // surface color / 255, without VertexColor
     const shadow8_t *shadow;          // Shadow only
     texture_filter_t filter;
+    bool cutout;                      // the texture is a cutout one
+    __m256 cutoff;                    // its alpha_cutoff times 255
+
+    /**
+     * @brief the lanes where the texture is solid, only asked when cutout is set
+     */
+    __always_inline __m256i cover(const __m256 *var, const __m256 *ddx, const __m256 *ddy) const {
+        return alpha_cover(*texture, var[UV], var[UV + 1], ddx, ddy, filter, cutoff);
+    }
 
     __always_inline __m256i shade(const __m256 *var, const __m256 *ddx, const __m256 *ddy) const {
         const __m256 u = texture_wrap(var[UV]);

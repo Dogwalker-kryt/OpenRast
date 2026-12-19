@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <map>
 #include <new>
 #include <utility>
 
@@ -511,8 +512,39 @@ bool mesh_build(const obj_model *model, const material_library_t *library, const
         mesh->textures.push_back(texture_white());
         for (const image_t &image : library->images) mesh->textures.push_back(texture_build(image));
 
+        // textures[image + 1] is the image's, with the alpha cutoff of the first triangle that uses it (normal maps
+        // have none). an image used with another cutoff as well gets a copy with that one
+        std::vector<bool> settled(library->images.size(), false);
+        for (const uint32_t m : triangle_materials) {
+            const int image = normal_map_of(m);
+            if (image >= 0) settled[static_cast<size_t>(image)] = true;
+        }
+        std::map<std::pair<int, float>, uint32_t> copies;
         mesh->triangle_textures.resize(triangle_count);
-        for (size_t t = 0; t < triangle_count; ++t) mesh->triangle_textures[t] = static_cast<uint32_t>(image_of(triangle_materials[t]) + 1);
+        for (size_t t = 0; t < triangle_count; ++t) {
+            const uint32_t material = triangle_materials[t];
+            const int image = image_of(material);
+            uint32_t texture = static_cast<uint32_t>(image + 1);
+            if (image >= 0) {
+                const float cutoff = library->materials[material].alpha_cutoff;
+                const float alpha_cutoff = cutoff > 0.0f ? cutoff : 0.0f; // nan too
+                if (!settled[static_cast<size_t>(image)]) {
+                    settled[static_cast<size_t>(image)] = true;
+                    mesh->textures[texture].alpha_cutoff = alpha_cutoff;
+                }
+                if (mesh->textures[texture].alpha_cutoff != alpha_cutoff) {
+                    const auto copy = copies.try_emplace({image, alpha_cutoff}, static_cast<uint32_t>(mesh->textures.size()));
+                    if (copy.second) {
+                        texture_t with_cutoff = mesh->textures[texture];
+                        with_cutoff.alpha_cutoff = alpha_cutoff;
+                        mesh->textures.push_back(std::move(with_cutoff));
+                    }
+                    texture = copy.first->second;
+                }
+            }
+            mesh->triangle_textures[t] = texture;
+        }
+        for (texture_t &texture : mesh->textures) texture_keep_coverage(&texture);
     }
 
     if (normal_mapped) {

@@ -29,6 +29,13 @@ struct mtl_material_t {
     float bump_multiplier = 1.0f;         // -bm
     vec2f_t bump_uv_scale = {1.0f, 1.0f}; // -s of the bump map
     vec2f_t bump_uv_offset = {0.0f, 0.0f}; // -o of the bump map
+
+    // map_d: file name as written, / instead of \, empty = none. it makes the material a cutout (see
+    // material_t::alpha_cutoff), solid where the image is bright, or opaque when it has an alpha channel
+    std::string alpha_map;
+    char alpha_channel = 0;                // -imfchan: r, g, b, m (the alpha) or l (the brightness), 0 = not given
+    vec2f_t alpha_uv_scale = {1.0f, 1.0f}; // -s of the alpha map
+    vec2f_t alpha_uv_offset = {0.0f, 0.0f}; // -o of the alpha map
 };
 
 /**
@@ -50,6 +57,9 @@ struct material_t {
     // there is no map_Kd
     vec2f_t uv_scale = {1.0f, 1.0f};
     vec2f_t uv_offset = {0.0f, 0.0f};
+    // a cutout material, leaves and fences for example: where the alpha of its texture is less than this (from 0 to
+    // 1) the surface is left out. 0 = the alpha doesn't matter. it takes a texture, without one the surface is solid
+    float alpha_cutoff = 0.0f;
 };
 
 /**

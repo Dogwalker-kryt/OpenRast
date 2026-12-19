@@ -1051,6 +1051,54 @@ void test_warnings() {
     CHECK(l.warned("material m99 names a texture") && !l.warned("material m100 "), "the first hundred");
 }
 
+void test_alpha_modes() {
+    // MASK: the alpha of the base color factor moves into the cutoff the texture gets, without a texture it decides
+    // alone. BLEND is drawn solid, with a warning
+    doc_t d;
+    const size_t positions = d.floats({0, 0, 0, 1, 0, 0, 0, 1, 0}, "VEC3");
+    const size_t texcoords = d.floats({0, 0, 1, 0, 0, 1}, "VEC2");
+    d.images.push_back("{\"bufferView\":" + text_of(d.view_of_bytes(png_of({0xFFFFFFFFu}, 1, 1))) + "}");
+    d.textures.push_back("{\"source\":0}");
+    const std::string texture = "{\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0}";
+    d.materials = {
+        texture + "},\"alphaMode\":\"MASK\"}",                                                         // cutoff 0.5
+        texture + ",\"baseColorFactor\":[1,1,1,0.8]},\"alphaMode\":\"MASK\",\"alphaCutoff\":0.4}",   // 0.4 / 0.8
+        texture + ",\"baseColorFactor\":[1,1,1,0.3]},\"alphaMode\":\"MASK\",\"alphaCutoff\":0.4}",   // see-through everywhere
+        "{\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,0,0,0.75]},\"alphaMode\":\"MASK\"}",          // solid everywhere
+        "{\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,0,0,0.25]},\"alphaMode\":\"MASK\"}",          // see-through everywhere
+        texture + "},\"alphaMode\":\"MASK\",\"alphaCutoff\":0}",                                       // solid
+        texture + "},\"alphaMode\":\"MASK\",\"alphaCutoff\":-1}",                                      // bad, solid
+        texture + "},\"alphaMode\":\"BLEND\"}",                                                        // solid
+        texture + "},\"alphaMode\":\"OPAQUE\",\"alphaCutoff\":0.7}",                                   // the cutoff doesn't count
+    };
+    std::string primitives;
+    for (size_t m = 0; m < d.materials.size(); ++m) {
+        primitives += std::string(m ? "," : "") + "{\"attributes\":{\"POSITION\":" + text_of(positions) + ",\"TEXCOORD_0\":" + text_of(texcoords) +
+                      "},\"material\":" + text_of(m) + "}";
+    }
+    d.meshes.push_back("{\"primitives\":[" + primitives + "]}");
+    loaded_t l(d.json());
+    CHECK(l.ok && l.library.materials.size() == 9, "%s", l.error.c_str());
+    if (!l.ok || l.library.materials.size() != 9) return;
+
+    const float cutoffs[9] = {0.5f, 0.5f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (size_t m = 0; m < 9; ++m) CHECK(l.library.materials[m].alpha_cutoff == cutoffs[m], "material %zu has the cutoff %g", m, l.library.materials[m].alpha_cutoff);
+    // the primitives of the materials that are see-through everywhere are left out, the materials stay
+    const uint32_t materials[7] = {0, 1, 3, 5, 6, 7, 8};
+    CHECK(l.model.face_count == 7, "%zu faces", l.model.face_count);
+    for (size_t f = 0; f < 7 && f < l.model.face_count; ++f) CHECK(l.model.faces[f].material == materials[f], "face %zu has material %u", f, l.model.faces[f].material);
+    CHECK(l.warned("material 6 has a bad alphaCutoff, it is drawn solid"), "bad alphaCutoff");
+    CHECK(l.warned("material 7 is see-through (alphaMode BLEND), OpenRast draws it solid"), "BLEND");
+    CHECK(l.warnings.size() == 2, "%zu warnings", l.warnings.size());
+
+    // the cutouts keep their texture, the others get a copy of it without the cutoff
+    mesh_t mesh;
+    const std::vector<uint32_t> textures = {1, 1, 0, 2, 2, 2, 2};
+    CHECK(mesh_build(&l.model, &l.library, MESH_DEFAULT_CREASE_ANGLE, &mesh) && mesh.textures.size() == 3 && mesh.triangle_textures == textures &&
+              mesh.textures[1].alpha_cutoff == 0.5f && mesh.textures[2].alpha_cutoff == 0.0f,
+          "mesh textures");
+}
+
 } // namespace
 
 void run_gltf_tests() {
@@ -1074,4 +1122,5 @@ void run_gltf_tests() {
     test_specular_glossiness();
     test_required_extensions();
     test_warnings();
+    test_alpha_modes();
 }
