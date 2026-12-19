@@ -58,6 +58,10 @@ OpenRast is an in-progress graphics project for experimenting with the fundament
 
 <p align="center"><img src="docs/media/normalmaps.gif" alt="Two copies of a torus with terracotta tiles on one half and steel rivets on the other. On the left the surface is smooth, on the right the tiles have beveled edges and the rivets bulge out, catching the sunlight as the camera circles"></p>
 
+**Cutouts** (`map_d` in MTL files, `alphaMode` `MASK` in glTF): the generated lattice torus is one smooth torus whose texture has round holes. Through them you see its inside and the floor, and the sun shines through them onto the floor.
+
+<p align="center"><img src="docs/media/cutouts.gif" alt="A brass torus full of round holes standing on a gray floor while the camera circles. Its inside shows through the holes, and its shadow on the floor is dotted with spots of sunlight that came through them"></p>
+
 `make media` renders all of these with `build/openrast` (`scripts/make_readme_media.sh` and `scripts/make_bench_chart.py`).
 
 ## Current limitations

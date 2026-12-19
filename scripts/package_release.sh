@@ -31,7 +31,7 @@ fi
 
 rm -rf "$STAGE" "$OUT/$NAME.zip"
 mkdir -p "$STAGE/models"
-for model in torus cube knot_100k textured_torus checker_plane bumpy_torus; do
+for model in torus cube knot_100k textured_torus checker_plane bumpy_torus lattice_torus; do
     python3 scripts/gen_test_models.py "$STAGE/models/$model.obj" >/dev/null
 done
 
@@ -61,6 +61,7 @@ Needs
 Try it
   ./openrast -gtk -model models/knot_100k.obj
   ./openrast -gtk -model models/bumpy_torus.obj -lights sun -shadows -floor
+  ./openrast -gtk -model models/lattice_torus.obj -lights sun -shadows -floor
   ./openrast -model models/textured_torus.obj -w 1920 -h 1080 -msaa 4 -png torus.png  render into an image
   ./openrast -model models/knot_100k.obj -bench 200                                 benchmark
   ./openrast -help lists all options.

@@ -5,7 +5,7 @@
 #
 # Needs build/openrast (make), ffmpeg with drawtext and python3 for the test models.
 # Environment: BIN (default build/openrast), OUT (default docs/media), ONLY (some of turntables, filtering,
-# msaa, shadows, normalmaps, viewer, separated by spaces, to make only those; default all).
+# msaa, shadows, normalmaps, cutouts, viewer, separated by spaces, to make only those; default all).
 #
 # The animations are rendered at twice their size and scaled down: hard stair-stepped edges turn into
 # flickering dither once a GIF squeezes them into 256 colors. The texture filter picture is not scaled, it
@@ -15,7 +15,7 @@ cd "$(dirname "$0")/.."
 
 BIN=${BIN:-build/openrast}
 OUT=${OUT:-docs/media}
-ONLY=${ONLY:-turntables filtering msaa shadows normalmaps viewer}
+ONLY=${ONLY:-turntables filtering msaa shadows normalmaps cutouts viewer}
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
@@ -29,7 +29,7 @@ wanted() {
     [[ " $ONLY " == *" $1 "* ]]
 }
 
-for model in torus textured_torus knot_100k knot_400k checker_plane bumpy_torus; do
+for model in torus textured_torus knot_100k knot_400k checker_plane bumpy_torus lattice_torus; do
     [ -f "models/$model.obj" ] || python3 scripts/gen_test_models.py "models/$model.obj"
 done
 mkdir -p "$OUT"
@@ -140,6 +140,13 @@ if wanted normalmaps; then
     turntable flat_bumps bumpy_torus 360 248 48 30 10 -lights sun -normalmaps off -zoom 0.85
     turntable bumps bumpy_torus 360 248 48 30 10 -lights sun -normalmaps on -zoom 0.85
     gif normalmaps.gif 16 360 248 "flat_bumps:-normalmaps off" "bumps:-normalmaps on"
+fi
+
+if wanted cutouts; then
+    # the holes of the perforated torus show its inside and the floor, and let the sun through onto the floor
+    echo "rendering the cutouts ..."
+    turntable cutouts lattice_torus 520 330 60 24 8 -lights sun -shadows -floor -zoom 1.1
+    gif cutouts.gif 20 520 330 cutouts:
 fi
 
 # The viewer animation records the real GTK window, with its frame and the live stats in the title, on a

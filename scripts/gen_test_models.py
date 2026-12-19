@@ -15,6 +15,8 @@ The model is picked by the file name:
     bumpy_torus.obj     torus with normal maps: tiles with a gray bump (height) map and rivets with an rgb
                         normal map, writes bumpy_torus.mtl, tiles.png, tiles_height.png, rivets.png and
                         rivets_normal.png next to it
+    lattice_torus.obj   torus of perforated metal, a cutout: map_d gives its round holes, writes
+                        lattice_torus.mtl, brass.png and holes.png next to it
 """
 
 import math
@@ -311,6 +313,53 @@ def bumpy_torus(f, R=1.0, r=0.4, N=96, M=48):
             f.write("f " + " ".join(refs) + "\n")
 
 
+def hole_alpha(x, y, size=256, holes=4, radius=21.0):
+    """how solid the sheet is at texel (x, y): 0 in the round holes, 1 between them, with an edge a texel wide"""
+    cell = size / holes
+    dx = (x + 0.5) % cell - cell / 2
+    dy = (y + 0.5) % cell - cell / 2
+    return min(max(math.hypot(dx, dy) - radius + 0.5, 0.0), 1.0)
+
+
+def brass_pixel(x, y, size=256):
+    """warm metal with faint brushed streaks"""
+    streak = (((x * 7 + y * 3) % 17) / 17 - 0.5) * 0.12
+    shade = 0.88 + 0.08 * math.sin(2 * math.pi * 3 * y / size) + streak
+    return tuple(max(0, min(255, round(c * shade))) for c in (214, 168, 86))
+
+
+def lattice_torus(f, R=1.0, r=0.4, N=96, M=48):
+    directory = os.path.dirname(f.name)
+    write_png(os.path.join(directory, "brass.png"), 256, 256, brass_pixel)
+    write_png(os.path.join(directory, "holes.png"), 256, 256, lambda x, y: (round(hole_alpha(x, y) * 255),) * 3)
+    with open(os.path.join(directory, "lattice_torus.mtl"), "w") as m:
+        m.write("# made by gen_test_models.py\n")
+        m.write("newmtl lattice\nKd 1 1 1\nmap_Kd brass.png\nmap_d holes.png\n")
+
+    # the texture repeats 10 times around the ring and 4 times around the tube, the holes come out about round
+    f.write("# torus of perforated metal\nmtllib lattice_torus.mtl\no torus\nusemtl lattice\n")
+    for i in range(N):
+        for j in range(M):
+            u, v = 2 * math.pi * i / N, 2 * math.pi * j / M
+            x = (R + r * math.cos(v)) * math.cos(u)
+            y = r * math.sin(v)
+            z = (R + r * math.cos(v)) * math.sin(u)
+            f.write(f"v {x:.5f} {y:.5f} {z:.5f}\n")
+            f.write(f"vn {math.cos(v) * math.cos(u):.4f} {math.sin(v):.4f} {math.cos(v) * math.sin(u):.4f}\n")
+    for i in range(N + 1):
+        for j in range(M + 1):
+            f.write(f"vt {10 * i / N:.5f} {4 * j / M:.5f}\n")
+    for i in range(N):
+        for j in range(M):
+            corners = [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)]
+            refs = []
+            for ci, cj in corners:
+                vertex = (ci % N) * M + (cj % M) + 1
+                uv = ci * (M + 1) + cj + 1
+                refs.append(f"{vertex}/{uv}/{vertex}")
+            f.write("f " + " ".join(refs) + "\n")
+
+
 def checker_plane(f, size=20.0, repeats=12):
     directory = os.path.dirname(f.name)
     write_png(os.path.join(directory, "checker.png"), 256, 256, checker_pixel)
@@ -333,6 +382,7 @@ MODELS = {
     "textured_torus.obj": textured_torus,
     "checker_plane.obj": checker_plane,
     "bumpy_torus.obj": bumpy_torus,
+    "lattice_torus.obj": lattice_torus,
 }
 
 
