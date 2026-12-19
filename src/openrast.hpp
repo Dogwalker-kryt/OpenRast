@@ -2,12 +2,12 @@
 
 /**
  * @file
- * @brief everything for drawing OBJ models with OpenRast in one header: link openrast::core (CMake) or use
+ * @brief everything for drawing OBJ and glTF models with OpenRast in one header: link openrast::core (CMake) or use
  *        pkg-config openrast, then
  *
  *     mesh_t mesh;
  *     std::string error;
- *     if (!mesh_load_obj("model.obj", &mesh, nullptr, &error)) ...
+ *     if (!mesh_load("model.glb", &mesh, nullptr, &error)) ...
  *     renderer_t renderer(0);
  *     renderer.render_mesh(fb, db, &mesh, &model_matrix, &camera, &settings, &background);
  *
@@ -15,6 +15,8 @@
  */
 
 #include "openrast_version.h"
+#include "gltf/gltf.hpp"
+#include "gltf/json.hpp"
 #include "image/image.hpp"
 #include "obj_parser/obj_parser.h"
 #include "rasterizer/Framebuffer/Framebuffer.hpp"

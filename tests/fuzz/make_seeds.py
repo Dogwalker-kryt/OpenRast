@@ -4,12 +4,16 @@ Writes the starting inputs of the fuzzers from the test data, in the formats the
 
   seeds/image/  one byte for the decoder (0 png, 1 jpeg, 2 tga, 3 pnm), then the file
   seeds/model/  a flag byte, the obj text, a NUL byte, the mtl text
+  seeds/gltf/   a flag byte, then a .gltf or .glb file made here: every kind of accessor, node and material
 
 usage: python3 tests/fuzz/make_seeds.py <out_dir>
 """
 
+import base64
 import glob
+import json
 import os
+import struct
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -28,9 +32,122 @@ SMALL_MTL = (b"newmtl a\nKd 1 0 0\nmap_Kd -s 2 2 1 -o 0.5 0 0 x.png\nbump -bm 2.
              b"newmtl b\nKd 0.2 1 1\nnorm n.png\n")
 
 
+class Gltf:
+    """a glTF document with one buffer, written as .gltf with a data uri or as .glb"""
+
+    def __init__(self):
+        self.bin = bytearray()
+        self.doc = {"asset": {"version": "2.0"}}
+
+    def add(self, key, item):
+        self.doc.setdefault(key, []).append(item)
+        return len(self.doc[key]) - 1
+
+    def view(self, data, stride=None):
+        while len(self.bin) % 4:
+            self.bin.append(0)
+        view = {"buffer": 0, "byteOffset": len(self.bin), "byteLength": len(data)}
+        if stride:
+            view["byteStride"] = stride
+        self.bin += data
+        return self.add("bufferViews", view)
+
+    def accessor(self, fmt, values, component, count, type_, stride=None, **more):
+        return self.add("accessors", dict(bufferView=self.view(struct.pack("<" + fmt * len(values), *values), stride),
+                                          componentType=component, count=count, type=type_, **more))
+
+    def gltf(self):
+        doc = dict(self.doc, buffers=[{"byteLength": len(self.bin),
+                                       "uri": "data:application/octet-stream;base64," + base64.b64encode(self.bin).decode()}])
+        return json.dumps(doc).encode()
+
+    def glb(self):
+        text = json.dumps(dict(self.doc, buffers=[{"byteLength": len(self.bin)}])).encode()
+        text += b" " * (-len(text) % 4)
+        chunk = bytes(self.bin) + b"\0" * (-len(self.bin) % 4)
+        return (struct.pack("<III", 0x46546C67, 2, 28 + len(text) + len(chunk)) + struct.pack("<II", len(text), 0x4E4F534A) + text +
+                struct.pack("<II", len(chunk), 0x004E4942) + chunk)
+
+
+def gltf_seeds(png):
+    """small glTF files that between them use every part of the loader"""
+    files = []
+    triangle = [0, 0, 0, 1, 0, 0, 0, 1, 0]
+
+    g = Gltf()
+    g.add("meshes", {"primitives": [{"attributes": {"POSITION": g.accessor("f", triangle, 5126, 3, "VEC3")}}]})
+    g.add("nodes", {"mesh": 0})
+    g.add("scenes", {"nodes": [0]})
+    files += [g.gltf(), g.glb()]
+
+    # interleaved positions and normals, texture coordinates, colors, 16 bit indices, a textured material
+    g = Gltf()
+    quad = [0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 0, 1, 0, 0, 0, 1]
+    view = g.view(struct.pack("<24f", *quad), 24)
+    position = g.add("accessors", {"bufferView": view, "componentType": 5126, "count": 4, "type": "VEC3"})
+    normal = g.add("accessors", {"bufferView": view, "byteOffset": 12, "componentType": 5126, "count": 4, "type": "VEC3"})
+    texcoord = g.accessor("f", [0, 1, 1, 1, 1, 0, 0, 0], 5126, 4, "VEC2")
+    color = g.accessor("B", [255, 0, 0, 255] * 4, 5121, 4, "VEC4", normalized=True)
+    indices = g.accessor("H", [0, 1, 2, 0, 2, 3], 5123, 6, "SCALAR")
+    g.add("images", {"bufferView": g.view(png), "mimeType": "image/png"})
+    g.add("textures", {"source": 0})
+    g.add("materials", {"name": "tiles", "pbrMetallicRoughness": {"baseColorFactor": [1, 0.5, 0.25, 1], "baseColorTexture": {
+        "index": 0, "extensions": {"KHR_texture_transform": {"offset": [0.5, 0], "rotation": 0.4, "scale": [2, 2]}}}},
+        "normalTexture": {"index": 0, "scale": 0.5}})
+    g.add("meshes", {"primitives": [{"attributes": {"POSITION": position, "NORMAL": normal, "TEXCOORD_0": texcoord, "COLOR_0": color},
+                                     "indices": indices, "material": 0}]})
+    g.add("nodes", {"mesh": 0, "rotation": [0, 0.3826834, 0, 0.9238795]})
+    g.add("scenes", {"nodes": [0]})
+    g.doc["extensionsUsed"] = g.doc["extensionsRequired"] = ["KHR_texture_transform"]
+    files += [g.glb(), g.gltf()]
+
+    # sparse accessors, one without a buffer view, strips, fans and points
+    g = Gltf()
+    sparse = {"count": 1, "indices": {"bufferView": g.view(struct.pack("<B", 2)), "componentType": 5121},
+              "values": {"bufferView": g.view(struct.pack("<3f", 5, 5, 5))}}
+    base = g.accessor("f", triangle, 5126, 3, "VEC3", sparse=sparse)
+    zeros = g.add("accessors", {"componentType": 5126, "count": 3, "type": "VEC3", "sparse": {
+        "count": 2, "indices": {"bufferView": g.view(struct.pack("<2H", 0, 2)), "componentType": 5123},
+        "values": {"bufferView": g.view(struct.pack("<6f", 1, 2, 3, 4, 5, 6))}}})
+    strip = g.accessor("f", [0, 0, 0, 0, 1, 0, 1, 0, 0, 1, 1, 0, 2, 0, 0], 5126, 5, "VEC3")
+    g.add("meshes", {"primitives": [{"attributes": {"POSITION": base}}, {"attributes": {"POSITION": zeros}},
+                                    {"attributes": {"POSITION": strip}, "mode": 5}, {"attributes": {"POSITION": strip}, "mode": 6},
+                                    {"attributes": {"POSITION": strip}, "mode": 0}]})
+    files += [g.gltf()]
+
+    # a node tree: a matrix, a mirroring scale, children, the second scene, instances
+    g = Gltf()
+    position = g.accessor("f", triangle, 5126, 3, "VEC3")
+    normal = g.accessor("f", [0, 0, 1] * 3, 5126, 3, "VEC3")
+    g.add("meshes", {"primitives": [{"attributes": {"POSITION": position, "NORMAL": normal}}]})
+    translations = g.accessor("f", [0, 0, 0, 2, 0, 0, 0, 2, 0], 5126, 3, "VEC3")
+    rotations = g.accessor("h", [0, 0, 0, 32767, 0, 0, 23170, 23170, 0, 23170, 0, 23170], 5122, 3, "VEC4", normalized=True)
+    for node in ({"children": [1, 2], "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 3, 0, 0, 1]}, {"mesh": 0, "scale": [-1, 1, 1]},
+                 {"mesh": 0, "translation": [0, 0, 1], "extensions": {"EXT_mesh_gpu_instancing": {
+                     "attributes": {"TRANSLATION": translations, "ROTATION": rotations}}}}):
+        g.add("nodes", node)
+    g.doc["scenes"] = [{"nodes": [2]}, {"nodes": [0]}]
+    g.doc["scene"] = 1
+    g.doc["extensionsUsed"] = ["EXT_mesh_gpu_instancing"]
+    files += [g.gltf(), g.glb()]
+
+    # KHR_mesh_quantization: 16 bit positions scaled by the node, normalized 8 bit normals and texture coordinates
+    g = Gltf()
+    position = g.accessor("h", [0, 0, 0, 0, 100, 0, 0, 0, 0, 100, 0, 0], 5122, 3, "VEC3", stride=8)
+    normal = g.accessor("b", [0, 0, 127, 0] * 3, 5120, 3, "VEC3", stride=4, normalized=True)
+    texcoord = g.accessor("B", [0, 0, 255, 0, 0, 255], 5121, 3, "VEC2", normalized=True)
+    g.add("materials", {"extensions": {"KHR_materials_pbrSpecularGlossiness": {"diffuseFactor": [0.2, 0.4, 0.8, 1]}}})
+    g.add("meshes", {"primitives": [{"attributes": {"POSITION": position, "NORMAL": normal, "TEXCOORD_0": texcoord}, "material": 0}]})
+    g.add("nodes", {"mesh": 0, "scale": [0.01, 0.01, 0.01]})
+    g.doc["extensionsUsed"] = g.doc["extensionsRequired"] = ["KHR_mesh_quantization", "KHR_materials_pbrSpecularGlossiness"]
+    files += [g.gltf()]
+    return files
+
+
 def main():
     os.makedirs(os.path.join(OUT, "image"), exist_ok=True)
     os.makedirs(os.path.join(OUT, "model"), exist_ok=True)
+    os.makedirs(os.path.join(OUT, "gltf"), exist_ok=True)
 
     images = 0
     for path in sorted(glob.glob(os.path.join(DATA, "**", "*"), recursive=True)):
@@ -53,7 +170,16 @@ def main():
                 f.write(bytes([flags]) + obj + b"\0" + mtl_text)
             models += 1
 
-    print("wrote %d image and %d model seeds to %s" % (images, models, os.path.normpath(OUT)))
+    gltfs = 0
+    with open(os.path.join(DATA, "images", "tiny_2x1_n.png"), "rb") as f:
+        png = f.read()
+    for gltf in gltf_seeds(png):
+        for flags in (0x00, 0x5A, 0x81, 0x16):
+            with open(os.path.join(OUT, "gltf", "%03d" % gltfs), "wb") as f:
+                f.write(bytes([flags]) + gltf)
+            gltfs += 1
+
+    print("wrote %d image, %d model and %d glTF seeds to %s" % (images, models, gltfs, os.path.normpath(OUT)))
 
 
 if __name__ == "__main__":

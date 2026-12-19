@@ -68,3 +68,4 @@ void run_texture_tests();
 void run_lighting_tests();
 void run_normal_map_tests();
 void run_obj_tests();
+void run_gltf_tests();

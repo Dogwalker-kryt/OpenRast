@@ -4,6 +4,7 @@
  */
 
 #include "material.hpp"
+#include "c_numbers.hpp"
 #include "normal_map.hpp"
 #include <dirent.h>
 #include <sys/stat.h>
@@ -11,9 +12,8 @@
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
-#include <iterator>
-#include <locale.h>
+#include <cstdio>
+#include <memory>
 #include <new>
 #include <sstream>
 #include <strings.h>
@@ -29,28 +29,6 @@ std::vector<std::string> split_blank(const std::string &line) {
     while (stream >> token) tokens.push_back(token);
     return tokens;
 }
-
-/**
- * @brief this thread reads numbers with the "C" locale while it exists, the rest of the program keeps its own:
- *        strtof() reads "1.5" as 1 where the decimal point is a comma, e.g. once a gtk or qt app switched to a
- *        german locale
- */
-class c_numbers_t {
-public:
-    c_numbers_t() : c_(newlocale(LC_NUMERIC_MASK, "C", static_cast<locale_t>(0))), previous_(c_ ? uselocale(c_) : static_cast<locale_t>(0)) {}
-    ~c_numbers_t() {
-        if (c_) {
-            uselocale(previous_);
-            freelocale(c_);
-        }
-    }
-    c_numbers_t(const c_numbers_t &) = delete;
-    c_numbers_t &operator=(const c_numbers_t &) = delete;
-
-private:
-    locale_t c_;
-    locale_t previous_;
-};
 
 bool parse_float(const std::string &token, float *out) {
     if (token.empty()) return false;
@@ -125,13 +103,6 @@ std::string directory_of(const std::string &path) {
 std::string file_name_of(const std::string &path) {
     const size_t slash = path.rfind('/');
     return slash == std::string::npos ? path : path.substr(slash + 1);
-}
-
-std::vector<uint8_t> read_file(const std::string &path, bool *ok) {
-    std::ifstream file(path, std::ios::binary);
-    *ok = file.good();
-    if (!*ok) return {};
-    return std::vector<uint8_t>(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
 }
 
 bool same_transform(const vec2f_t a, const vec2f_t b) {
@@ -239,6 +210,20 @@ std::string find_file(const std::string &path) {
     return is_file(resolved) ? resolved : std::string();
 }
 
+bool read_file(const std::string &path, std::vector<uint8_t> *bytes) {
+    bytes->clear();
+    // stdio rather than a stream: a stream throws from its buffer when reading fails, a directory for example
+    struct closer_t {
+        void operator()(FILE *file) const { std::fclose(file); }
+    };
+    const std::unique_ptr<FILE, closer_t> file(std::fopen(path.c_str(), "rb"));
+    if (!file) return false;
+    uint8_t chunk[1 << 16];
+    size_t n;
+    while ((n = std::fread(chunk, 1, sizeof(chunk), file.get())) > 0) bytes->insert(bytes->end(), chunk, chunk + n);
+    return !std::ferror(file.get());
+}
+
 bool materials_load(const char *obj_path, const obj_model *model, material_library_t *library,
                     std::vector<std::string> *warnings) try {
     *library = material_library_t{};
@@ -261,9 +246,8 @@ bool materials_load(const char *obj_path, const obj_model *model, material_libra
 
         for (const std::string &name : names) {
             const std::string path = locate(obj_directory, name);
-            bool ok = false;
-            const std::vector<uint8_t> bytes = path.empty() ? std::vector<uint8_t>() : read_file(path, &ok);
-            if (!ok) {
+            std::vector<uint8_t> bytes;
+            if (path.empty() || !read_file(path, &bytes)) {
                 warnings->push_back("material library " + name + " not found");
                 continue;
             }

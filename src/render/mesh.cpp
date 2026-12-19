@@ -5,6 +5,8 @@
  */
 
 #include "mesh.hpp"
+#include "../gltf/gltf.hpp"
+#include <strings.h>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -574,6 +576,34 @@ bool mesh_load_obj(const char *path, mesh_t *mesh, std::vector<std::string> *war
     material_library_t library;
     const bool built = materials_load(path, &model, &library, warnings ? warnings : &unused_warnings) &&
                        mesh_build(&model, &library, MESH_DEFAULT_CREASE_ANGLE, mesh);
+    obj_free(&model);
+    if (!built) reason = "out of memory while loading the model";
+    return built;
+}
+
+bool is_gltf_path(const char *path) {
+    const size_t length = std::strlen(path);
+    const auto ends_with = [path, length](const char *suffix) {
+        const size_t n = std::strlen(suffix);
+        return length >= n && strcasecmp(path + length - n, suffix) == 0;
+    };
+    return ends_with(".gltf") || ends_with(".glb");
+}
+
+bool mesh_load(const char *path, mesh_t *mesh, std::vector<std::string> *warnings, std::string *error) {
+    if (!is_gltf_path(path)) return mesh_load_obj(path, mesh, warnings, error);
+
+    std::string unused_error;
+    std::string &reason = error ? *error : unused_error;
+    std::vector<std::string> unused_warnings;
+
+    obj_model model{};
+    material_library_t library;
+    if (!gltf_load(path, &model, &library, warnings ? warnings : &unused_warnings, &reason)) {
+        obj_free(&model);
+        return false;
+    }
+    const bool built = mesh_build(&model, &library, MESH_DEFAULT_CREASE_ANGLE, mesh);
     obj_free(&model);
     if (!built) reason = "out of memory while loading the model";
     return built;

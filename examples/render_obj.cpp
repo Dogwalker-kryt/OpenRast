@@ -1,8 +1,8 @@
 /**
  * @file
- * @brief OpenRast used as a library: renders an OBJ model with its materials into a PNG or PPM image
+ * @brief OpenRast used as a library: renders a model with its materials into a PNG or PPM image
  *
- *     render_obj model.obj image.png [width height]
+ *     render_obj model.obj image.png [width height]       (or model.gltf, model.glb)
  *
  * built with the project (OPENRAST_BUILD_EXAMPLES, on by default) or against an installed OpenRast, see
  * examples/consumer/CMakeLists.txt and the README
@@ -33,7 +33,7 @@ bool ends_with(const std::string &text, const std::string &end) {
 
 int main(int argc, char **argv) {
     if (argc != 3 && argc != 5) {
-        std::fprintf(stderr, "usage: %s model.obj image.png [width height]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s model.obj|.gltf|.glb image.png [width height]\n", argv[0]);
         return 2;
     }
     const uint32_t width = argc == 5 ? parse_size(argv[3]) : 960;
@@ -43,11 +43,11 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    // the model, its materials and textures
+    // the model, its materials and textures: obj, or glTF for names ending in .gltf or .glb
     openrast::mesh_t mesh;
     std::vector<std::string> warnings;
     std::string error;
-    if (!openrast::mesh_load_obj(argv[1], &mesh, &warnings, &error)) {
+    if (!openrast::mesh_load(argv[1], &mesh, &warnings, &error)) {
         std::fprintf(stderr, "%s\n", error.c_str());
         return 1;
     }

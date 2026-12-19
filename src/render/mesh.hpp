@@ -86,4 +86,17 @@ constexpr float MESH_DEFAULT_CREASE_ANGLE = 1.0471976f;
  */
 bool mesh_load_obj(const char *path, mesh_t *mesh, std::vector<std::string> *warnings = nullptr, std::string *error = nullptr);
 
+/**
+ * @return true when path ends in .gltf or .glb, in any case: mesh_load() reads it as glTF 2.0
+ */
+bool is_gltf_path(const char *path);
+
+/**
+ * @brief mesh_load_obj() for any model file OpenRast reads: glTF 2.0 for paths ending in .gltf or .glb (gltf_load()
+ *        in gltf/gltf.hpp), wavefront obj for the others
+ * @param warnings when not null, gets what could be worked around or was left out
+ * @param error when not null, gets why it failed
+ */
+bool mesh_load(const char *path, mesh_t *mesh, std::vector<std::string> *warnings = nullptr, std::string *error = nullptr);
+
 } // namespace openrast

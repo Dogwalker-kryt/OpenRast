@@ -10,9 +10,20 @@ Each version's section is also the text of its GitHub release.
   encoder and its deflate are written from scratch; on rendered frames the files are about as small as with libpng and
   zlib's default level, and a 1080p frame takes about 100 ms
 - `p` in the viewer saves a screenshot, `openrast-<date>-<time>.png` in the working directory
-- `examples/render_obj` writes a PNG, or a PPM when the file name ends in `.ppm`
+- `examples/render_obj` writes a PNG, or a PPM when the file name ends in `.ppm`, and reads glTF models too
 - Anisotropic texture filtering, `-filter anisotropic` or `t` in the viewer: up to 16 trilinear samples along the
   long axis of a pixel's footprint, so textures seen at a grazing angle stay sharp where trilinear blurs them
+- glTF 2.0 models: `-model scene.gltf` or `-model scene.glb`, and `mesh_load()` in the library, which picks the
+  loader by the file's extension (`gltf_load()` and `gltf_parse()` in `gltf/gltf.hpp` do the glTF part). It reads
+  `.gltf` files with their buffers and images next to them or inside as data URIs, and `.glb` files; the meshes of the
+  scene with the transforms of their nodes, triangles, strips and fans, every kind of accessor including sparse and
+  quantized ones (`KHR_mesh_quantization`), `EXT_mesh_gpu_instancing`, vertex colors, base colors and their textures
+  with `KHR_texture_transform`, normal maps, and the diffuse color of `KHR_materials_pbrSpecularGlossiness`. Every
+  index and offset is checked, so a broken file fails with the reason. Of the Khronos sample models, all 126 files of
+  the 58 tried that aren't Draco or meshopt compressed load; those fail with a message that says so
+- A JSON parser, `json_parse()` in `gltf/json.hpp`, written for the glTF loader
+- `-model <path>` names the model to render, for every format; `-obj` stays as another name for it
+- A libFuzzer target for glTF files, `make fuzz FUZZER=gltf`, with a dictionary of glTF's names
 
 ### Changed
 
@@ -27,6 +38,7 @@ Each version's section is also the text of its GitHub release.
 
 - `-ppm` said it wrote the file when it couldn't (a full disk, for example); it now reports the error, and writes a
   row at a time instead of a byte at a time
+- `image_load()` left its file open when memory ran out while reading it
 - Running out of memory (a huge `-w` and `-h`, a huge model) ends with a message instead of a crash
 - OBJ and MTL numbers are read with a `.` as the decimal point in any locale. A program that loaded a model after GTK
   or Qt switched to a German locale, for example, got "malformed obj line" for any model with decimals in it and lost

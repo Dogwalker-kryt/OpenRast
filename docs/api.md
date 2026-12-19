@@ -1,8 +1,8 @@
 # OpenRast API reference
 
-OpenRast renders Wavefront OBJ models on the CPU: one mesh with its materials and textures, a perspective camera,
+OpenRast renders Wavefront OBJ and glTF 2.0 models on the CPU: one mesh with its materials and textures, a perspective camera,
 clipping, a depth buffer and flat, smooth (per-pixel Blinn-Phong) or normal-visualizing shading with up to 4
-colored lights and shadows, on all cores with AVX2. This reference lists every type and function with its comment. How they work together, from the `.obj` file to
+colored lights and shadows, on all cores with AVX2. This reference lists every type and function with its comment. How they work together, from the model file to
 the finished image, is described in
 [docs/architecture.md](https://github.com/Dogwalker-kryt/OpenRast/blob/main/docs/architecture.md); building and
 running the program in the [README](https://github.com/Dogwalker-kryt/OpenRast#readme).
@@ -14,7 +14,8 @@ The C++ names are in namespace `openrast`, which the tables and the text here le
 | Task | Look at |
 | --- | --- |
 | Draw a mesh | `renderer_t` and `renderer_t::render_mesh()` in `render/renderer.hpp`, `render_settings_t` |
-| Load a model | `mesh_load_obj()` and `mesh_t` in `render/mesh.hpp`; step by step `obj_load()` in `obj_parser/obj_parser.h`, `materials_load()` in `render/material.hpp`, `mesh_build()` |
+| Load a model | `mesh_load()` and `mesh_t` in `render/mesh.hpp`, for `.obj`, `.gltf` and `.glb`; step by step `obj_load()` in `obj_parser/obj_parser.h` and `materials_load()` in `render/material.hpp`, or `gltf_load()` in `gltf/gltf.hpp`, then `mesh_build()` |
+| Read JSON | `json_parse()` and `json_t` in `gltf/json.hpp` |
 | Place the camera | `camera_t`, `fit_model_matrix()`, `fit_camera_distance()`, `camera_orbit()` in `render/camera.hpp` |
 | Color and depth buffers | `FB2`, `DB`, `create_FB2()`, `write_ppm_FB2()` in `rasterizer/Framebuffer/Framebuffer.hpp` |
 | Rasterize a triangle yourself | `simd::fill_triangle_shaded()` in `rasterizer/simd/triangle_shaded_avx2.hpp` |
@@ -29,17 +30,17 @@ The C++ names are in namespace `openrast`, which the tables and the text here le
 
 ## Rendering a model to a PNG file
 
-This is what the program does for `openrast -obj model.obj -w 1920 -h 1080 -png model.png`, without the logging.
+This is what the program does for `openrast -model model.obj -w 1920 -h 1080 -png model.png`, without the logging.
 `openrast.hpp` includes every header of the library:
 
 ```cpp
 #include <openrast.hpp>
 
-bool render_to_png(const char *obj_path, const char *png_path, std::string *error) {
-    // obj_load(), materials_load() and mesh_build() in one call
+bool render_to_png(const char *model_path, const char *png_path, std::string *error) {
+    // reading the file, its materials and textures, and mesh_build() in one call
     openrast::mesh_t mesh;
     std::vector<std::string> warnings; // textures that could not be loaded, unknown materials, ...
-    if (!openrast::mesh_load_obj(obj_path, &mesh, &warnings, error)) return false;
+    if (!openrast::mesh_load(model_path, &mesh, &warnings, error)) return false;
 
     // the model in a unit sphere at the origin, the camera far enough back to see all of it
     const mat4f_t model_matrix = openrast::fit_model_matrix(&mesh);
@@ -67,9 +68,12 @@ README's "Use as a library" shows all three. Code that includes the headers need
 ways add them. The version is in `openrast_version.h`: `OPENRAST_VERSION_MAJOR`, `OPENRAST_VERSION_MINOR`,
 `OPENRAST_VERSION_PATCH` and `OPENRAST_VERSION_STRING`.
 
-`mesh_load_obj()` does the three steps of loading a model in one call. To change something in between, for example
-the materials or the crease angle, call them yourself: `obj_load()` (on failure `obj_model::error` says why),
-`materials_load()`, `mesh_build()` and `obj_free()`.
+`mesh_load()` does the steps of loading a model in one call and picks the format by the file's extension:
+`.gltf` and `.glb` are glTF 2.0, everything else Wavefront OBJ (`mesh_load_obj()` reads OBJ whatever the name). To
+change something in between, for example the materials or the crease angle, call them yourself: for OBJ `obj_load()`
+(on failure `obj_model::error` says why) and `materials_load()`, for glTF `gltf_load()`, which fills the same
+`obj_model` and `material_library_t` with the triangles of the scene, then `mesh_build()` and `obj_free()`.
+`gltf_parse()` reads a glTF file that is already in memory.
 
 Several meshes go into one image with several `render_mesh()` calls: the first with a clear color, the others with
 `nullptr`. A call for a small mesh costs about as much as with one thread, the other threads only start when there is

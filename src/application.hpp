@@ -8,6 +8,7 @@
 #include "rasterizer/openrast_rasterizer.hpp"
 #include "rasterizer/math/mat4.h"
 #include "obj_parser/obj_parser.h"
+#include "gltf/gltf.hpp"
 #include "render/camera.hpp"
 #include "render/mesh.hpp"
 #include "render/renderer.hpp"
@@ -20,6 +21,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <string>
 #include <vector>
@@ -49,7 +51,7 @@ struct application_t {
     uint64_t width = WIDTH;
     uint64_t height = HEIGHT;
 
-    const char *obj_file_path = nullptr;
+    const char *model_path = nullptr; // -model (or -obj), points into argv
     mesh_t mesh{};
     bool has_model = false;
     mat4f_t model_matrix = mat4f_identity();
@@ -134,28 +136,40 @@ inline mesh_t make_floor(const float y, const float half, const vec3f_t color) {
 }
 
 /**
- * @brief parses state->obj_file_path, builds the render mesh and points the camera at it
+ * @brief reads state->model_path (obj, or glTF 2.0 when it ends in .gltf or .glb), builds the render mesh and points
+ *        the camera at it
  */
 inline bool load_model(application_t *state) {
     const auto start = std::chrono::steady_clock::now();
+    const bool gltf = is_gltf_path(state->model_path);
 
     obj_model model{};
-    if (!obj_load(state->obj_file_path, &model)) {
+    material_library_t library;
+    std::vector<std::string> warnings;
+    double materials_ms = -1.0; // a glTF file brings its materials along, they take part of the parse time
+    if (gltf) {
+        std::string error;
+        if (!gltf_load(state->model_path, &model, &library, &warnings, &error)) {
+            log_error("%s: %s", state->model_path, error.c_str());
+            obj_free(&model);
+            return false;
+        }
+    } else if (!obj_load(state->model_path, &model)) {
         log_error("%s", model.error);
         obj_free(&model);
         return false;
     }
     const double parse_ms = elapsed_ms(start);
 
-    const auto materials_start = std::chrono::steady_clock::now();
-    material_library_t library;
-    std::vector<std::string> warnings;
-    if (!materials_load(state->obj_file_path, &model, &library, &warnings)) {
-        obj_free(&model);
-        log_error("out of memory while loading the materials");
-        return false;
+    if (!gltf) {
+        const auto materials_start = std::chrono::steady_clock::now();
+        if (!materials_load(state->model_path, &model, &library, &warnings)) {
+            obj_free(&model);
+            log_error("out of memory while loading the materials");
+            return false;
+        }
+        materials_ms = elapsed_ms(materials_start);
     }
-    const double materials_ms = elapsed_ms(materials_start);
 
     const auto build_start = std::chrono::steady_clock::now();
     const bool built = mesh_build(&model, &library, MESH_DEFAULT_CREASE_ANGLE, &state->mesh);
@@ -183,7 +197,7 @@ inline bool load_model(application_t *state) {
     state->home_camera = state->camera;
 
     const mesh_t &mesh = state->mesh;
-    log_info("model         " ANSI_BOLD "%s" ANSI_RESET, state->obj_file_path);
+    log_info("model         " ANSI_BOLD "%s" ANSI_RESET, state->model_path);
     log_info("              " ANSI_BOLD "%zu" ANSI_RESET ANSI_GRAY " vertices · " ANSI_RESET
              ANSI_BOLD "%zu" ANSI_RESET ANSI_GRAY " faces · " ANSI_RESET
              ANSI_BOLD "%zu" ANSI_RESET ANSI_GRAY " triangles" ANSI_RESET,
@@ -196,9 +210,11 @@ inline bool load_model(application_t *state) {
              parse_ms, build_ms);
 
     if (material_count > 0) {
+        char loaded[48] = "loaded with the model";
+        if (materials_ms >= 0.0) std::snprintf(loaded, sizeof(loaded), "loaded in %.0f ms", materials_ms);
         log_info("              " ANSI_BOLD "%zu" ANSI_RESET ANSI_GRAY " materials · " ANSI_RESET ANSI_BOLD "%zu" ANSI_RESET
-                 ANSI_GRAY " textures%s · loaded in %.0f ms" ANSI_RESET,
-                 material_count, library.images.size(), mesh.textured() ? "" : " (none used)", materials_ms);
+                 ANSI_GRAY " textures%s · %s" ANSI_RESET,
+                 material_count, library.images.size(), mesh.textured() ? "" : " (none used)", loaded);
         for (size_t i = 0; i < library.images.size(); ++i) {
             log_info("              " ANSI_GRAY "texture " ANSI_RESET "%s" ANSI_GRAY " · %u × %u · %d mip levels" ANSI_RESET,
                      library.image_paths[i].c_str(), library.images[i].width, library.images[i].height,

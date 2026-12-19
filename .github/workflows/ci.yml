@@ -42,7 +42,7 @@ jobs:
       - name: render a model to ppm
         run: |
           python3 scripts/gen_test_models.py models/textured_torus.obj
-          ./build/openrast -obj models/textured_torus.obj -z -ppm torus.ppm
+          ./build/openrast -model models/textured_torus.obj -z -ppm torus.ppm
 
   library:
     name: install and use as a library
@@ -147,6 +147,8 @@ jobs:
         run: make fuzz FUZZER=image FUZZ_TIME=60
       - name: model parsing and rendering
         run: make fuzz FUZZER=model FUZZ_TIME=60 ARGS="-close_fd_mask=1"
+      - name: glTF parsing and rendering
+        run: make fuzz FUZZER=gltf FUZZ_TIME=60
       - name: keep the inputs that crashed
         if: failure()
         uses: actions/upload-artifact@v4

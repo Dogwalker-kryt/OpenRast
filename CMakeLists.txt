@@ -80,6 +80,8 @@ set(OPENRAST_CORE_SOURCES
     src/image/png.cpp
     src/image/jpeg.cpp
     src/image/image.cpp
+    src/gltf/json.cpp
+    src/gltf/gltf.cpp
 )
 
 set(OPENRAST_COMPILE_OPTIONS
@@ -134,6 +136,7 @@ if(OPENRAST_BUILD_TESTS)
         tests/test_lighting.cpp
         tests/test_normal_map.cpp
         tests/test_obj.cpp
+        tests/test_gltf.cpp
     )
     target_compile_options(openrast_tests PRIVATE ${OPENRAST_COMPILE_OPTIONS})
     target_link_libraries(openrast_tests PRIVATE openrast::core)
@@ -166,6 +169,7 @@ if(OPENRAST_INSTALL)
             PATTERN "application.hpp" EXCLUDE
             PATTERN "log.h" EXCLUDE
             PATTERN "renderer_detail.hpp" EXCLUDE
+            PATTERN "c_numbers.hpp" EXCLUDE
     )
     install(FILES ${PROJECT_BINARY_DIR}/generated/openrast_version.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/openrast)
     install(EXPORT openrastTargets NAMESPACE openrast:: DESTINATION ${OPENRAST_CMAKE_DIR})
@@ -198,7 +202,7 @@ option(OPENRAST_FUZZERS "Build the libFuzzer targets in tests/fuzz (needs clang)
 if(OPENRAST_FUZZERS)
     set(OPENRAST_FUZZ_FLAGS -fsanitize=fuzzer,address,undefined,float-cast-overflow
                           -fno-sanitize-recover=undefined,float-cast-overflow -fno-omit-frame-pointer -g)
-    foreach(target fuzz_image fuzz_model)
+    foreach(target fuzz_image fuzz_model fuzz_gltf)
         add_executable(${target} tests/fuzz/${target}.cpp ${OPENRAST_CORE_SOURCES})
         target_compile_options(${target} PRIVATE ${OPENRAST_FUZZ_FLAGS} -O1 -march=${OPENRAST_ARCH} -mavx2 -mfma)
         target_link_options(${target} PRIVATE ${OPENRAST_FUZZ_FLAGS})

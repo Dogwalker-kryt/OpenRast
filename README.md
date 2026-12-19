@@ -8,7 +8,7 @@
   <sub>A textured torus (4,096 triangles) and a knot (409,600 triangles), rendered by OpenRast at twice the size and scaled down.</sub>
 </p>
 
-OpenRast is an in-progress graphics project for experimenting with the fundamentals of rasterization: turning triangle geometry into pixels, storing those pixels in a framebuffer, and viewing or exporting the result. It renders Wavefront OBJ models with their MTL materials and textures, a perspective camera, clipping, a depth buffer and flat, smooth (per-pixel Blinn-Phong) or normal-visualizing shading on all CPU cores, with an interactive GTK4 viewer and PNG or PPM image output.
+OpenRast is an in-progress graphics project for experimenting with the fundamentals of rasterization: turning triangle geometry into pixels, storing those pixels in a framebuffer, and viewing or exporting the result. It renders Wavefront OBJ models with their MTL materials and glTF 2.0 models (`.gltf` and `.glb`), with their textures, a perspective camera, clipping, a depth buffer and flat, smooth (per-pixel Blinn-Phong) or normal-visualizing shading on all CPU cores, with an interactive GTK4 viewer and PNG or PPM image output.
 
 > **Status: work in progress.** This is an experimental learning project, not a complete 3D renderer or a stable graphics library. Interfaces and features may change.
 
@@ -29,6 +29,7 @@ OpenRast is an in-progress graphics project for experimenting with the fundament
 - **Multithreaded**: the screen is split into 32 or 64 px tiles; threads first sort ranges of triangles into the tiles they touch, then draw whole tiles, heaviest first. The image is bit-for-bit the same as single-threaded. Small meshes drawn one call each, like the objects of a scene, stay cheap: such a call skips the empty tiles and doesn't wake the other threads.
 - Mesh preparation: fan triangulation of polygons, smooth normals with a 60° crease angle when the file has none, consistent winding (inconsistently wound faces get flipped to match their neighbours), vertex deduplication
 - Wavefront OBJ loading (`v`, `vt`, `vn`, `f` with `v`, `v/vt`, `v//vn`, `v/vt/vn` and negative indices, `mtllib`, `usemtl`), including OBJ vertex colors (`v x y z r g b`). Material and texture paths written on Windows (backslashes, different upper/lower case) are still found.
+- **glTF 2.0** loading, with a JSON parser of its own: `.gltf` files with their buffers and images next to them or inside as data URIs, and binary `.glb`. The meshes of the scene with the transforms of their nodes (mirroring ones too), triangles, strips and fans, every kind of accessor (interleaved, sparse, normalized, `KHR_mesh_quantization`), `EXT_mesh_gpu_instancing`, vertex colors, base colors and textures with any set of texture coordinates and `KHR_texture_transform`, and normal maps. Every index, offset and count in the file is checked before it is used, so a broken file fails with the reason instead of reading past a buffer.
 - Interactive GTK4 viewer: orbit, pan, zoom, switch shading, culling, texture filtering and MSAA live
 - Headless benchmark mode, and PNG or PPM (P6) output: the PNG encoder is written from scratch too, with its own deflate, and its files are about as small as zlib's default level makes them
 - **Usable as a library** (`openrast::core`): one header, `add_subdirectory()`/`FetchContent`, `find_package(openrast)` or pkg-config; see [Use as a library](#use-as-a-library)
@@ -60,7 +61,7 @@ OpenRast is an in-progress graphics project for experimenting with the fundament
 
 ## Current limitations
 
-JPEG textures with arithmetic coding, 12-bit samples or the lossless mode are not supported. Of a material only the diffuse color, the texture and the bump or normal map are used: no specular maps and no transparency. Shadows come from one directional light and have hard edges, softened only over about a texel of the map. Only one model can be shown at a time (in the viewer with an optional floor). The build needs an AVX2/FMA CPU, the window needs GTK4. The rasterizer is still being developed, so output and performance may change.
+JPEG textures with arithmetic coding, 12-bit samples or the lossless mode are not supported. Of a material only the diffuse color, the texture and the bump or normal map are used: no specular maps and no transparency. Of glTF files, animations, skins and morph targets are left out (a model shows as it is without them), and so are points and lines, emissive, occlusion and metal/roughness textures, the wrap modes of samplers (textures always repeat), per-material double-sidedness (culling is one switch for the whole model), and Draco or meshopt compressed meshes, which fail with a message saying so. Shadows come from one directional light and have hard edges, softened only over about a texel of the map. Only one model can be shown at a time (in the viewer with an optional floor). The build needs an AVX2/FMA CPU, the window needs GTK4. The rasterizer is still being developed, so output and performance may change.
 
 ## Build requirements
 
@@ -137,7 +138,7 @@ Everything except the window is the static library `openrast::core`. One header 
 
 openrast::mesh_t mesh;
 std::string error;
-if (!openrast::mesh_load_obj("model.obj", &mesh, nullptr, &error)) { /* error says why */ }
+if (!openrast::mesh_load("model.glb", &mesh, nullptr, &error)) { /* error says why */ } // .obj, .gltf or .glb
 
 const mat4f_t model_matrix = openrast::fit_model_matrix(&mesh);
 openrast::camera_t camera;
@@ -191,8 +192,10 @@ The headers use AVX2 and FMA intrinsics, so code that includes them is compiled 
 Open the interactive viewer for a model (`make gtk` does the same with a generated test model):
 
 ```sh
-./build/openrast -gtk -obj model.obj
+./build/openrast -gtk -model model.obj
 ```
+
+glTF files open the same way: `-model scene.gltf` or `-model scene.glb`.
 
 <p align="center"><img src="docs/media/viewer.gif" alt="The GTK window with a 102,400 triangle knot: it turns, switches to normals shading and back, is dragged around and zoomed in"></p>
 
@@ -220,23 +223,23 @@ The model spins until you drag it. The window title shows the shading mode, the 
 Render a single frame to a PNG file without a window:
 
 ```sh
-./build/openrast -obj model.obj -w 1920 -h 1080 -shade flat -png model.png
+./build/openrast -model model.obj -w 1920 -h 1080 -shade flat -png model.png
 ```
 
 Benchmark without a window. This renders N frames during one full camera turn and prints average, median, min, max and p99 frame times plus triangles per second:
 
 ```sh
-./build/openrast -obj model.obj -bench 200
-./build/openrast -obj model.obj -w 1920 -h 1080 -threads 1 -bench 100
+./build/openrast -model model.obj -bench 200
+./build/openrast -model model.obj -w 1920 -h 1080 -threads 1 -bench 100
 ```
 
-Without `-obj` the built-in triangle demo is drawn instead.
+Without `-model` the built-in triangle demo is drawn instead.
 
 ### Command-line options
 
 | Option | Alias | Description |
 | --- | --- | --- |
-| `-obj <path>` | — | Load and render a Wavefront .obj model instead of the demo. |
+| `-model <path>` | `-obj <path>` | Load and render a model instead of the demo: Wavefront `.obj`, or glTF 2.0 `.gltf` or `.glb`. |
 | `-gtk` | — | Open the interactive window. |
 | `-png <path>` | — | Write the rendered framebuffer to a PNG file (after the window closes, with `-gtk`). |
 | `-ppm <path>` | — | The same as a binary PPM (P6) file. |
@@ -308,7 +311,7 @@ OpenRast is faster in 33 of the 34 configurations: by 2.2× to 6.2× on the big 
 
 ## Documentation
 
-- **[docs/architecture.md](docs/architecture.md)** follows a model from the `.obj` file to the finished image: loading, the vertex stage, clipping, exact rasterization, shading, textures and the threads, with the file and function for each step.
+- **[docs/architecture.md](docs/architecture.md)** follows a model from the `.obj` or glTF file to the finished image: loading, the vertex stage, clipping, exact rasterization, shading, textures and the threads, with the file and function for each step.
 - **API reference**: `make docs` generates it from the comments in the code into `build-docs/html/index.html` (needs `doxygen` and `graphviz`). Its start page, [docs/api.md](docs/api.md), says where to begin and shows how to render a model with the classes directly. CI builds it on every push and keeps the HTML as the `api-reference` artifact of the run.
 - **[bench/RESULTS.md](bench/RESULTS.md)**: OpenRast compared with Mesa's llvmpipe.
 
@@ -318,15 +321,17 @@ OpenRast is faster in 33 of the 34 configurations: by 2.2× to 6.2× on the big 
 make test
 ```
 
-GitHub Actions (`.github/workflows/ci.yml`) builds with GCC and Clang and runs the tests on every push, again under AddressSanitizer and UBSan without GTK, fuzzes both targets for a minute, builds the API reference, installs the library and builds the example against it, and checks that OpenRast draws the same images as Mesa's llvmpipe (see [Compared with llvmpipe](#compared-with-mesa-llvmpipe)).
+GitHub Actions (`.github/workflows/ci.yml`) builds with GCC and Clang and runs the tests on every push, again under AddressSanitizer and UBSan without GTK, fuzzes the three targets for a minute each, builds the API reference, installs the library and builds the example against it, and checks that OpenRast draws the same images as Mesa's llvmpipe (see [Compared with llvmpipe](#compared-with-mesa-llvmpipe)).
 
 The tests check, among other things, that randomly jittered triangle grids and fans around a shared vertex cover every pixel exactly once (on both the float and the double path), and every MSAA sample too, that interpolation is perspective-correct, that mesh building fixes mixed winding and keeps inside-out meshes inside out, that a floor reaching behind the camera is clipped correctly, and that every thread count renders bit-for-bit the same color and depth as one thread, with and without MSAA. For MSAA they also check that a pixel whose center is covered gets exactly the color it gets without MSAA, that a pixel with only its outer samples covered never takes its color from outside the triangle, that the resolve mixes exactly k / 4 of a color, and that a mesh drawn in two calls gives the same image as drawn in one.
 
 For textures they check the per-pixel derivatives against finite differences, mip levels against an exact area average, every sampler against a reference implementation, that clipped triangles carry their texture coordinates like unclipped ones and that a texture shows up the right way round. The image decoders are tested on 97 generated files covering every PNG color type, bit depth, filter and compression mode, TGA and PNM variants, and 29 JPEGs (eight chroma subsamplings, progressive and custom scan scripts, restart intervals, 16 bit quantization tables, gray, RGB, CMYK and YCCK) that have to decode to exactly the pixels of libjpeg-turbo. Truncated and randomly corrupted files have to fail cleanly, and JPEGs patched to use unsupported or invalid features (arithmetic coding, lossless, 12 bit, fractional subsampling, an over-subscribed Huffman table, ...) have to fail with the right reason. `scripts/gen_image_fixtures.py` regenerates them; the JPEG part compiles `scripts/jpeg_fixture_tool.c` and needs the libjpeg-turbo headers (`libjpeg-turbo8-dev`). Deflate has to give back data that takes every path of the compressor (long runs, matches at the far end of the window, stored block limits, blocks of different kinds after each other) and has to compress it to about what zlib does, and encoded PNGs have to have well-formed chunks, decode to the same pixels and between them use all five row filters. The OBJ parser has to read 50,000 numbers to exactly the float `strtof()` gives (random ones, what exporters write, and decimals right next to the halfway point between two floats), lines of every length across the blocks it reads, and the same numbers in a locale with a decimal comma.
 
+The glTF loader is tested on files the tests build in memory, as `.gltf` with data URIs and as `.glb`: every component type, interleaved, sparse and quantized accessors, node transforms that turn, scale and mirror, strips and fans, instancing, materials with embedded PNG textures, texture transforms, texture coordinate sets and normal maps, the scene to show, and about 45 broken files that each have to fail with the right reason, from a cut-off `.glb` to an index past the vertices. A cube read from glTF and from OBJ has to give the same render mesh. Its JSON parser is tested on values, escapes, numbers beyond a double, nesting depth and the line and column of errors.
+
 ### Fuzzing
 
-Two [libFuzzer](https://llvm.org/docs/LibFuzzer.html) targets in `tests/fuzz/` feed random input to everything that reads files, with AddressSanitizer and UBSan: `image` runs the PNG, JPEG, TGA and PNM decoders, builds mipmaps of what they decode and sends it through the PNG encoder and back, and checks that deflate gives back the input whatever it is, `model` parses an OBJ and an MTL file, builds the mesh and renders it with every shading mode, with and without culling and MSAA, from near and far, with every lighting preset, with shadow maps of odd sizes and with bump maps read as heights and as normals. They need Clang and its runtime libraries (`clang` and `libclang-rt-18-dev` on Ubuntu 24.04):
+Three [libFuzzer](https://llvm.org/docs/LibFuzzer.html) targets in `tests/fuzz/` feed random input to everything that reads files, with AddressSanitizer and UBSan: `image` runs the PNG, JPEG, TGA and PNM decoders, builds mipmaps of what they decode and sends it through the PNG encoder and back, and checks that deflate gives back the input whatever it is, `model` parses an OBJ and an MTL file, builds the mesh and renders it with every shading mode, with and without culling and MSAA, from near and far, with every lighting preset, with shadow maps of odd sizes and with bump maps read as heights and as normals, and `gltf` reads a `.gltf` or `.glb` file, which the dictionary `tests/fuzz/gltf.dict` helps it put together, builds the mesh and renders it the same ways. They need Clang and its runtime libraries (`clang` and `libclang-rt-18-dev` on Ubuntu 24.04):
 
 ```sh
 make fuzz FUZZER=model FUZZ_TIME=600
@@ -343,7 +348,7 @@ docs/
 ├── Doxyfile                        # Doxygen settings (make docs)
 └── media/                          # The README's animations and pictures (make media)
 examples/
-├── render_obj.cpp                  # OpenRast as a library: an OBJ model into a PNG image
+├── render_obj.cpp                  # OpenRast as a library: an OBJ or glTF model into a PNG image
 └── consumer/                       # A separate CMake project that uses the installed library
 cmake/                              # Templates for the CMake package, pkg-config file and version header
 bench/
@@ -365,6 +370,8 @@ tests/
 ├── test_texture.cpp                # Texture, sampler and material tests
 ├── test_lighting.cpp               # Lights and shadow tests
 ├── test_normal_map.cpp             # Normal map tests: mtl, height maps, tangents, shading
+├── test_obj.cpp                    # OBJ parser tests: numbers, lines, faces, locales
+├── test_gltf.cpp                   # JSON and glTF tests on files built in memory
 ├── fuzz/                           # libFuzzer targets (make fuzz) and their seeds
 └── data/                           # Test images and materials
 src/
@@ -374,9 +381,10 @@ src/
 ├── cpu_check.cpp                   # Stops the program with a message on CPUs without AVX2 or FMA
 ├── gtkui/                          # GTK4 window, input handling and real-time loop
 ├── obj_parser/                     # Wavefront OBJ loader
+├── gltf/                           # glTF 2.0 loader (.gltf, .glb) and its JSON parser
 ├── image/                          # PNG, JPEG, TGA and PNM decoders, inflate; PNG encoder, deflate
 ├── render/
-│   ├── mesh.*                      # OBJ -> render mesh: triangulation, normals, winding, materials, dedupe
+│   ├── mesh.*                      # Model -> render mesh: triangulation, normals, winding, materials, dedupe
 │   ├── material.*                  # MTL parsing, finding and loading the textures
 │   ├── texture.*                   # Mipmapped textures
 │   ├── texture_sample.hpp          # AVX2 nearest, bilinear, trilinear and anisotropic sampling

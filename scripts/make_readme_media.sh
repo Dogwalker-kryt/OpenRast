@@ -54,7 +54,7 @@ turntable() {
         angles=$(awk -v i="$i" -v n="$frames" -v p="$pitch" -v a="$nod" \
             'BEGIN { t = 6.28318531 * i / n; printf "-yaw %.3f -pitch %.3f", 34.4 + 360 * i / n, p + a * sin(t) }')
         # shellcheck disable=SC2086
-        "$BIN" -obj "models/$model.obj" -w $((2 * w)) -h $((2 * h)) $angles "$@" \
+        "$BIN" -model "models/$model.obj" -w $((2 * w)) -h $((2 * h)) $angles "$@" \
             -ppm "$(printf '%s/%03d.ppm' "$dir" "$i")" >/dev/null
     done
 }
@@ -101,7 +101,7 @@ if wanted filtering; then
     k=0
     for filter in nearest bilinear trilinear anisotropic; do
         # rendered taller and cut, so that the plane fills the picture instead of an empty sky
-        "$BIN" -obj models/checker_plane.obj -w 296 -h 300 -yaw 20 -pitch 12 -zoom 0.25 -filter "$filter" \
+        "$BIN" -model models/checker_plane.obj -w 296 -h 300 -yaw 20 -pitch 12 -zoom 0.25 -filter "$filter" \
             -ppm "$WORK/$filter.ppm" >/dev/null
         inputs+=(-i "$WORK/$filter.ppm")
         pad=""
@@ -117,7 +117,7 @@ if wanted msaa; then
     # the same crop of the knot without and with msaa, every pixel scaled to 3 x 3 so the edges can be seen
     echo "rendering msaa ..."
     for samples in 1 4; do
-        "$BIN" -obj models/knot_100k.obj -w 480 -h 300 -yaw 60 -pitch 25 -zoom 0.8 -msaa "$samples" \
+        "$BIN" -model models/knot_100k.obj -w 480 -h 300 -yaw 60 -pitch 25 -zoom 0.8 -msaa "$samples" \
             -ppm "$WORK/msaa$samples.ppm" >/dev/null
     done
     crop="crop=110:80:205:70,scale=330:240:flags=neighbor"
@@ -164,7 +164,7 @@ EOF
 set -eu
 openbox --config-file "$WORK/openbox.xml" >/dev/null 2>&1 &
 sleep 1
-"$BIN" -gtk -obj models/knot_100k.obj -w 640 -h 320 >/dev/null 2>&1 &
+"$BIN" -gtk -model models/knot_100k.obj -w 640 -h 320 >/dev/null 2>&1 &
 viewer=$!
 window=$(xdotool search --sync --onlyvisible --name '^OpenRast' | head -1)
 xdotool mousemove 799 479         # the pointer waits outside the window

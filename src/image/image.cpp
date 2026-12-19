@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <new>
 
 namespace openrast {
@@ -269,7 +270,11 @@ bool image_decode(const uint8_t *data, const size_t size, const char *name, imag
 }
 
 bool image_load(const char *path, image_t *out, std::string *error) try {
-    FILE *file = std::fopen(path, "rb");
+    // closed also when memory runs out
+    struct closer_t {
+        void operator()(FILE *file) const { std::fclose(file); }
+    };
+    std::unique_ptr<FILE, closer_t> file(std::fopen(path, "rb"));
     if (!file) {
         if (error) *error = std::strerror(errno);
         return false;
@@ -278,9 +283,9 @@ bool image_load(const char *path, image_t *out, std::string *error) try {
     std::vector<uint8_t> bytes;
     uint8_t buffer[1 << 16];
     size_t n;
-    while ((n = std::fread(buffer, 1, sizeof(buffer), file)) > 0) bytes.insert(bytes.end(), buffer, buffer + n);
-    const bool read_error = std::ferror(file);
-    std::fclose(file);
+    while ((n = std::fread(buffer, 1, sizeof(buffer), file.get())) > 0) bytes.insert(bytes.end(), buffer, buffer + n);
+    const bool read_error = std::ferror(file.get());
+    file.reset();
     if (read_error) return fail(error, "read error");
 
     return image_decode(bytes.data(), bytes.size(), path, out, error);

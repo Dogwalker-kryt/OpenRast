@@ -1,6 +1,6 @@
 # How OpenRast works
 
-This document follows a model from the `.obj` file to the finished image: what happens once when it is loaded,
+This document follows a model from the `.obj` or glTF file to the finished image: what happens once when it is loaded,
 what happens every frame, which file does what and why it is done that way. It is meant for reading the code
 alongside; function and file names are given so they can be searched for. The generated API reference
 (`make docs`, see the [README](../README.md#documentation)) lists every type and function with its comment.
@@ -14,6 +14,8 @@ flowchart TD
         mtl --> img["image_load()<br/>image/*.cpp: PNG, JPEG, TGA, PNM"]
         img --> mesh["mesh_build()<br/>render/mesh.cpp"]
         obj --> mesh
+        gltf["or gltf_load()<br/>gltf/gltf.cpp, gltf/json.cpp"] --> img
+        gltf --> mesh
         mesh --> tex["texture_build()<br/>render/texture.cpp: mip levels"]
         tex --> fit["fit_model_matrix(), fit_camera_distance()<br/>render/camera.hpp"]
     end
@@ -51,10 +53,11 @@ flowchart TD
 | `src/cpu_check.cpp` | Stops the program with a message on a CPU without AVX2 or FMA, before anything else of it runs. It is compiled for any x86-64 CPU |
 | `src/application.hpp` | Application state, `load_model()`, `rasterize_frame()`, `run_benchmark()` |
 | `src/obj_parser/` | Wavefront OBJ parser, written in C |
+| `src/gltf/` | glTF 2.0 loader: `.gltf` and `.glb`, their buffers, the node tree and materials, into what the OBJ path gives; and its JSON parser |
 | `src/render/material.*` | MTL parsing, finding texture files on disk, loading them |
 | `src/image/` | Image decoders written from scratch: PNG with its own inflate, JPEG, TGA, PNM; and the PNG encoder with its own deflate |
 | `src/render/texture.*`, `texture_sample.hpp` | Mipmapped textures and the AVX2 samplers |
-| `src/render/mesh.*` | Turns the parsed OBJ into a render mesh |
+| `src/render/mesh.*` | Turns the parsed model into a render mesh; `mesh_load()` picks the loader by extension |
 | `src/render/camera.hpp` | Orbit camera, view and projection matrices, fitting the model into view |
 | `src/render/renderer.*` | `renderer_t`: sets up a frame and picks the policy of the shade mode |
 | `src/render/renderer_detail.hpp` | The frame: vertex stage, clipping, binning, tiles, threads, the policies |
@@ -67,7 +70,7 @@ flowchart TD
 | `src/rasterizer/simd/triangle_shaded_avx2.hpp` | The rasterizer: exact edge functions, depth test, interpolation |
 | `src/rasterizer/Framebuffer/` | `FB2` color buffer, `DB` depth buffer, PPM output |
 | `src/gtkui/` | The GTK4 window |
-| `src/rasterizer/openrast_rasterizer.hpp`, `simd/triangle_avx2.hpp` | The older flat-color path, used for the demo triangles without `-obj` |
+| `src/rasterizer/openrast_rasterizer.hpp`, `simd/triangle_avx2.hpp` | The older flat-color path, used for the demo triangles without `-model` |
 | `examples/render_obj.cpp` | The smallest program that renders a model with the library |
 | `cmake/` | Templates for the installed CMake package, the pkg-config file and `openrast_version.h` |
 
@@ -110,7 +113,33 @@ their own thread to the C locale while they run (`uselocale()`).
    the decoder from the file's first bytes; TGA has no signature and is chosen by the `.tga` ending. Images with more
    than `IMAGE_MAX_PIXELS` pixels (as many as 8192 × 8192) or a side longer than 16384 are rejected when the header is
    read, before the pixels are allocated.
-3. **`mesh_build()`** turns the OBJ into what the renderer draws:
+
+   **glTF files** (`.gltf`, `.glb`) take the place of steps 1 and 2: **`gltf_load()`** fills the same `obj_model` and
+   material library, so everything after it works the same for both formats.
+   - `json_parse()` (`gltf/json.cpp`) reads the JSON by recursive descent, at most 128 levels deep, with `strtod()` in
+     the C locale for the numbers. Objects keep their members sorted by name, so a lookup takes log n steps even in an
+     object with a million members; of members with the same name the last one counts. A `.glb` is a header and
+     chunks: the JSON, then the binary chunk that buffer 0 without a uri stands for.
+   - Buffers come from the binary chunk, a base64 data URI or a file next to the model (percent escapes decoded, found
+     with `find_file()` like textures). Before an accessor is read, its offset, count, stride and component type are
+     checked against its buffer view and the view against its buffer, so the reads that follow can't leave them;
+     sparse accessors replace their elements afterwards, and an accessor without a buffer view is zeros.
+   - The nodes of the scene (the one the file names, else the first; without scenes the nodes nobody has as a child;
+     without nodes every mesh) are walked with a stack, their transforms multiplied in double. glTF gives every node
+     one place in the tree: a node listed again, also one that would close a cycle, is left out there, so the walk
+     visits each node once. `EXT_mesh_gpu_instancing` places a mesh once per instance.
+   - Every triangle primitive (lists, strips and fans; points and lines are left out) adds its vertices moved into the
+     scene: positions by the node's transform, normals by its inverse transpose, which is the cofactor matrix. A
+     transform that mirrors turns the triangles inside out, so their corners get swapped. A primitive without normals
+     gets one flat normal per triangle, as the glTF specification says; the crease angle doesn't apply to glTF.
+   - Texture coordinates get the material's `KHR_texture_transform` (offset, rotation and scale) applied, from the
+     set its texture names (`TEXCOORD_n`), then their `v` is flipped to OBJ's, which counts from the bottom.
+   - Materials keep their base color (glTF's linear factor turned into the sRGB value the shaders use), its texture
+     and the normal map, which `normal_map_from_normals()` gets with its `scale`. Each image is decoded once.
+   - The file can't make the loader take more than it may: more than `GLTF_MAX_TRIANGLES` triangles (2^25), three
+     times as many vertices, or as many placements of primitives that add none, fail with a reason, since nodes and
+     instances can place one mesh again and again.
+3. **`mesh_build()`** turns the parsed model into what the renderer draws:
    - Polygons are fan-triangulated.
    - Triangles whose winding disagrees with their neighbours get flipped (`orient_consistently()`): it walks connected pieces
      through shared edges, and every piece keeps the side that most of its area already had. The neighbour across each
@@ -128,7 +157,8 @@ their own thread to the C locale while they run (`uselocale()`).
    - With normal maps every vertex gets a **tangent**: the direction in which u grows, averaged over its triangles by
      area and made perpendicular to its normal, plus the handedness in w. The bitangent, where v grows, is
      `w · cross(normal, tangent)` and is computed per pixel instead of stored.
-   - `v` is flipped, because OBJ counts it from the bottom and images are stored from the top row down.
+   - `v` is flipped, because OBJ counts it from the bottom and images are stored from the top row down (the glTF
+     loader flipped glTF's to OBJ's before).
    - Per triangle it stores a face normal, a face color and a texture index; per mesh it notes whether every vertex has
      the same color (`uniform_color`), so the shaders can skip interpolating it.
    - If at least one triangle has a texture or a normal map, every image becomes a texture with **`texture_build()`**,
@@ -139,7 +169,8 @@ their own thread to the C locale while they run (`uselocale()`).
 4. **`fit_model_matrix()`** and **`fit_camera_distance()`** put the model in a unit sphere at the origin and move the
    camera back until that sphere fits the view.
 
-For programs that use the library, `mesh_load_obj()` does steps 1 to 3 in one call.
+For programs that use the library, `mesh_load()` does steps 1 to 3 in one call, for either format by the file's
+extension; `mesh_load_obj()` reads OBJ whatever the name.
 
 ## A frame
 
@@ -424,6 +455,6 @@ was checked with Python's zlib and Pillow too.
 ## The older flat-color path
 
 `src/rasterizer/openrast_rasterizer.hpp` and `simd/triangle_avx2.hpp` are the first rasterizer of the project: lines,
-and triangles in one color, with or without a depth buffer. Without `-obj` the program draws its four demo triangles
+and triangles in one color, with or without a depth buffer. Without `-model` the program draws its four demo triangles
 with it. The renderer above doesn't use it. `Framebuffer<W, H>` in `Framebuffer.hpp` is a framebuffer whose size is
 fixed at compile time; the renderer uses the runtime-sized `FB2` instead.

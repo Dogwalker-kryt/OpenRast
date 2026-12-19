@@ -34,7 +34,8 @@ void print_usage() {
     printf(
         "usage: openrast [options]\n"
         "\n"
-        "  -obj <path>        render a wavefront .obj model instead of the demo triangles\n"
+        "  -model <path>      render a model instead of the demo triangles: wavefront .obj, glTF 2.0 .gltf or .glb\n"
+        "  -obj <path>        the same as -model\n"
         "  -gtk               open the interactive window\n"
         "  -png <path>        write the rendered frame as a png image\n"
         "  -ppm <path>        write the rendered frame as a binary ppm image\n"
@@ -133,9 +134,9 @@ bool parse_args(const int argc, char **argv, application_t *state, bool *show_he
             state->use_depth_buffer = true;
         } else if (is("-cull")) {
             state->settings.cull_backfaces = true;
-        } else if (is("-obj")) {
+        } else if (is("-model", "-obj")) {
             if (!need_value("a file path")) return false;
-            state->obj_file_path = value;
+            state->model_path = value;
             ++i;
         } else if (is("-png")) {
             if (!need_value("a file name")) return false;
@@ -258,7 +259,7 @@ int run(application_t *state, const int argc, char **argv) {
         return 0;
     }
 
-    if (state->obj_file_path && !load_model(state)) return -1;
+    if (state->model_path && !load_model(state)) return -1;
 
     // -yaw and -pitch are already in the camera, the distance only exists now that the model is fitted
     camera_orbit(&state->camera, state->camera.yaw, state->camera.pitch);

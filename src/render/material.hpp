@@ -68,6 +68,12 @@ struct material_library_t {
 std::string find_file(const std::string &path);
 
 /**
+ * @brief the bytes of a whole file
+ * @return false when it can't be opened or read, a directory for example
+ */
+bool read_file(const std::string &path, std::vector<uint8_t> *bytes);
+
+/**
  * @brief reads the mtllib files of model and the textures they use, relative to the directory of obj_path
  * @note bump maps become normal maps: gray ones with normal_map_from_heights(), the others and those of norm
  *       statements with normal_map_from_normals()

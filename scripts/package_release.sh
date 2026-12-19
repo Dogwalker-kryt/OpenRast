@@ -37,7 +37,7 @@ done
 
 # the tests and a render with the program that goes into the zip
 "$BUILD/openrast_tests" >/dev/null
-"$BUILD/openrast" -obj "$STAGE/models/bumpy_torus.obj" -w 320 -h 240 -lights sun -shadows -floor \
+"$BUILD/openrast" -model "$STAGE/models/bumpy_torus.obj" -w 320 -h 240 -lights sun -shadows -floor \
     -png "$BUILD/check.png" >/dev/null
 
 cp "$BUILD/openrast" "$STAGE/"
@@ -59,10 +59,10 @@ Needs
     if GTK 4 is missing: sudo apt install libgtk-4-1   /   sudo dnf install gtk4   /   sudo pacman -S gtk4
 
 Try it
-  ./openrast -gtk -obj models/knot_100k.obj
-  ./openrast -gtk -obj models/bumpy_torus.obj -lights sun -shadows -floor
-  ./openrast -obj models/textured_torus.obj -w 1920 -h 1080 -msaa 4 -png torus.png    render into an image
-  ./openrast -obj models/knot_100k.obj -bench 200                                   benchmark
+  ./openrast -gtk -model models/knot_100k.obj
+  ./openrast -gtk -model models/bumpy_torus.obj -lights sun -shadows -floor
+  ./openrast -model models/textured_torus.obj -w 1920 -h 1080 -msaa 4 -png torus.png  render into an image
+  ./openrast -model models/knot_100k.obj -bench 200                                 benchmark
   ./openrast -help lists all options.
 
 In the window

@@ -66,10 +66,10 @@ $(MODELS_DIR)/%.obj:
 models: $(ALL_MODELS)
 
 gtk: build $(MODEL)
-	$(BIN) -gtk -obj $(MODEL) -z $(SIZE_ARGS) $(ARGS)
+	$(BIN) -gtk -model $(MODEL) -z $(SIZE_ARGS) $(ARGS)
 
 bench: build $(MODEL)
-	$(BIN) -obj $(MODEL) -z -bench $(FRAMES) $(SIZE_ARGS) $(ARGS)
+	$(BIN) -model $(MODEL) -z -bench $(FRAMES) $(SIZE_ARGS) $(ARGS)
 
 test: build
 	$(BUILD_DIR)/openrast_tests
@@ -91,7 +91,8 @@ fuzz:
 	python3 tests/fuzz/make_seeds.py $(FUZZ_DIR)/seeds
 	mkdir -p $(FUZZ_DIR)/corpus-$(FUZZER)
 	$(FUZZ_DIR)/fuzz_$(FUZZER) $(FUZZ_DIR)/corpus-$(FUZZER) $(FUZZ_DIR)/seeds/$(FUZZER) \
-		-max_total_time=$(FUZZ_TIME) -rss_limit_mb=3000 -timeout=20 -artifact_prefix=$(FUZZ_DIR)/ $(ARGS)
+		-max_total_time=$(FUZZ_TIME) -rss_limit_mb=3000 -timeout=20 -artifact_prefix=$(FUZZ_DIR)/ \
+		$(if $(wildcard tests/fuzz/$(FUZZER).dict),-dict=tests/fuzz/$(FUZZER).dict) $(ARGS)
 
 # results in build-compare/results.txt (raw) and results.md, see bench/RESULTS.md. QUICK=1 runs a short subset
 compare:
