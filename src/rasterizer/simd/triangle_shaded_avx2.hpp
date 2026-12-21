@@ -467,6 +467,20 @@ struct shader_depth_only<Shader, std::void_t<decltype(Shader::DEPTH_ONLY)>> {
 };
 
 /**
+ * @brief a shader that has static constexpr bool POSITION = true gets told where its pixels are, with
+ *        shade(var, ddx, ddy, x, y): the leftmost of the 8 pixels. ddx and ddy are null without DERIVATIVES
+ */
+template <typename Shader, typename = void>
+struct shader_position {
+    static constexpr bool value = false;
+};
+
+template <typename Shader>
+struct shader_position<Shader, std::void_t<decltype(Shader::POSITION)>> {
+    static constexpr bool value = Shader::POSITION;
+};
+
+/**
  * @brief a shader that has static constexpr bool CUTOUT = true can leave out pixels, as if the surface had holes:
  *        when its member cutout is set, cover(var, ddx, ddy) gives the lanes that stay, before their depth gets
  *        written. msaa asks cover_slope(var, ddx, ddy) instead: its margin is how far a pixel is from being left out
@@ -726,7 +740,9 @@ inline void fill_triangle_core(const sample_target_t &target, const raster_trian
 
                 if constexpr (!DEPTH_ONLY) {
                     __m256i color;
-                    if constexpr (N == 0) {
+                    if constexpr (shader_position<Shader>::value) {
+                        color = shader.shade(var, D > 0 ? ddx : nullptr, D > 0 ? ddy : nullptr, tile_x, y);
+                    } else if constexpr (N == 0) {
                         color = shader.shade(nullptr);
                     } else if constexpr (D > 0) {
                         color = shader.shade(var, ddx, ddy);
@@ -780,7 +796,7 @@ inline void fill_triangle_edges(const sample_target_t &target, const raster_tria
  *        it only runs for pixels that passed the depth test. with static constexpr bool DEPTH_ONLY = true it
  *        never runs and only the depth gets written, target.color can be null then. with static constexpr bool
  *        CUTOUT = true and its member cutout set, its cover() can leave out pixels after the depth test, see
- *        shader_cutout
+ *        shader_cutout. shader_derivatives and shader_position say what else shade() can get
  * @note the edge functions are computed exactly (in float for small triangles, in double for big ones), so
  *       the top left rule works: triangles sharing edges or vertices never leave a gap or draw a pixel (or sample) twice
  * @note the result of a pixel never depends on bounds, so splitting the screen into tiles gives the same image

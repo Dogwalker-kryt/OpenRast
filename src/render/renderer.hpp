@@ -7,6 +7,7 @@
 
 #include "../rasterizer/Framebuffer/Framebuffer.hpp"
 #include "camera.hpp"
+#include "environment.hpp"
 #include "lighting.hpp"
 #include "mesh.hpp"
 #include "shadow_map.hpp"
@@ -20,13 +21,15 @@ enum shade_mode_t : uint8_t {
     SHADE_FLAT,    // one color per triangle
     SHADE_SMOOTH,  // per pixel lighting with interpolated normals
     SHADE_NORMALS, // view space normals as colors
+    SHADE_PBR,     // physically based: metal, plastic, rough and polished surfaces (mesh_t::surfaces) in the light of
+                   // an environment and of the lights
     SHADE_MODE_COUNT
 };
 
 const char *shade_mode_name(shade_mode_t mode);
 
 /**
- * @return false if name isn't one of "flat", "smooth", "normals"
+ * @return false if name isn't one of "flat", "smooth", "normals", "pbr"
  */
 bool shade_mode_parse(const char *name, shade_mode_t *mode);
 
@@ -41,15 +44,24 @@ struct render_settings_t {
     shade_mode_t shade = SHADE_SMOOTH;
     bool cull_backfaces = false; // only correct for closed models, open ones get holes where you see their back
     texture_filter_t filter = FILTER_TRILINEAR;
-    // smooth shading: the normal maps of the materials (mesh_t::tangents) bump the surface. false draws it as if
-    // there were none
+    // smooth and pbr shading: the normal maps of the materials (mesh_t::tangents) bump the surface. false draws it as
+    // if there were none
     bool normal_maps = true;
     // samples per pixel: 1, or 4 for 4x msaa (smooth edges, shaded once per pixel), anything else counts as 1
     uint8_t msaa = 1;
-    lighting_t lighting; // flat and smooth shading, the default is one light that moves with the camera
-    // flat and smooth shading: the light of lighting this map was aimed with gets blocked where the map says so.
+    // every shading but normals, the default is one light that moves with the camera. for pbr shading the diffuse color
+    // of a light is linear, its specular color doesn't matter (the surfaces say how they mirror it), and instead of the
+    // ambient light there is the environment
+    lighting_t lighting;
+    // every shading but normals: the light of lighting this map was aimed with gets blocked where the map says so.
     // null = no shadows. the map is read, not copied, it has to stay as it is during render_mesh()
     const shadow_map_t *shadows = nullptr;
+
+    // pbr shading: the light from all around and what polished surfaces mirror. null = environment_studio(). it is
+    // read, not copied, like shadows
+    const environment_t *environment = nullptr;
+    float environment_brightness = 1.0f;
+    float exposure = 1.0f; // pbr shading: all light times this, like the exposure of a camera
 };
 
 /**

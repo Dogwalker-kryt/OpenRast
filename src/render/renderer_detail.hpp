@@ -4,10 +4,11 @@
  * @file
  * @brief the inside of renderer_t: vertex stage, rejecting and clipping, binning into tiles, drawing the tiles on all
  *        threads, the shade mode policies. not part of the library's interface: renderer.cpp includes it, and so do
- *        the files that compile the textured draws, so the three build in parallel (renderer_textured*.cpp)
+ *        the files that compile the textured and the pbr draws, so they all build in parallel (renderer_*.cpp)
  */
 
 #include "renderer.hpp"
+#include "pbr.hpp"
 #include "shading.hpp"
 #include "../rasterizer/simd/triangle_shaded_avx2.hpp"
 #include "thread_pool.hpp"
@@ -27,10 +28,10 @@ using openrast::simd::raster_triangle_t;
  */
 struct render_scratch_t {
     std::vector<vec4f_t> screen;    // x and y in pixels, NDC depth, 1 / w. only set when in front of the near plane
-    std::vector<vec3f_t> normals;   // view space, only set when the shade mode needs them
+    std::vector<vec3f_t> normals;   // view space (world space for SHADE_PBR), only set when the shade mode needs them
     std::vector<uint16_t> outcodes; // clip planes the vertex is outside of
     std::vector<vec3f_t> shadow;    // shadow map texel x, y and NDC depth, only set with shadows
-    std::vector<vec3f_t> tangents;  // view space, only set with normal maps
+    std::vector<vec3f_t> tangents;  // in the space of the normals, only set with normal maps
 };
 
 enum outcode_bits : uint16_t {
@@ -119,12 +120,12 @@ struct frame_t {
     const mesh_t *mesh;
     const render_scratch_t *scratch;
     mat4f_t mvp;
-    mat3f_t normal_matrix; // model space -> view space, without the scale
+    mat3f_t normal_matrix; // model space -> view space (world space for SHADE_PBR), without the scale
     frame_lights_t lights;
     float half_width;
     float half_height;
     bool cull_backfaces;
-    bool tangents; // smooth shading with normal maps: transform_vertices() fills scratch->tangents
+    bool tangents; // shading with normal maps: transform_vertices() fills scratch->tangents
 
     // shadows: transform_vertices() fills scratch->shadow and the policies with Shadow read it
     bool shadows;
@@ -337,44 +338,70 @@ struct textured_flat_policy_t {
 };
 
 /**
+ * @brief the varyings of the shaders that light textured meshes per pixel: the normal, the tangent with NormalMap, u v
+ *        when Textured, rgb when VertexColor and the shadow map coordinates when Shadow. Shader says where they go
+ */
+template <typename Shader, bool Textured, bool NormalMap, bool VertexColor, bool Shadow>
+__always_inline void load_lit_varyings(const frame_t &frame, const uint32_t vertex, const float facing, float *out) {
+    const vec3f_t n = frame.scratch->normals[vertex];
+    out[0] = n.x * facing;
+    out[1] = n.y * facing;
+    out[2] = n.z * facing;
+    if constexpr (NormalMap) {
+        const vec3f_t t = frame.scratch->tangents[vertex];
+        out[Shader::TANGENT] = t.x * facing;
+        out[Shader::TANGENT + 1] = t.y * facing;
+        out[Shader::TANGENT + 2] = t.z * facing;
+    }
+    if constexpr (Textured) {
+        const vec2f_t uv = frame.mesh->uvs[vertex];
+        out[Shader::UV] = uv.x;
+        out[Shader::UV + 1] = uv.y;
+    }
+    if constexpr (VertexColor) {
+        const vec3f_t c = frame.mesh->colors[vertex];
+        out[Shader::COLOR] = c.x;
+        out[Shader::COLOR + 1] = c.y;
+        out[Shader::COLOR + 2] = c.z;
+    }
+    if constexpr (Shadow) load_shadow(frame, vertex, out + Shader::SHADOW);
+}
+
+/**
+ * @brief copies those varyings, the normal and with NormalMap the tangent turn with the facing
+ */
+template <typename Shader, bool NormalMap>
+__always_inline void copy_lit_varyings(const float *var, const float facing, float *out) {
+    constexpr int TURNED = NormalMap ? 6 : 3;
+    for (int i = 0; i < TURNED; ++i) out[i] = var[i] * facing;
+    for (int i = TURNED; i < Shader::VARYINGS; ++i) out[i] = var[i];
+}
+
+/**
+ * @return the handedness of the tangents of a triangle times its facing. its corners all have the same one, mesh_build()
+ *         doesn't share vertices across it
+ */
+__always_inline float bitangent_sign(const mesh_t &mesh, const size_t triangle, const float facing) {
+    return mesh.tangents[mesh.indexes[triangle * 3]].w * facing;
+}
+
+/**
  * @brief texture times color, lit per pixel like smooth_policy_t
  */
 template <bool VertexColor, bool Shadow, bool NormalMap = false>
 struct textured_smooth_policy_t {
     using shader_t = textured_shader_t<true, VertexColor, Shadow, NormalMap>;
     static constexpr int N = shader_t::VARYINGS;
-    // the normal, and with normal maps the tangent, turn with the facing
-    static constexpr int TURNED = NormalMap ? 6 : 3;
     texture_filter_t filter;
     __m256 base_r, base_g, base_b;
     const light8_t *light;
 
     __always_inline void load(const frame_t &frame, const uint32_t vertex, const float facing, float *out) const {
-        const vec3f_t n = frame.scratch->normals[vertex];
-        const vec2f_t uv = frame.mesh->uvs[vertex];
-        out[0] = n.x * facing;
-        out[1] = n.y * facing;
-        out[2] = n.z * facing;
-        if constexpr (NormalMap) {
-            const vec3f_t t = frame.scratch->tangents[vertex];
-            out[shader_t::TANGENT] = t.x * facing;
-            out[shader_t::TANGENT + 1] = t.y * facing;
-            out[shader_t::TANGENT + 2] = t.z * facing;
-        }
-        out[shader_t::UV] = uv.x;
-        out[shader_t::UV + 1] = uv.y;
-        if constexpr (VertexColor) {
-            const vec3f_t c = frame.mesh->colors[vertex];
-            out[shader_t::COLOR] = c.x;
-            out[shader_t::COLOR + 1] = c.y;
-            out[shader_t::COLOR + 2] = c.z;
-        }
-        if constexpr (Shadow) load_shadow(frame, vertex, out + shader_t::SHADOW);
+        load_lit_varyings<shader_t, true, NormalMap, VertexColor, Shadow>(frame, vertex, facing, out);
     }
 
     __always_inline void copy(const float *var, const float facing, float *out) const {
-        for (int i = 0; i < TURNED; ++i) out[i] = var[i] * facing;
-        for (int i = TURNED; i < N; ++i) out[i] = var[i];
+        copy_lit_varyings<shader_t, NormalMap>(var, facing, out);
     }
 
     __always_inline shader_t shader(const frame_t &frame, const size_t triangle, [[maybe_unused]] const float facing) const {
@@ -385,9 +412,8 @@ struct textured_smooth_policy_t {
         s.normal_map = nullptr;
         s.bitangent_sign = _mm256_setzero_ps();
         if constexpr (NormalMap) {
-            // the corners of a triangle all have its handedness, mesh_build() doesn't share vertices across it
             s.normal_map = &frame.mesh->textures[frame.mesh->triangle_normal_maps[triangle]];
-            s.bitangent_sign = _mm256_set1_ps(frame.mesh->tangents[frame.mesh->indexes[triangle * 3]].w * facing);
+            s.bitangent_sign = _mm256_set1_ps(bitangent_sign(*frame.mesh, triangle, facing));
         }
         s.light = light;
         for (int i = 0; i < 3; ++i) s.lit[i] = s.shine[i] = s.shadow_lit[i] = s.shadow_shine[i] = _mm256_setzero_ps();
@@ -396,6 +422,51 @@ struct textured_smooth_policy_t {
         s.base_b = base_b;
         s.shadow = &frame.shadow;
         s.filter = filter;
+        return s;
+    }
+};
+
+/**
+ * @brief physically based shading, see pbr.hpp
+ */
+template <bool Textured, bool NormalMap, bool VertexColor, bool Shadow>
+struct pbr_policy_t {
+    using shader_t = pbr_shader_t<Textured, NormalMap, VertexColor, Shadow>;
+    static constexpr int N = shader_t::VARYINGS;
+    const pbr_frame_t *pbr;
+    const pbr_surface_t *surfaces; // those of the mesh
+    const uint32_t *triangle_surfaces; // null = all triangles have the first one
+
+    __always_inline void load(const frame_t &frame, const uint32_t vertex, const float facing, float *out) const {
+        load_lit_varyings<shader_t, Textured, NormalMap, VertexColor, Shadow>(frame, vertex, facing, out);
+    }
+
+    __always_inline void copy(const float *var, const float facing, float *out) const {
+        copy_lit_varyings<shader_t, NormalMap>(var, facing, out);
+    }
+
+    __always_inline shader_t shader(const frame_t &frame, const size_t triangle, [[maybe_unused]] const float facing) const {
+        shader_t s;
+        s.frame = pbr;
+        s.surface = triangle_surfaces ? &surfaces[triangle_surfaces[triangle]] : surfaces;
+        s.texture = nullptr;
+        s.normal_map = nullptr;
+        s.bitangent_sign = 0.0f;
+        s.cutout = false;
+        s.cutoff = _mm256_setzero_ps();
+        if constexpr (Textured) {
+            // textures[0] is plain white, there is nothing to look up
+            const uint32_t index = frame.mesh->triangle_textures[triangle];
+            if (index != 0) {
+                s.texture = &frame.mesh->textures[index];
+                s.cutout = s.texture->alpha_cutoff > 0.0f;
+                s.cutoff = _mm256_set1_ps(s.texture->alpha_cutoff * 255.0f);
+            }
+        }
+        if constexpr (NormalMap) {
+            s.normal_map = &frame.mesh->textures[frame.mesh->triangle_normal_maps[triangle]];
+            s.bitangent_sign = bitangent_sign(*frame.mesh, triangle, facing);
+        }
         return s;
     }
 };
@@ -1083,6 +1154,7 @@ struct render_state_t {
     std::vector<bin_chunk_t> chunks;
     std::vector<tile_work_t> tile_order;
     std::vector<uint32_t> tile_entries;
+    std::vector<pbr_surface_t> surfaces; // those of the mesh, for SHADE_PBR
     msaa_buffers_t msaa;
 
     explicit render_state_t(const unsigned threads) : pool(threads) {}
@@ -1228,5 +1300,23 @@ void draw_textured(const textured_draw_t &d) {
 
 extern template void draw_textured<false>(const textured_draw_t &d);
 extern template void draw_textured<true>(const textured_draw_t &d);
+
+/**
+ * @brief what render_mesh() hands over to draw a mesh with SHADE_PBR
+ */
+struct pbr_draw_t {
+    render_state_t *state;
+    const frame_t *frame;
+    const tile_grid_t *grid;
+    bool tiled;               // see render_state_t::draw()
+    const color_t *clear_color;
+    msaa_buffers_t *samples;
+    const pbr_frame_t *pbr;   // its surfaces are in state->surfaces
+};
+
+/**
+ * @brief draws a mesh with SHADE_PBR. compiled in renderer_pbr.cpp, like the textured draws in files of their own
+ */
+void draw_pbr(const pbr_draw_t &d);
 
 } // namespace openrast::render_detail

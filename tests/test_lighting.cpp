@@ -684,6 +684,36 @@ void test_shadow_unusable() {
     CHECK(render(renderer, sphere, camera, settings) == normals_shadowed, "unusable shadows: the normals mode got shadows");
 }
 
+/**
+ * @brief a model that is 4 times as big, seen from 4 times as far away, looks the same in every shade mode: the scale of
+ *        the model matrix must not make its normals longer
+ */
+void test_scaled_model() {
+    renderer_t renderer(2);
+    const mat4f_t scaled = mat4f_scale(4.0f);
+    const camera_t camera = test_camera();
+    camera_t far_camera = camera;
+    far_camera.distance *= 4.0f;
+    far_camera.near *= 4.0f;
+    far_camera.far *= 4.0f;
+    for (const bool textured : {false, true}) {
+        const mesh_t sphere = make_sphere(textured);
+        for (int shade = 0; shade < SHADE_MODE_COUNT; ++shade) {
+            render_settings_t settings;
+            settings.shade = static_cast<shade_mode_t>(shade);
+            settings.lighting = lighting_preset(LIGHTING_STUDIO);
+            const std::vector<uint32_t> expected = render(renderer, sphere, camera, settings);
+            buffers_t buf(W, H);
+            renderer.render_mesh(buf.fb, buf.db, &sphere, &scaled, &far_camera, &settings, &BACKGROUND);
+            int worst = 0;
+            for (size_t p = 0; p < expected.size(); ++p) {
+                for (const int shift : {0, 8, 16}) worst = std::max(worst, std::abs(channel(buf.fb->buffer[p], shift) - channel(expected[p], shift)));
+            }
+            CHECK(worst <= 1, "scaled model: %s shading%s is %d of 255 off", shade_mode_name(settings.shade), textured ? " with a texture" : "", worst);
+        }
+    }
+}
+
 } // namespace
 
 void run_lighting_tests() {
@@ -691,6 +721,7 @@ void run_lighting_tests() {
     test_light_channels();
     test_light_spaces();
     test_unusable_lights();
+    test_scaled_model();
     test_shadow_lookup();
     test_shadow_under_square();
     test_shadow_no_acne();

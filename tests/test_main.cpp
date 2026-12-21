@@ -666,9 +666,10 @@ static void test_threads_match_single_textured(const char *name, const bool norm
     }
 
     std::vector<render_settings_t> settings_list;
-    for (const shade_mode_t shade : {SHADE_FLAT, SHADE_SMOOTH}) {
+    for (const shade_mode_t shade : {SHADE_FLAT, SHADE_SMOOTH, SHADE_PBR}) {
         if (normal_maps && shade == SHADE_FLAT) continue; // only per pixel lighting uses them
         for (int filter = 0; filter < FILTER_COUNT; ++filter) {
+            if (shade == SHADE_PBR && filter != FILTER_TRILINEAR) continue; // it takes the same code for all of them
             for (const bool cull : {false, true}) {
                 render_settings_t settings;
                 settings.shade = shade;
@@ -1194,6 +1195,7 @@ constexpr test_group_t GROUPS[] = {
     {"texture", run_texture_tests},
     {"lighting", run_lighting_tests},
     {"environment", run_environment_tests},
+    {"pbr", run_pbr_tests},
     {"normal_map", run_normal_map_tests},
     {"obj", run_obj_tests},
     {"gltf", run_gltf_tests},

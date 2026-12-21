@@ -45,6 +45,22 @@ struct mtl_material_t {
 std::vector<mtl_material_t> mtl_parse(const std::string &text);
 
 /**
+ * @brief how a material reflects light, for SHADE_PBR. its base color is the color and the texture that the other shade
+ *        modes use too
+ */
+struct surface_t {
+    // 0 = plastic, wood, stone, ...: scatters light in its base color and mirrors a bit of it (4 % straight ahead) in
+    // white. 1 = metal: mirrors light in its base color and scatters none
+    float metallic = 0.0f;
+    float roughness = 0.5f;               // 0 = polished like a mirror, 1 = dull
+    vec3f_t emissive = {0.0f, 0.0f, 0.0f}; // light it gives off by itself, linear: 1 is as bright as white in full light
+    // textures that say it for every texel, -1 = none. in a material_t they are indexes into
+    // material_library_t::images, in a mesh_t into mesh_t::textures
+    int surface_map = -1;  // green times roughness, blue times metallic, red is how much light from all around gets there
+    int emissive_map = -1; // a color, times emissive
+};
+
+/**
  * @brief a material ready for mesh_build()
  */
 struct material_t {
@@ -57,6 +73,7 @@ struct material_t {
     // there is no map_Kd
     vec2f_t uv_scale = {1.0f, 1.0f};
     vec2f_t uv_offset = {0.0f, 0.0f};
+    surface_t surface;
     // a cutout material, leaves and fences for example: where the alpha of its texture is less than this (from 0 to
     // 1) the surface is left out. 0 = the alpha doesn't matter. it takes a texture, without one the surface is solid
     float alpha_cutoff = 0.0f;

@@ -42,6 +42,11 @@ struct mesh_t {
     std::vector<vec4f_t> tangents;
     std::vector<uint32_t> triangle_normal_maps;
 
+    // for SHADE_PBR: how the materials reflect light, and per triangle which of them it has. triangle_surfaces is empty
+    // when there is only one, no surfaces at all are the same as a single surface_t{}. change them as you like
+    std::vector<surface_t> surfaces;
+    std::vector<uint32_t> triangle_surfaces;
+
     std::vector<vec3f_t> face_normals;  // per triangle, unit length, (0, 0, 0) for degenerate triangles
     std::vector<vec3f_t> face_colors;   // per triangle, average of its corners
 

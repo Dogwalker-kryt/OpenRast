@@ -14,6 +14,7 @@ const char *shade_mode_name(const shade_mode_t mode) {
         case SHADE_FLAT: return "flat";
         case SHADE_SMOOTH: return "smooth";
         case SHADE_NORMALS: return "normals";
+        case SHADE_PBR: return "pbr";
         default: return "?";
     }
 }
@@ -47,6 +48,69 @@ bool texture_filter_parse(const char *name, texture_filter_t *filter) {
     }
     return false;
 }
+
+namespace {
+
+/**
+ * @brief the upper 3x3 of a matrix that rotates, moves and scales uniformly, with the scale divided out
+ */
+mat3f_t rotation_of(const mat4f_t &m) {
+    const float scale = std::sqrt(m.m[0][0] * m.m[0][0] + m.m[1][0] * m.m[1][0] + m.m[2][0] * m.m[2][0]);
+    const float inv_scale = scale > 0.0f ? 1.0f / scale : 1.0f;
+    mat3f_t out;
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) out.m[r][c] = m.m[r][c] * inv_scale;
+    }
+    return out;
+}
+
+/**
+ * @brief everything SHADE_PBR needs that is the same for all pixels: from the settings, the camera and frame.lights
+ */
+pbr_frame_t make_pbr_frame(const frame_t &frame, const render_settings_t &settings, const mat4f_t &rotation, const mat4f_t &projection) {
+    // the camera's rotation turns from world to view space, its transpose the other way round
+    const auto to_world = [&rotation](const vec3f_t v) -> vec3f_t {
+        return {rotation.m[0][0] * v.x + rotation.m[1][0] * v.y + rotation.m[2][0] * v.z,
+                rotation.m[0][1] * v.x + rotation.m[1][1] * v.y + rotation.m[2][1] * v.z,
+                rotation.m[0][2] * v.x + rotation.m[1][2] * v.y + rotation.m[2][2] * v.z};
+    };
+    const auto linear = [](const float c) { return _mm256_cvtss_f32(base_color_to_linear(_mm256_set1_ps(c))); };
+
+    pbr_frame_t out{};
+    // the pixel (x, y) lies at (x / half_width - 1) / projection[0][0] to the right and (1 - y / half_height) /
+    // projection[1][1] up, one unit ahead of the camera
+    const float right = 1.0f / projection.m[0][0], up = 1.0f / projection.m[1][1];
+    out.view[0] = to_world({right, -up, 1.0f});
+    out.view[1] = to_world({-right / frame.half_width, 0.0f, 0.0f});
+    out.view[2] = to_world({0.0f, up / frame.half_height, 0.0f});
+    out.environment = settings.environment && !settings.environment->empty() ? settings.environment : &environment_studio();
+    out.reflectance = &reflectance_table();
+    out.environment_brightness = settings.environment_brightness;
+    out.exposure = settings.exposure;
+    out.base = {linear(frame.mesh->uniform_rgb.x), linear(frame.mesh->uniform_rgb.y), linear(frame.mesh->uniform_rgb.z)};
+    out.filter = settings.filter;
+    out.light_count = frame.lights.count;
+    out.shadowed = frame.lights.shadowed;
+    for (int i = 0; i < frame.lights.count; ++i) out.lights[i] = {to_world(frame.lights.lights[i].direction), frame.lights.lights[i].diffuse};
+    out.shadow = &frame.shadow;
+    return out;
+}
+
+/**
+ * @brief the surfaces of a mesh ready for shading, at least one
+ */
+void make_pbr_surfaces(const mesh_t &mesh, std::vector<pbr_surface_t> *out) {
+    const auto texture = [&mesh](const int index) { return index >= 0 && static_cast<size_t>(index) < mesh.textures.size() ? &mesh.textures[index] : nullptr; };
+    const auto share = [](const float v) { return v > 0.0f ? std::min(v, 1.0f) : 0.0f; }; // nan is 0
+    const auto add = [&](const surface_t &s) {
+        out->push_back({share(s.metallic), share(s.roughness), s.emissive, texture(s.surface_map), texture(s.emissive_map)});
+    };
+    out->clear();
+    for (const surface_t &s : mesh.surfaces) add(s);
+    if (out->empty()) add(surface_t{});
+}
+
+} // namespace
 
 struct renderer_t::state_t : render_state_t {
     using render_state_t::render_state_t;
@@ -175,29 +239,27 @@ void renderer_t::render_mesh(openrast::FB2 *fb, openrast::DB *db, const mesh_t *
 
     const float aspect = static_cast<float>(fb->width) / static_cast<float>(fb->height);
     const mat4f_t model_view = mat4f_mul(camera_view(camera), *model_matrix);
-    frame.mvp = mat4f_mul(camera_projection(camera, aspect), model_view);
+    const mat4f_t projection = camera_projection(camera, aspect);
+    frame.mvp = mat4f_mul(projection, model_view);
     frame.mesh = mesh;
     frame.scratch = &state_->scratch;
     frame.half_width = static_cast<float>(fb->width) * 0.5f;
     frame.half_height = static_cast<float>(fb->height) * 0.5f;
     frame.cull_backfaces = settings->cull_backfaces;
-    frame.tangents = mesh->normal_mapped() && settings->normal_maps && settings->shade == SHADE_SMOOTH;
+    const bool pbr = settings->shade == SHADE_PBR;
+    frame.tangents = mesh->normal_mapped() && settings->normal_maps && (settings->shade == SHADE_SMOOTH || pbr);
 
     // shadows need a map something was drawn into, and a light that is used
     const shadow_map_t *map = settings->shadows;
-    const bool lit_mode = settings->shade == SHADE_FLAT || settings->shade == SHADE_SMOOTH;
+    const bool lit_mode = settings->shade == SHADE_FLAT || settings->shade == SHADE_SMOOTH || pbr;
     const bool map_ready = lit_mode && map && map->light >= 0 && !map->empty && map->size > 0 &&
                            map->depth.size() == static_cast<size_t>(map->size) * map->size;
     frame.lights = lights_in_view(settings->lighting, camera_rotation(camera), map_ready ? map->light : -1);
     frame.shadows = frame.lights.shadowed >= 0;
 
-    // the model matrix only scales uniformly and the view only rotates, so the normal matrix is
-    // the upper 3x3 with the scale divided out, normals stay unit length
-    const float scale = std::sqrt(model_view.m[0][0] * model_view.m[0][0] + model_view.m[1][0] * model_view.m[1][0] + model_view.m[2][0] * model_view.m[2][0]);
-    const float inv_scale = scale > 0.0f ? 1.0f / scale : 1.0f;
-    for (int r = 0; r < 3; ++r) {
-        for (int c = 0; c < 3; ++c) frame.normal_matrix.m[r][c] = model_view.m[r][c] * inv_scale;
-    }
+    // the model matrix only scales uniformly and the view only rotates, so the normal matrix is the upper 3x3 with the
+    // scale divided out, normals stay unit length. pbr shading works in world space, where the environment is
+    frame.normal_matrix = rotation_of(pbr ? *model_matrix : model_view);
 
     if (frame.shadows) {
         const mat4f_t &m = *model_matrix;
@@ -224,6 +286,13 @@ void renderer_t::render_mesh(openrast::FB2 *fb, openrast::DB *db, const mesh_t *
     state_->transform(frame, settings->shade != SHADE_FLAT);
 
     msaa_buffers_t *samples = use_msaa ? &msaa : nullptr;
+    if (pbr) {
+        const pbr_frame_t pbr_frame = make_pbr_frame(frame, *settings, camera_rotation(camera), projection);
+        make_pbr_surfaces(*mesh, &state_->surfaces);
+        draw_pbr({state_.get(), &frame, &grid, tiled, clear_color, samples, &pbr_frame});
+        return;
+    }
+
     const auto draw = [&](const auto &policy) { state_->draw(frame, policy, grid, tiled, clear_color, samples); };
     // the same policy with and without shadows, make(std::true_type) gives the one with
     const auto draw_lit = [&](const auto make) {
