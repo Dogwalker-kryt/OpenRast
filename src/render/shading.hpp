@@ -413,6 +413,44 @@ __attribute__((noinline)) inline __m256i alpha_cover(const texture_t &t, const _
 }
 
 /**
+ * @brief what msaa asks a cutout at the shading point of 8 pixels: margin, how far its alpha is above the cutoff, and
+ *        dx and dy, how much that changes per pixel step. a sample x and y pixels away from the shading point stays
+ *        where margin + dx * x + dy * y is at least 0
+ */
+struct cover_slope8_t {
+    __m256 margin;
+    __m256 dx, dy;
+};
+
+/**
+ * @brief alpha_cover() for msaa: the alpha filtered like the color minus cutoff, and its slope on the screen, which is
+ *        its slope along u and v times how much they change per pixel step. a slope that comes out nan or infinite (a
+ *        broken triangle) counts as flat
+ */
+__attribute__((noinline)) inline cover_slope8_t alpha_cover_slope(const texture_t &t, const __m256 u_raw, const __m256 v_raw, const __m256 *ddx,
+                                                                  const __m256 *ddy, const texture_filter_t filter, const __m256 cutoff) {
+    const __m256 u = texture_wrap(u_raw);
+    const __m256 v = texture_wrap(v_raw);
+    alpha_slope8_t alpha;
+    if (filter == FILTER_TRILINEAR) {
+        alpha = texture_sample_trilinear<alpha_slope8_t>(t, u, v, texture_lod(t, ddx[0], ddx[1], ddy[0], ddy[1]));
+    } else if (filter == FILTER_ANISOTROPIC) {
+        alpha = texture_sample_anisotropic<alpha_slope8_t>(t, u, v, ddx[0], ddx[1], ddy[0], ddy[1]);
+    } else if (filter == FILTER_BILINEAR) {
+        alpha = texture_sample_bilinear<alpha_slope8_t>(t, u, v, _mm256_setzero_si256());
+    } else {
+        alpha = texture_sample_nearest<alpha_slope8_t>(t, u, v);
+    }
+    const __m256 sign = _mm256_set1_ps(-0.0f);
+    const __m256 infinity = _mm256_set1_ps(INFINITY);
+    __m256 dx = _mm256_fmadd_ps(alpha.da_du, ddx[0], _mm256_mul_ps(alpha.da_dv, ddx[1]));
+    __m256 dy = _mm256_fmadd_ps(alpha.da_du, ddy[0], _mm256_mul_ps(alpha.da_dv, ddy[1]));
+    dx = _mm256_and_ps(dx, _mm256_cmp_ps(_mm256_andnot_ps(sign, dx), infinity, _CMP_LT_OQ));
+    dy = _mm256_and_ps(dy, _mm256_cmp_ps(_mm256_andnot_ps(sign, dy), infinity, _CMP_LT_OQ));
+    return {_mm256_sub_ps(alpha.a, cutoff), dx, dy};
+}
+
+/**
  * @brief a texture times the surface color, lit per triangle (flat) or per pixel (Smooth)
  * @note varyings: normal xyz when Smooth, then the tangent xyz with NormalMap, then u v, then rgb when VertexColor,
  *       then the shadow map coordinates when Shadow. u and v are in image space: (0, 0) is the top left corner of
@@ -453,6 +491,13 @@ struct textured_shader_t {
      */
     __always_inline __m256i cover(const __m256 *var, const __m256 *ddx, const __m256 *ddy) const {
         return alpha_cover(*texture, var[UV], var[UV + 1], ddx, ddy, filter, cutoff);
+    }
+
+    /**
+     * @brief the same for msaa, which moves it to every sample
+     */
+    __always_inline cover_slope8_t cover_slope(const __m256 *var, const __m256 *ddx, const __m256 *ddy) const {
+        return alpha_cover_slope(*texture, var[UV], var[UV + 1], ddx, ddy, filter, cutoff);
     }
 
     __always_inline __m256i shade(const __m256 *var, const __m256 *ddx, const __m256 *ddy) const {

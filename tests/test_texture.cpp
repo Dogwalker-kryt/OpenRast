@@ -1014,8 +1014,40 @@ void test_vertex_color_scale() {
 // ---- cutouts ----
 
 /**
+ * @brief how fast the alpha changes along u and v, per whole texture
+ */
+struct slope_t {
+    double du = 0.0, dv = 0.0;
+};
+
+/**
+ * @brief the slope of bilinear filtering: between the texel centers around u and v the blend is linear along each
+ * @return false right at a texel center, where the slope jumps and rounding decides which one counts
+ */
+bool reference_bilinear_slope(const texture_t &t, const int level, const double u, const double v, slope_t *slope) {
+    const double w = t.level_width[level], h = t.level_height[level];
+    const double x = std::floor(u * w - 0.5), y = std::floor(v * h - 0.5);
+    slope->du = (reference_bilinear(t, level, (x + 1.5) / w, v, 3) - reference_bilinear(t, level, (x + 0.5) / w, v, 3)) * w;
+    slope->dv = (reference_bilinear(t, level, u, (y + 1.5) / h, 3) - reference_bilinear(t, level, u, (y + 0.5) / h, 3)) * h;
+    const double fx = u * w - 0.5 - x, fy = v * h - 0.5 - y;
+    return std::min(fx, fy) > 1e-3 && std::max(fx, fy) < 1.0 - 1e-3;
+}
+
+bool reference_trilinear_slope(const texture_t &t, double lod, const double u, const double v, slope_t *slope) {
+    lod = std::min(std::max(lod, 0.0), static_cast<double>(t.levels - 1));
+    const int level0 = static_cast<int>(lod);
+    slope_t near, far;
+    const bool near_smooth = reference_bilinear_slope(t, level0, u, v, &near);
+    const bool far_smooth = reference_bilinear_slope(t, std::min(level0 + 1, t.levels - 1), u, v, &far);
+    slope->du = near.du + (far.du - near.du) * (lod - level0);
+    slope->dv = near.dv + (far.dv - near.dv) * (lod - level0);
+    return near_smooth && far_smooth;
+}
+
+/**
  * @brief the alpha from the samplers is filtered just like the color: a texture whose alpha is its red gives the
- *        same numbers for both, to the bit, with every filter. and bilinear against the reference in double
+ *        same numbers for both, to the bit, with every filter. and bilinear, and the slope of the alpha with every
+ *        filter, against references in double
  */
 void test_alpha_samplers() {
     image_t image = random_image(37, 23, 5);
@@ -1057,6 +1089,73 @@ void test_alpha_samplers() {
     }
     CHECK(differ == 0, "alpha samplers: %d lanes differ from the red of the same texels", differ);
     CHECK(worst < 0.01, "alpha samplers: bilinear off by %g", worst);
+
+    // with its slope: the same alpha, no slope for nearest and the exact slope of what the other filters blend
+    int alpha_differs = 0, nearest_sloped = 0, not_finite = 0;
+    int compared[3] = {};
+    double worst_slope[3] = {};
+    for (int round = 0; round < 1000; ++round) {
+        alignas(32) float us[8], vs[8], lods[8], d[4][8];
+        alignas(32) int32_t levels[8];
+        for (int i = 0; i < 8; ++i) {
+            us[i] = coord(rng);
+            vs[i] = coord(rng);
+            lods[i] = lod_dist(rng);
+            levels[i] = static_cast<int32_t>(rng() % static_cast<uint32_t>(t.levels));
+            const float scale = std::ldexp(1.0f, -static_cast<int>(rng() % 8));
+            for (float(&k)[8] : d) k[i] = step(rng) * scale;
+        }
+        const __m256 u = texture_wrap(_mm256_load_ps(us));
+        const __m256 v = texture_wrap(_mm256_load_ps(vs));
+        const __m256i level = _mm256_load_si256(reinterpret_cast<const __m256i *>(levels));
+        const __m256 lod = _mm256_load_ps(lods);
+        const __m256 dudx = _mm256_load_ps(d[0]), dvdx = _mm256_load_ps(d[1]), dudy = _mm256_load_ps(d[2]), dvdy = _mm256_load_ps(d[3]);
+
+        const alpha8_t alpha[4] = {texture_sample_nearest<alpha8_t>(t, u, v), texture_sample_bilinear<alpha8_t>(t, u, v, level),
+                                   texture_sample_trilinear<alpha8_t>(t, u, v, lod), texture_sample_anisotropic<alpha8_t>(t, u, v, dudx, dvdx, dudy, dvdy)};
+        const alpha_slope8_t sloped[4] = {texture_sample_nearest<alpha_slope8_t>(t, u, v), texture_sample_bilinear<alpha_slope8_t>(t, u, v, level),
+                                          texture_sample_trilinear<alpha_slope8_t>(t, u, v, lod),
+                                          texture_sample_anisotropic<alpha_slope8_t>(t, u, v, dudx, dvdx, dudy, dvdy)};
+        const anisotropy8_t footprint = texture_anisotropy(t, dudx, dvdx, dudy, dvdy);
+        for (int i = 0; i < 8; ++i) {
+            for (int f = 0; f < 4; ++f) {
+                alpha_differs += lane(alpha[f].a, i) != lane(sloped[f].a, i);
+                not_finite += !std::isfinite(lane(sloped[f].da_du, i)) || !std::isfinite(lane(sloped[f].da_dv, i));
+            }
+            nearest_sloped += lane(sloped[0].da_du, i) != 0.0f || lane(sloped[0].da_dv, i) != 0.0f;
+
+            // the slopes in double, compared per texel of level 0
+            const double u0 = lane(u, i), v0 = lane(v, i);
+            slope_t expected[3];
+            bool smooth[3];
+            smooth[0] = reference_bilinear_slope(t, levels[i], u0, v0, &expected[0]);
+            smooth[1] = reference_trilinear_slope(t, lods[i], u0, v0, &expected[1]);
+            smooth[2] = true;
+            const int count = static_cast<int>(lane(footprint.count, i));
+            for (int k = 0; k < count; ++k) {
+                const double offset = (k + 0.5) / count - 0.5;
+                slope_t one;
+                smooth[2] = reference_trilinear_slope(t, lane(footprint.lod, i), u0 + offset * lane(footprint.axis_u, i),
+                                                      v0 + offset * lane(footprint.axis_v, i), &one) && smooth[2];
+                expected[2].du += one.du / count;
+                expected[2].dv += one.dv / count;
+            }
+            for (int f = 0; f < 3; ++f) {
+                if (!smooth[f]) continue;
+                worst_slope[f] = std::max({worst_slope[f], std::fabs(lane(sloped[f + 1].da_du, i) - expected[f].du) / t.level_width[0],
+                                           std::fabs(lane(sloped[f + 1].da_dv, i) - expected[f].dv) / t.level_height[0]});
+                ++compared[f];
+            }
+        }
+    }
+    CHECK(alpha_differs == 0 && nearest_sloped == 0 && not_finite == 0,
+          "alpha slope samplers: %d alphas differ from alpha8_t, %d nearest ones have a slope, %d slopes not finite", alpha_differs,
+          nearest_sloped, not_finite);
+    const char *names[3] = {"bilinear", "trilinear", "anisotropic"};
+    for (int f = 0; f < 3; ++f) {
+        CHECK(compared[f] > 6500 && worst_slope[f] < 0.01, "alpha slope samplers: %s slope off by %g per texel (%d of 8000 compared)", names[f],
+              worst_slope[f], compared[f]);
+    }
 }
 
 /**
@@ -1267,6 +1366,88 @@ void test_cutout_render() {
                     CHECK(solid_wrong == 0 && solid_red == AREA, "cutout render: %s, %s, msaa %d, %u threads: %d solid pixels wrong, %d red",
                           shade_mode_name(shade), texture_filter_name(settings.filter), msaa, threads, solid_wrong, solid_red);
                 }
+            }
+        }
+    }
+}
+
+/**
+ * @brief msaa smooths the edge of a hole like the edge of a triangle: every sample is see-through or solid by where it
+ *        lies itself. the border between the halves of the cutout square runs slightly slanted across the screen, so
+ *        the pixels along it have 0 to 4 solid samples and have to show exactly that share of the square and of the
+ *        one behind it. nearest filtering has no slope to follow, there the whole pixel is what its center is, like
+ *        without msaa
+ * @param per_x, per_y a point x right of and y below the middle of the screen is solid where per_x * x + per_y * y > 0
+ */
+void test_cutout_msaa_edges(const int per_x, const int per_y) {
+    // the camera sees the front square as exactly 40 x 40 pixels. its texture is solid where u > 0.5
+    std::string squares = "v -1.25 -1.25 1\nv 1.25 -1.25 1\nv 1.25 1.25 1\nv -1.25 1.25 1\nv -2 -2 -1\nv 2 -2 -1\nv 2 2 -1\nv -2 2 -1\n"
+                          "vn 0 0 1\nvn 0.6 0 0.8\n";
+    for (const int corner : {0, 1, 2, 3}) {
+        const int right = corner == 1 || corner == 2 ? 1 : -1, down = corner < 2 ? 1 : -1;
+        squares += "vt " + std::to_string(0.5 + 0.01 * (per_x * right + per_y * down)) + " 0\n";
+    }
+    const std::string front = "usemtl front\nf 1/1/2 2/2/2 3/3/2 4/4/2\n";
+    const std::string back = "usemtl back\nf 5/1/1 6/2/1 7/3/1 8/4/1\n";
+    const mesh_t scene = cutout_mesh(squares + front + back, 0.5f);
+    const mesh_t back_only = cutout_mesh(squares + "usemtl front\n" + back, 0.5f);
+    const mesh_t solid = cutout_mesh(squares + front + back, 0.0f);
+
+    constexpr int S = 64;
+    buffers_t a(S, S), b(S, S), c(S, S);
+    const mat4f_t identity = mat4f_identity();
+    const color_t background = 0xFF202020u;
+    camera_t camera;
+    camera.fov_y = 1.5707963f;
+    camera.distance = 3.0f;
+    camera.yaw = 0.0f;
+    camera.pitch = 0.0f;
+    renderer_t renderer(1);
+
+    for (const shade_mode_t shade : {SHADE_FLAT, SHADE_SMOOTH, SHADE_NORMALS}) {
+        for (int filter = 0; filter < FILTER_COUNT; ++filter) {
+            for (const uint8_t msaa : {uint8_t{1}, uint8_t{4}}) {
+                render_settings_t settings;
+                settings.shade = shade;
+                settings.filter = static_cast<texture_filter_t>(filter);
+                settings.msaa = msaa;
+                renderer.render_mesh(a.fb, a.db, &scene, &identity, &camera, &settings, &background);
+                renderer.render_mesh(b.fb, b.db, &back_only, &identity, &camera, &settings, &background);
+                renderer.render_mesh(c.fb, c.db, &solid, &identity, &camera, &settings, &background);
+
+                const bool smooth = msaa == 4 && filter != FILTER_NEAREST;
+                int pixels[5] = {}; // with 0 to 4 solid samples
+                int wrong = 0, wrong_depth = 0;
+                for (int y = 13; y < 51; ++y) {
+                    for (int x = 13; x < 51; ++x) {
+                        uint32_t share = 0;
+                        bool on_border = false;
+                        for (int s = 0; s < 4; ++s) {
+                            // in 1/16 pixel, all exact
+                            const float sample_x = smooth ? openrast::simd::MSAA_SAMPLE_X[s] : 0.0f;
+                            const float sample_y = smooth ? openrast::simd::MSAA_SAMPLE_Y[s] : 0.0f;
+                            const int side = per_x * static_cast<int>(16.0f * (static_cast<float>(x - S / 2) + 0.5f + sample_x)) +
+                                             per_y * static_cast<int>(16.0f * (static_cast<float>(y - S / 2) + 0.5f + sample_y));
+                            share += side > 0;
+                            on_border = on_border || std::abs(side) < 4; // about 1/100 pixel, rounding decides
+                        }
+                        if (on_border) continue;
+                        ++pixels[share];
+
+                        const size_t p = static_cast<size_t>(y) * S + static_cast<size_t>(x);
+                        for (int k = 0; k < 3; ++k) {
+                            const uint32_t mix = share * channel(c.fb->buffer[p], k) + (4 - share) * channel(b.fb->buffer[p], k);
+                            wrong += channel(a.fb->buffer[p], k) != (mix + 2) / 4;
+                        }
+                        wrong_depth += a.db->buffer[p] != (share > 0 ? c.db : b.db)->buffer[p];
+                    }
+                }
+                CHECK(wrong == 0 && wrong_depth == 0, "cutout msaa edges: %s, %s, msaa %d: %d channels and %d depths wrong", shade_mode_name(shade),
+                      texture_filter_name(settings.filter), msaa, wrong, wrong_depth);
+                const int fewest = std::min({pixels[1], pixels[2], pixels[3]}), most = std::max({pixels[1], pixels[2], pixels[3]});
+                CHECK(pixels[0] > 600 && pixels[4] > 600 && (smooth ? fewest >= 5 : most == 0),
+                      "cutout msaa edges: %s, %s, msaa %d: %d %d %d %d %d pixels with 0 to 4 solid samples", shade_mode_name(shade),
+                      texture_filter_name(settings.filter), msaa, pixels[0], pixels[1], pixels[2], pixels[3], pixels[4]);
             }
         }
     }
@@ -1563,6 +1744,8 @@ void run_texture_tests() {
     test_alpha_samplers();
     test_keep_coverage();
     test_cutout_render();
+    test_cutout_msaa_edges(20, 3);
+    test_cutout_msaa_edges(-3, 20);
     test_cutout_shadows();
     test_cutout_textures();
     test_alpha_maps();

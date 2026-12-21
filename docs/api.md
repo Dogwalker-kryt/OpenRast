@@ -156,8 +156,9 @@ The cutoff goes into the mesh's texture (`texture_t::alpha_cutoff`); an image th
 cutoffs gets a texture for each, and `texture_keep_coverage()` makes its smaller mip levels as solid as the full size
 one, so thin things don't vanish in the distance (call it yourself for a `texture_t` you build and give a cutoff). The renderer leaves out a pixel where the texture, filtered like its color, is more
 see-through than the cutoff, before it writes the depth, so the order of the triangles doesn't matter.
-`render_shadow_map()` cuts the same holes into the shadow map, and the normals view shows them too. Each pixel is in
-or out as a whole: with MSAA the test is made once per pixel, and nothing is blended.
+`render_shadow_map()` cuts the same holes into the shadow map, and the normals view shows them too. Without MSAA a pixel
+is in or out as a whole. With it each of the 4 samples is, which smooths the edges of the holes like those of the
+triangles (except with `FILTER_NEAREST`, whose texels have hard edges). Nothing else is blended.
 
 ## Conventions
 

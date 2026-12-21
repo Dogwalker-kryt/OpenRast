@@ -818,6 +818,100 @@ static void test_msaa_shading_point() {
 }
 
 /**
+ * @brief a cutout that stays where its varying is at least 0
+ */
+struct margin_shader_t {
+    static constexpr int DERIVATIVE_FIRST = 0;
+    static constexpr int DERIVATIVES = 1;
+    static constexpr bool CUTOUT = true;
+    static constexpr bool cutout = true;
+
+    struct margin8_t {
+        __m256 margin;
+        __m256 dx, dy;
+    };
+
+    __m256i cover(const __m256 *var, const __m256 *, const __m256 *) const {
+        return _mm256_castps_si256(_mm256_cmp_ps(var[0], _mm256_setzero_ps(), _CMP_GE_OQ));
+    }
+    margin8_t cover_slope(const __m256 *var, const __m256 *ddx, const __m256 *ddy) const { return {var[0], ddx[0], ddy[0]}; }
+    __m256i shade(const __m256 *, const __m256 *, const __m256 *) const { return _mm256_set1_epi32(-1); }
+};
+
+/**
+ * @brief a cutout keeps exactly the samples of a triangle that lie where its margin is positive, wherever the pixel
+ *        was shaded, and leaves the color and depth of the others alone. random triangles and slivers of every size,
+ *        whose margin runs across them linearly and is 0 somewhere inside
+ */
+static void test_cutout_samples() {
+    constexpr uint32_t W = 300;
+    constexpr uint32_t H = 300;
+    std::mt19937 rng(43);
+    std::uniform_real_distribution<float> small_coord(1.0f, 63.0f);
+    std::uniform_real_distribution<float> big_coord(1.0f, 299.0f);
+    std::uniform_real_distribution<float> thin(-3.0f, 3.0f);
+    std::uniform_real_distribution<float> value(1.0f, 50.0f);
+
+    for (const int samples : {1, openrast::simd::MSAA_SAMPLES}) {
+        sample_planes_t all(samples, W, H);
+        sample_planes_t cut(samples, W, H);
+        int kept = 0, left_out = 0, split_pixels = 0, wrong = 0;
+        for (int t = 0; t < 400; ++t) {
+            raster_triangle_t<1> tri{};
+            std::uniform_real_distribution<float> &coord = t % 3 == 0 ? big_coord : small_coord;
+            for (int k = 0; k < 3; ++k) {
+                const bool near_first = t % 2 == 0 && k == 2;
+                tri.x[k] = openrast::simd::snap_to_subpixel(near_first ? tri.x[1] + thin(rng) : coord(rng));
+                tri.y[k] = openrast::simd::snap_to_subpixel(near_first ? tri.y[1] + thin(rng) : coord(rng));
+                tri.z[k] = 0.5f;
+                tri.inv_w[k] = 1.0f; // no perspective, then the margin is linear on the screen too
+                tri.var[k][0] = k == t % 3 ? -value(rng) : value(rng);
+            }
+
+            std::fill(all.depth.begin(), all.depth.end(), INFINITY);
+            std::fill(cut.depth.begin(), cut.depth.end(), INFINITY);
+            std::fill(cut.color.begin(), cut.color.end(), 0u);
+            pixel_rect_t bounds;
+            if (!fill_samples(all, tri, passthrough_shader_t{}, &bounds)) continue;
+            fill_samples(cut, tri, margin_shader_t{}, &bounds);
+
+            // the margin as a plane over the screen, in double
+            const double x10 = double(tri.x[1]) - tri.x[0], y10 = double(tri.y[1]) - tri.y[0];
+            const double x20 = double(tri.x[2]) - tri.x[0], y20 = double(tri.y[2]) - tri.y[0];
+            const double m10 = double(tri.var[1][0]) - tri.var[0][0], m20 = double(tri.var[2][0]) - tri.var[0][0];
+            const double area = x10 * y20 - x20 * y10;
+            const double per_x = (m10 * y20 - m20 * y10) / area;
+            const double per_y = (m20 * x10 - m10 * x20) / area;
+            for (int32_t y = bounds.min_y; y <= bounds.max_y; ++y) {
+                for (int32_t x = bounds.min_x; x <= bounds.max_x; ++x) {
+                    int stay = 0, go = 0;
+                    for (int s = 0; s < samples; ++s) {
+                        const size_t i = cut.index(s, x, y);
+                        const bool drawn = cut.depth[i] == 0.5f && cut.color[i] == 0xFFFFFFFFu;
+                        const bool untouched = cut.depth[i] == INFINITY && cut.color[i] == 0;
+                        if (all.depth[i] == INFINITY) {
+                            wrong += !untouched;
+                            continue;
+                        }
+                        const double margin = tri.var[0][0] + per_x * (x + 0.5 + cut.sample_x(s) - tri.x[0]) + per_y * (y + 0.5 + cut.sample_y(s) - tri.y[0]);
+                        // rounding decides within 1/500 pixel of the border
+                        if (std::fabs(margin) < 0.002 * (std::fabs(per_x) + std::fabs(per_y)) + 1e-3) continue;
+                        wrong += margin > 0.0 ? !drawn : !untouched;
+                        stay += margin > 0.0;
+                        go += margin < 0.0;
+                    }
+                    kept += stay;
+                    left_out += go;
+                    split_pixels += stay > 0 && go > 0;
+                }
+            }
+        }
+        CHECK(wrong == 0 && kept > 5000 && left_out > 5000 && (samples == 1 || split_pixels > 1000),
+              "cutout samples, %d per pixel: %d wrong, %d kept, %d left out, %d pixels split", samples, wrong, kept, left_out, split_pixels);
+    }
+}
+
+/**
  * @brief a quad in normals mode has one color, so with msaa every pixel has to be exactly k / 4 of it and
  *        (4 - k) / 4 of the background, rounded to nearest per channel, and a depth when k > 0
  */
@@ -1028,7 +1122,7 @@ static void test_small_calls() {
 }
 
 /**
- * @brief the fill rule, for one sample per pixel and for msaa, and what msaa makes of the samples
+ * @brief the fill rule, for one sample per pixel and for msaa, cutouts, and what msaa makes of the samples
  */
 void run_raster_tests() {
     for (uint32_t seed = 1; seed <= 20; ++seed) {
@@ -1060,6 +1154,7 @@ void run_raster_tests() {
     test_watertight_fan("huge fan around a pixel center", 20.5f, 19.5f, 1000.0f, 4);
     test_watertight_fan("huge fan around a sample", 20.5f + 0.375f, 19.5f - 0.125f, 1000.0f, 4);
     test_msaa_shading_point();
+    test_cutout_samples();
     test_msaa_resolve();
     test_msaa_several_calls();
 }

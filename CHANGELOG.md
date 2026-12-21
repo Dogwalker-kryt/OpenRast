@@ -28,10 +28,10 @@ Each version's section is also the text of its GitHub release.
   image's alpha, its brightness, or the channel `-imfchan` names), glTF materials with `alphaMode` `MASK` theirs with
   `alphaCutoff`; in the library it is `material_t::alpha_cutoff`. A see-through pixel is left out before its depth is
   written, so whatever is behind shows through in any triangle order; shadow maps and the normals view get the holes
-  too. The smaller mip levels of a cutout texture keep about as much of it solid as the full size one
-  (`texture_keep_coverage()`), so grass, leaves and fences don't thin out and vanish in the distance. Triangles
-  without a cutout run their own copy of the pixel loop and are as fast as before. glTF's `BLEND` is drawn solid,
-  with a warning
+  too. MSAA smooths the edges of the holes like the edges of triangles, with one texture sample per pixel. The smaller
+  mip levels of a cutout texture keep about as much of it solid as the full size one (`texture_keep_coverage()`), so
+  grass, leaves and fences don't thin out and vanish in the distance. Triangles without a cutout run their own copy of
+  the pixel loop and are as fast as before. glTF's `BLEND` is drawn solid, with a warning
 
 ### Changed
 

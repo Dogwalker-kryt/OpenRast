@@ -27,6 +27,16 @@ struct alpha8_t {
     __m256 a;
 };
 
+/**
+ * @brief the alpha of 8 texels like alpha8_t, and how fast it changes along u and v (per whole texture, u and v from
+ *        0 to 1). bilinear filtering gives the slope of its blend, trilinear and anisotropic blend the slopes like the
+ *        alpha, nearest has none
+ */
+struct alpha_slope8_t {
+    __m256 a;
+    __m256 da_du, da_dv;
+};
+
 namespace texture_detail {
 
 /**
@@ -56,6 +66,10 @@ __always_inline void unpack(const __m256i t, alpha8_t *out) {
     *out = {_mm256_cvtepi32_ps(_mm256_srli_epi32(t, 24))};
 }
 
+__always_inline void unpack(const __m256i t, alpha_slope8_t *out) {
+    *out = {_mm256_cvtepi32_ps(_mm256_srli_epi32(t, 24)), _mm256_setzero_ps(), _mm256_setzero_ps()};
+}
+
 template <typename Texel>
 __always_inline Texel unpack(const __m256i t) {
     Texel out;
@@ -75,6 +89,38 @@ __always_inline alpha8_t lerp(const alpha8_t &a, const alpha8_t &b, const __m256
     return {_mm256_fmadd_ps(_mm256_sub_ps(b.a, a.a), f, a.a)};
 }
 
+__always_inline alpha_slope8_t lerp(const alpha_slope8_t &a, const alpha_slope8_t &b, const __m256 f) {
+    return {
+        _mm256_fmadd_ps(_mm256_sub_ps(b.a, a.a), f, a.a),
+        _mm256_fmadd_ps(_mm256_sub_ps(b.da_du, a.da_du), f, a.da_du),
+        _mm256_fmadd_ps(_mm256_sub_ps(b.da_dv, a.da_dv), f, a.da_dv)
+    };
+}
+
+/**
+ * @brief the bilinear blend of the texels t00, t10 (right of it), t01 (below it) and t11, at fx and fy between them
+ */
+template <typename Texel>
+__always_inline Texel blend4(const Texel &t00, const Texel &t10, const Texel &t01, const Texel &t11, const __m256 fx, const __m256 fy,
+                             __m256 /* w */, __m256 /* h */) {
+    return lerp(lerp(t00, t10, fx), lerp(t01, t11, fx), fy);
+}
+
+/**
+ * @brief the same blend, and its slope: per texel of the level the blend changes by the difference of the columns
+ *        along x and of the rows along y, and the level has w x h texels per texture
+ */
+__always_inline alpha_slope8_t blend4(const alpha_slope8_t &t00, const alpha_slope8_t &t10, const alpha_slope8_t &t01,
+                                      const alpha_slope8_t &t11, const __m256 fx, const __m256 fy, const __m256 w, const __m256 h) {
+    const __m256 step_top = _mm256_sub_ps(t10.a, t00.a);
+    const __m256 step_bottom = _mm256_sub_ps(t11.a, t01.a);
+    const __m256 top = _mm256_fmadd_ps(step_top, fx, t00.a);
+    const __m256 bottom = _mm256_fmadd_ps(step_bottom, fx, t01.a);
+    const __m256 step_x = _mm256_fmadd_ps(_mm256_sub_ps(step_bottom, step_top), fy, step_top);
+    const __m256 step_y = _mm256_sub_ps(bottom, top);
+    return {_mm256_fmadd_ps(step_y, fy, top), _mm256_mul_ps(step_x, w), _mm256_mul_ps(step_y, h)};
+}
+
 // sum + s * weight, channel by channel
 __always_inline void add_weighted(texel8_t *sum, const texel8_t &s, const __m256 weight) {
     sum->r = _mm256_fmadd_ps(s.r, weight, sum->r);
@@ -86,12 +132,22 @@ __always_inline void add_weighted(alpha8_t *sum, const alpha8_t &s, const __m256
     sum->a = _mm256_fmadd_ps(s.a, weight, sum->a);
 }
 
+__always_inline void add_weighted(alpha_slope8_t *sum, const alpha_slope8_t &s, const __m256 weight) {
+    sum->a = _mm256_fmadd_ps(s.a, weight, sum->a);
+    sum->da_du = _mm256_fmadd_ps(s.da_du, weight, sum->da_du);
+    sum->da_dv = _mm256_fmadd_ps(s.da_dv, weight, sum->da_dv);
+}
+
 __always_inline void set_zero(texel8_t *t) {
     t->r = t->g = t->b = _mm256_setzero_ps();
 }
 
 __always_inline void set_zero(alpha8_t *t) {
     t->a = _mm256_setzero_ps();
+}
+
+__always_inline void set_zero(alpha_slope8_t *t) {
+    t->a = t->da_du = t->da_dv = _mm256_setzero_ps();
 }
 
 __always_inline __m256i gather(const texture_t &t, const __m256i index) {
@@ -110,7 +166,7 @@ __always_inline __m256 texture_wrap(const __m256 u) {
 
 /**
  * @param u, v from texture_wrap()
- * @tparam Texel texel8_t for the color, alpha8_t for the alpha
+ * @tparam Texel texel8_t for the color, alpha8_t for the alpha, alpha_slope8_t for the alpha and its slope
  */
 template <typename Texel = texel8_t>
 __always_inline Texel texture_sample_nearest(const texture_t &t, const __m256 u, const __m256 v) {
@@ -143,8 +199,10 @@ __always_inline Texel texture_sample_bilinear(const texture_t &t, const __m256 u
 
     // texel centers are at +0.5, so the 4 texels around x are floor(x - 0.5) and the one after it
     const __m256 half = _mm256_set1_ps(0.5f);
-    const __m256 x = _mm256_fmsub_ps(u, _mm256_cvtepi32_ps(w), half);
-    const __m256 y = _mm256_fmsub_ps(v, _mm256_cvtepi32_ps(h), half);
+    const __m256 w_float = _mm256_cvtepi32_ps(w);
+    const __m256 h_float = _mm256_cvtepi32_ps(h);
+    const __m256 x = _mm256_fmsub_ps(u, w_float, half);
+    const __m256 y = _mm256_fmsub_ps(v, h_float, half);
     const __m256 x_floor = _mm256_floor_ps(x);
     const __m256 y_floor = _mm256_floor_ps(y);
     const __m256 fx = _mm256_sub_ps(x, x_floor);
@@ -173,7 +231,7 @@ __always_inline Texel texture_sample_bilinear(const texture_t &t, const __m256 u
     const Texel t01 = unpack<Texel>(gather(t, _mm256_add_epi32(row1, x0)));
     const Texel t11 = unpack<Texel>(gather(t, _mm256_add_epi32(row1, x1)));
 
-    return lerp(lerp(t00, t10, fx), lerp(t01, t11, fx), fy);
+    return blend4(t00, t10, t01, t11, fx, fy, w_float, h_float);
 }
 
 /**

@@ -264,7 +264,8 @@ loads and stores so pixels outside the triangle are never touched. Only pixels t
 is a cutout, `fill_triangle_shaded()` runs its own copy of the pixel loop (`fill_triangle_core()` with `Cut`), which
 interpolates the varyings first and asks the shader's `cover()` whether the texture's alpha, filtered like its color
 (`alpha_cover()`), reaches the cutoff. Only the pixels it keeps write their depth and get shaded, so a hole leaves the
-depth of what is behind it and a surface drawn later still shows through. The copy is a template, so every other
+depth of what is behind it and a surface drawn later still shows through. (With MSAA the test is made
+[for every sample](#anti-aliasing-msaa).) The copy is a template, so every other
 triangle runs the loop without the test, and a mesh without cutouts runs exactly the code it ran before. Other
 triangles get one loop per kind of edge values; a cutout gets a single one for every size (`any_size_edges_t` picks
 the fast or the double edge values with a branch per row), which keeps the build from getting much slower. All of
@@ -305,11 +306,20 @@ is skipped, a block entirely inside needs no per-sample edge values at all. Dept
 plus a constant per sample, so a sample's depth doesn't depend on which of these ways was taken.
 
 **Shaded once per pixel.** Like MSAA on a GPU, the shader runs once for the 8 pixels and its color is stored in every
-sample that passed the depth test (a cutout's `cover()` runs there as well and keeps or drops all samples of the pixel
-together). It runs at the pixel center when the triangle covers it, so the inside of a triangle
+sample that passed the depth test. It runs at the pixel center when the triangle covers it, so the inside of a triangle
 looks exactly like without MSAA, otherwise at the first sample that passed. A GPU would extrapolate to the center
 there; for a thin triangle seen at a steep angle, perspective division makes such extrapolated values run off far
 outside the triangle's range.
+
+**Smooth edges of holes.** The holes of a cutout aren't edges of triangles, so coverage per sample says nothing about
+them. Testing the texture's alpha once per pixel would keep or drop all 4 samples together and leave the holes with
+stairs, and sampling the texture at all 4 made a frame full of cutouts take 1.7 times as long. Instead the texture is
+sampled once, at the shading point, but the sampler also gives the slope of the alpha it filtered (`alpha_slope8_t`:
+bilinear filtering knows it from the same 4 texels, and mip levels and anisotropic samples blend it like the alpha).
+With the derivatives of the texture coordinates that becomes the change of the alpha per pixel on the screen
+(`alpha_cover_slope()`), and the rasterizer moves the alpha along it to each sample and compares that with the cutoff.
+This costs about 5 % of such a frame. The shading point itself is tested with exactly the alpha it has without MSAA.
+With `nearest` filtering the alpha has no slope: texels keep their hard edges.
 
 **Sample planes.** The samples live in `msaa_buffers_t`: 4 color and 4 depth planes indexed like the framebuffer
 (32 bytes per pixel), kept by the renderer from call to call. MSAA always draws tile by tile, also with one thread,

@@ -434,6 +434,9 @@ struct depth_cutout_shader_t {
     __always_inline __m256i cover(const __m256 *var, const __m256 *ddx, const __m256 *ddy) const {
         return alpha_cover(*texture, var[0], var[1], ddx, ddy, FILTER_TRILINEAR, cutoff);
     }
+    __always_inline cover_slope8_t cover_slope(const __m256 *var, const __m256 *ddx, const __m256 *ddy) const {
+        return alpha_cover_slope(*texture, var[0], var[1], ddx, ddy, FILTER_TRILINEAR, cutoff);
+    }
     __always_inline __m256i shade(const __m256 *, const __m256 *, const __m256 *) const { return _mm256_setzero_si256(); }
 };
 
@@ -491,6 +494,9 @@ struct normal_cutout_shader_t {
 
     __always_inline __m256i cover(const __m256 *var, const __m256 *ddx, const __m256 *ddy) const {
         return alpha_cover(*texture, var[3], var[4], ddx, ddy, filter, cutoff);
+    }
+    __always_inline cover_slope8_t cover_slope(const __m256 *var, const __m256 *ddx, const __m256 *ddy) const {
+        return alpha_cover_slope(*texture, var[3], var[4], ddx, ddy, filter, cutoff);
     }
     __always_inline __m256i shade(const __m256 *var, const __m256 *, const __m256 *) const { return normal_shader_t{}.shade(var); }
 };

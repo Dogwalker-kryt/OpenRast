@@ -469,7 +469,9 @@ struct shader_depth_only<Shader, std::void_t<decltype(Shader::DEPTH_ONLY)>> {
 /**
  * @brief a shader that has static constexpr bool CUTOUT = true can leave out pixels, as if the surface had holes:
  *        when its member cutout is set, cover(var, ddx, ddy) gives the lanes that stay, before their depth gets
- *        written. it needs the derivatives of the varyings it looks at
+ *        written. msaa asks cover_slope(var, ddx, ddy) instead: its margin is how far a pixel is from being left out
+ *        at the shading point (it stays where margin >= 0), its dx and dy how much margin changes per pixel step,
+ *        and every sample gets the margin moved to it. both need the derivatives of the varyings they look at
  */
 template <typename Shader, typename = void>
 struct shader_cutout {
@@ -637,6 +639,9 @@ inline void fill_triangle_core(const sample_target_t &target, const raster_trian
                 // when all samples are inside the center is too, it's their average and the edge functions are linear
                 __m256 ev01;
                 __m256 ev20;
+                // a cutout with msaa needs to know where that is, relative to the pixel center
+                [[maybe_unused]] __m256 shade_x = zero;
+                [[maybe_unused]] __m256 shade_y = zero;
                 if constexpr (S == 1) {
                     ev01 = ev[0][0];
                     ev20 = ev[0][2];
@@ -646,16 +651,28 @@ inline void fill_triangle_core(const sample_target_t &target, const raster_trian
                 } else {
                     ev01 = ev[S - 1][0];
                     ev20 = ev[S - 1][2];
+                    if constexpr (Cut) {
+                        shade_x = _mm256_set1_ps(MSAA_SAMPLE_X[S - 1]);
+                        shade_y = _mm256_set1_ps(MSAA_SAMPLE_Y[S - 1]);
+                    }
                     for (int s = S - 2; s >= 0; --s) {
                         const __m256 mask = _mm256_castsi256_ps(pass[s]);
                         ev01 = _mm256_blendv_ps(ev01, ev[s][0], mask);
                         ev20 = _mm256_blendv_ps(ev20, ev[s][2], mask);
+                        if constexpr (Cut) {
+                            shade_x = _mm256_blendv_ps(shade_x, _mm256_set1_ps(MSAA_SAMPLE_X[s]), mask);
+                            shade_y = _mm256_blendv_ps(shade_y, _mm256_set1_ps(MSAA_SAMPLE_Y[s]), mask);
+                        }
                     }
 
                     const __m256 inside = _mm256_and_ps(_mm256_and_ps(_mm256_cmp_ps(center[0], zero, _CMP_GE_OQ), _mm256_cmp_ps(center[1], zero, _CMP_GE_OQ)),
                                                         _mm256_cmp_ps(center[2], zero, _CMP_GE_OQ));
                     ev01 = _mm256_blendv_ps(ev01, center[0], inside);
                     ev20 = _mm256_blendv_ps(ev20, center[2], inside);
+                    if constexpr (Cut) {
+                        shade_x = _mm256_andnot_ps(inside, shade_x);
+                        shade_y = _mm256_andnot_ps(inside, shade_y);
+                    }
                 }
 
                 // the varyings at the shading point, and the derivatives the shader asks for
@@ -685,13 +702,23 @@ inline void fill_triangle_core(const sample_target_t &target, const raster_trian
                 }
 
                 // a cutout leaves out the pixels where the surface has holes: they keep the depth and color behind
-                // them. msaa asks once per pixel, at the shading point, so all its samples stay or go together
+                // them. msaa asks once, at the shading point, how far the pixel is from being left out and how much that
+                // changes per pixel, and moves it to every sample: the edges of the holes get smoothed like the edges
+                // of triangles. the sample at the shading point gets just what one sample per pixel would
                 if constexpr (Cut) {
-                    const __m256i keep = shader.cover(var, ddx, ddy);
-                    any_pass = _mm256_setzero_si256();
-                    for (int s = 0; s < S; ++s) {
-                        pass[s] = _mm256_and_si256(pass[s], keep);
-                        any_pass = _mm256_or_si256(any_pass, pass[s]);
+                    if constexpr (S == 1) {
+                        pass[0] = _mm256_and_si256(pass[0], shader.cover(var, ddx, ddy));
+                        any_pass = pass[0];
+                    } else {
+                        const auto slope = shader.cover_slope(var, ddx, ddy);
+                        any_pass = _mm256_setzero_si256();
+                        for (int s = 0; s < S; ++s) {
+                            const __m256 step_x = _mm256_sub_ps(_mm256_set1_ps(MSAA_SAMPLE_X[s]), shade_x);
+                            const __m256 step_y = _mm256_sub_ps(_mm256_set1_ps(MSAA_SAMPLE_Y[s]), shade_y);
+                            const __m256 margin = _mm256_fmadd_ps(slope.dx, step_x, _mm256_fmadd_ps(slope.dy, step_y, slope.margin));
+                            pass[s] = _mm256_and_si256(pass[s], _mm256_castps_si256(_mm256_cmp_ps(margin, zero, _CMP_GE_OQ)));
+                            any_pass = _mm256_or_si256(any_pass, pass[s]);
+                        }
                     }
                     if (_mm256_testz_si256(any_pass, any_pass)) continue;
                     for (int s = 0; s < S; ++s) _mm256_maskstore_ps(target.depth + static_cast<size_t>(s) * target.plane + index, pass[s], z[s]);
