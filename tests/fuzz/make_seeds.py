@@ -2,7 +2,7 @@
 """
 Writes the starting inputs of the fuzzers from the test data, in the formats the targets expect:
 
-  seeds/image/  one byte for the decoder (0 png, 1 jpeg, 2 tga, 3 pnm), then the file
+  seeds/image/  one byte for the decoder (0 png, 1 jpeg, 2 tga, 3 pnm, 4 hdr), then the file
   seeds/model/  a flag byte, the obj text, a NUL byte, the mtl text
   seeds/gltf/   a flag byte, then a .gltf or .glb file made here: every kind of accessor, node and material
 
@@ -30,6 +30,17 @@ SMALL_MODELS = [
 ]
 SMALL_MTL = (b"newmtl a\nKd 1 0 0\nmap_Kd -s 2 2 1 -o 0.5 0 0 x.png\nbump -bm 2.5 h.png\nmap_d -imfchan r -s 0.4 1 1 x.png\n"
              b"newmtl b\nKd 0.2 1 1\nnorm n.png\n")
+
+
+HDR_HEADER = b"#?RADIANCE\n# made by hand\nFORMAT=32-bit_rle_rgbe\nEXPOSURE=1.0\n\n"
+HDR_PICTURES = [
+    # whole pixels, the last one with a run of the pixel before it
+    HDR_HEADER + b"-Y 2 +X 3\n" + bytes([128, 64, 32, 129, 0, 0, 0, 0, 255, 255, 255, 140]) + bytes([9, 8, 7, 120, 1, 1, 1, 2]),
+    # rows where every channel has runs of its own
+    HDR_HEADER + b"-Y 2 +X 8\n" + (bytes([2, 2, 0, 8]) + bytes([136, 200]) + bytes([8, 1, 2, 3, 4, 5, 6, 7, 8]) +
+                                   bytes([130, 7, 6, 1, 2, 3, 4, 5, 6]) + bytes([136, 130])) * 2,
+    HDR_HEADER.replace(b"\n", b"\r\n") + b"+Y 1 -X 2\r\n" + bytes([1, 2, 3, 128, 4, 5, 6, 127]),
+]
 
 
 class Gltf:
@@ -158,6 +169,10 @@ def main():
             data = f.read()
         with open(os.path.join(OUT, "image", "%03d" % images), "wb") as f:
             f.write(bytes([decoder]) + data)
+        images += 1
+    for data in HDR_PICTURES:
+        with open(os.path.join(OUT, "image", "%03d" % images), "wb") as f:
+            f.write(bytes([4]) + data)
         images += 1
 
     models = 0

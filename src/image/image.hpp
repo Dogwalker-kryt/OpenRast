@@ -2,7 +2,7 @@
 
 /**
  * @file
- * @brief decoded images, the png, jpeg, tga and pnm decoders and a png encoder, all written from scratch
+ * @brief decoded images, the png, jpeg, tga, pnm and Radiance hdr decoders and a png encoder, all written from scratch
  */
 
 #include <cstddef>
@@ -58,6 +58,23 @@ bool image_decode(const uint8_t *data, size_t size, const char *name, image_t *o
  * @brief reads the whole file and decodes it
  */
 bool image_load(const char *path, image_t *out, std::string *error);
+
+/**
+ * @brief a picture whose colors aren't limited to what a screen can show, for environment_from_panorama(): rows from
+ *        the top, RGBE pixels with red, green, blue and the exponent they share from the highest byte to the lowest.
+ *        a channel is byte * 2^(exponent - 136), linear light, all 0 when the exponent is 0
+ */
+struct hdr_image_t {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    std::vector<uint32_t> pixels;
+};
+
+/**
+ * @brief Radiance .hdr (.pic): RGBE, run length encoded the new or the old way or not at all, rows from the top or
+ *        from the bottom. EXPOSURE lines are ignored; not supported: XYZE colors, pictures stored in columns
+ */
+bool hdr_decode(const uint8_t *data, size_t size, hdr_image_t *out, std::string *error);
 
 /**
  * @brief encodes ARGB pixels, rows from the top like the framebuffer and image_t, as an 8 bit RGB png; alpha is

@@ -74,6 +74,7 @@ set(OPENRAST_CORE_SOURCES
     src/render/renderer_textured.cpp
     src/render/renderer_textured_shadows.cpp
     src/render/shadow_map.cpp
+    src/render/environment.cpp
     src/render/thread_pool.cpp
     src/render/material.cpp
     src/render/texture.cpp
@@ -82,6 +83,7 @@ set(OPENRAST_CORE_SOURCES
     src/image/png.cpp
     src/image/jpeg.cpp
     src/image/image.cpp
+    src/image/hdr.cpp
     src/gltf/json.cpp
     src/gltf/gltf.cpp
 )
@@ -139,6 +141,7 @@ if(OPENRAST_BUILD_TESTS)
         tests/test_normal_map.cpp
         tests/test_obj.cpp
         tests/test_gltf.cpp
+        tests/test_environment.cpp
     )
     target_compile_options(openrast_tests PRIVATE ${OPENRAST_COMPILE_OPTIONS})
     target_link_libraries(openrast_tests PRIVATE openrast::core)

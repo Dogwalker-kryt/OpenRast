@@ -1193,6 +1193,7 @@ constexpr test_group_t GROUPS[] = {
     {"image", run_image_tests},
     {"texture", run_texture_tests},
     {"lighting", run_lighting_tests},
+    {"environment", run_environment_tests},
     {"normal_map", run_normal_map_tests},
     {"obj", run_obj_tests},
     {"gltf", run_gltf_tests},

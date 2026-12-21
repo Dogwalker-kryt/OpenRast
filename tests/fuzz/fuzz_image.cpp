@@ -1,7 +1,7 @@
 /**
  * libFuzzer target: the image decoders, then mipmaps of what they decode and a trip through the png encoder and
- * back; and deflate, which has to give back whatever the bytes are. The first byte picks the decoder, the rest is
- * the file. Build and run with `make fuzz`, see the README.
+ * back; the decoder for .hdr pictures; and deflate, which has to give back whatever the bytes are. The first byte
+ * picks the decoder, the rest is the file. Build and run with `make fuzz`, see the README.
  */
 #include "../../src/image/deflate.hpp"
 #include "../../src/image/image.hpp"
@@ -24,6 +24,17 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (!zlib_decompress(compressed.data(), compressed.size(), back.data(), back.size(), &written, &error) || written != size - 1 ||
         std::memcmp(back.data(), data + 1, size - 1) != 0) {
         abort();
+    }
+
+    if ((data[0] & 7) == 4) {
+        hdr_image_t hdr;
+        if (!hdr_decode(data + 1, size - 1, &hdr, &error)) {
+            if (error.empty()) abort();
+        } else if (hdr.width == 0 || hdr.height == 0 || hdr.width > IMAGE_MAX_SIDE || hdr.height > IMAGE_MAX_SIDE ||
+                   hdr.pixels.size() != static_cast<size_t>(hdr.width) * hdr.height) {
+            abort();
+        }
+        return 0;
     }
 
     image_t image;
