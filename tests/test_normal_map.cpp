@@ -540,7 +540,6 @@ void test_load_from_files() {
 } // namespace
 
 void run_normal_map_tests() {
-    printf("normal maps\n");
     test_bump_statements();
     test_gray_detection();
     test_heights_to_normals();

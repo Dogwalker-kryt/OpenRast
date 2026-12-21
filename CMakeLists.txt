@@ -44,6 +44,8 @@ option(OPENRAST_BUILD_EXAMPLES "Build the examples in examples/" ${OPENRAST_TOP_
 option(OPENRAST_INSTALL "Add the install rules (cmake --install)" ${OPENRAST_TOP_LEVEL})
 set(OPENRAST_ARCH "native" CACHE STRING
     "-march= for OpenRast: native for the cpu it is built on, x86-64-v3 for any cpu with AVX2 and FMA")
+set(OPENRAST_OPTIMIZATION "-O3" CACHE STRING
+    "How much the compiler optimizes OpenRast, whatever the build type. make asan uses -O1, which compiles much faster")
 
 # OpenRast is written for AVX2 and FMA: without them the compiler would fail on every intrinsic, so say it once here
 include(CheckCXXSourceCompiles)
@@ -88,7 +90,7 @@ set(OPENRAST_COMPILE_OPTIONS
     -Wall
     -Wextra
     -Wpedantic
-    -O3
+    ${OPENRAST_OPTIMIZATION}
     -march=${OPENRAST_ARCH}
 )
 
@@ -202,11 +204,14 @@ option(OPENRAST_FUZZERS "Build the libFuzzer targets in tests/fuzz (needs clang)
 if(OPENRAST_FUZZERS)
     set(OPENRAST_FUZZ_FLAGS -fsanitize=fuzzer,address,undefined,float-cast-overflow
                           -fno-sanitize-recover=undefined,float-cast-overflow -fno-omit-frame-pointer -g)
+    # the library once more, with the coverage the fuzzers steer by
+    add_library(openrast_fuzz_core STATIC ${OPENRAST_CORE_SOURCES})
+    target_compile_options(openrast_fuzz_core PRIVATE ${OPENRAST_FUZZ_FLAGS} -O1 -march=${OPENRAST_ARCH} -mavx2 -mfma)
     foreach(target fuzz_image fuzz_model fuzz_gltf)
-        add_executable(${target} tests/fuzz/${target}.cpp ${OPENRAST_CORE_SOURCES})
+        add_executable(${target} tests/fuzz/${target}.cpp)
         target_compile_options(${target} PRIVATE ${OPENRAST_FUZZ_FLAGS} -O1 -march=${OPENRAST_ARCH} -mavx2 -mfma)
         target_link_options(${target} PRIVATE ${OPENRAST_FUZZ_FLAGS})
-        target_link_libraries(${target} PRIVATE Threads::Threads)
+        target_link_libraries(${target} PRIVATE openrast_fuzz_core Threads::Threads)
     endforeach()
 endif()
 

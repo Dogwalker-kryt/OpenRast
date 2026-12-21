@@ -351,7 +351,6 @@ void test_locale() {
 } // namespace
 
 void run_obj_tests() {
-    printf("obj parser\n");
     test_numbers();
     test_lines();
     test_faces();

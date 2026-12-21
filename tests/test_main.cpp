@@ -1,6 +1,7 @@
 /**
  * Tests for the parts that are easy to get subtly wrong: the fill rule, perspective correct
- * interpolation, clipping and the mesh build. Run with `make test`.
+ * interpolation, clipping and the mesh build. Run with `make test`, or only some of the groups in GROUPS (at
+ * the end of this file) with `make test ARGS="raster texture"`.
  */
 
 #include "../src/rasterizer/simd/triangle_shaded_avx2.hpp"
@@ -10,14 +11,21 @@
 #include "../src/render/renderer.hpp"
 #include "../src/render/shading.hpp"
 #include "test_common.hpp"
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
-#include <memory>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <limits>
+#include <memory>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 using openrast::simd::pixel_rect_t;
@@ -547,10 +555,8 @@ static mesh_t build_textured_soup(const std::string &text, const bool normal_map
 }
 
 /**
- * @brief every thread count has to give the bit for bit same color and depth as one thread
- */
-/**
- * @brief renders mesh with every settings in a few sizes and views, single threaded and with several thread counts
+ * @brief every thread count has to give the bit for bit same color and depth as one thread: renders mesh with every
+ *        settings in a few sizes and views, single threaded and with several thread counts
  * @return how many threaded renders differ from the single threaded one
  */
 static int compare_threads(const mesh_t &mesh, const char *name, const std::vector<render_settings_t> &settings_list, int *cases) {
@@ -646,15 +652,22 @@ static void test_threads_match_single() {
 }
 
 /**
- * @brief the textured policies through the bins: clipped triangles carry the most varyings (normal, uv, color),
- *        every filter, uniform and per vertex colors
+ * @brief the textured policies through the bins: clipped triangles carry the most varyings (normal, uv, color, and
+ *        with normal maps the tangent), every filter
+ * @param white one color for the whole mesh, which takes the policies without vertex colors
  */
-static void test_threads_match_single_textured() {
-    const mesh_t mesh = build_textured_soup(soup_obj_text(8, true));
-    CHECK(mesh.textured() && mesh.textures.size() == 3 && !mesh.uniform_color, "textured soup: isn't textured");
+static void test_threads_match_single_textured(const char *name, const bool normal_maps, const bool white) {
+    mesh_t mesh = build_textured_soup(soup_obj_text(8, true), normal_maps);
+    CHECK(mesh.textured() && mesh.textures.size() >= 3 && mesh.normal_mapped() == normal_maps && !mesh.uniform_color,
+          "%s: %zu textures, normal maps %d", name, mesh.textures.size(), mesh.normal_mapped());
+    if (white) {
+        std::fill(mesh.colors.begin(), mesh.colors.end(), vec3f_t{1.0f, 1.0f, 1.0f});
+        mesh.uniform_color = true;
+    }
 
     std::vector<render_settings_t> settings_list;
     for (const shade_mode_t shade : {SHADE_FLAT, SHADE_SMOOTH}) {
+        if (normal_maps && shade == SHADE_FLAT) continue; // only per pixel lighting uses them
         for (int filter = 0; filter < FILTER_COUNT; ++filter) {
             for (const bool cull : {false, true}) {
                 render_settings_t settings;
@@ -664,46 +677,20 @@ static void test_threads_match_single_textured() {
                 settings_list.push_back(settings);
             }
         }
+        render_settings_t studio;
+        studio.shade = shade;
+        studio.lighting = lighting_preset(LIGHTING_STUDIO);
+        settings_list.push_back(studio);
     }
     // msaa with the filter that needs the derivatives
     render_settings_t msaa;
     msaa.shade = SHADE_SMOOTH;
     msaa.msaa = 4;
     settings_list.push_back(msaa);
-    for (const shade_mode_t shade : {SHADE_FLAT, SHADE_SMOOTH}) {
-        render_settings_t studio;
-        studio.shade = shade;
-        studio.lighting = lighting_preset(LIGHTING_STUDIO);
-        settings_list.push_back(studio);
-    }
+
     int cases = 0;
-    const int mismatched = compare_threads(mesh, "textured soup", settings_list, &cases);
-    CHECK(mismatched == 0, "threads: %d of %d textured renders differ from the single threaded one", mismatched, cases);
-
-    // a white mesh has uniform colors and takes the other policies
-    mesh_t white = mesh;
-    std::fill(white.colors.begin(), white.colors.end(), vec3f_t{1.0f, 1.0f, 1.0f});
-    white.uniform_color = true;
-    cases = 0;
-    const int white_mismatched = compare_threads(white, "white textured soup", settings_list, &cases);
-    CHECK(white_mismatched == 0, "threads: %d of %d uniform textured renders differ from the single threaded one", white_mismatched, cases);
-
-    // normal maps: clipped triangles carry the tangent too, the most varyings of all
-    const mesh_t bumpy = build_textured_soup(soup_obj_text(8, true), true);
-    CHECK(bumpy.normal_mapped(), "textured soup: has no normal maps");
-    std::vector<render_settings_t> smooth_list;
-    for (const render_settings_t &s : settings_list) {
-        if (s.shade == SHADE_SMOOTH) smooth_list.push_back(s);
-    }
-    cases = 0;
-    const int bumpy_mismatched = compare_threads(bumpy, "normal mapped soup", smooth_list, &cases);
-    CHECK(bumpy_mismatched == 0, "threads: %d of %d normal mapped renders differ from the single threaded one", bumpy_mismatched, cases);
-    mesh_t white_bumpy = bumpy;
-    std::fill(white_bumpy.colors.begin(), white_bumpy.colors.end(), vec3f_t{1.0f, 1.0f, 1.0f});
-    white_bumpy.uniform_color = true;
-    cases = 0;
-    const int white_bumpy_mismatched = compare_threads(white_bumpy, "white normal mapped soup", smooth_list, &cases);
-    CHECK(white_bumpy_mismatched == 0, "threads: %d of %d uniform normal mapped renders differ", white_bumpy_mismatched, cases);
+    const int mismatched = compare_threads(mesh, name, settings_list, &cases);
+    CHECK(mismatched == 0, "threads: %s, %d of %d renders differ from the single threaded one", name, mismatched, cases);
 }
 
 /**
@@ -1040,9 +1027,10 @@ static void test_small_calls() {
     CHECK(mismatched == 0, "small calls: %d of %d threaded renders differ from the single threaded one", mismatched, cases);
 }
 
-int main() {
-    printf("openrast tests\n");
-
+/**
+ * @brief the fill rule, for one sample per pixel and for msaa, and what msaa makes of the samples
+ */
+void run_raster_tests() {
     for (uint32_t seed = 1; seed <= 20; ++seed) {
         test_watertight_grid("small grid, random", 61, 47, 0.0f, seed);
         test_watertight_grid("small grid, half pixel corners", 61, 47, 0.5f, 100 + seed);
@@ -1074,22 +1062,148 @@ int main() {
     test_msaa_shading_point();
     test_msaa_resolve();
     test_msaa_several_calls();
+}
+
+/**
+ * @brief interpolation, the mesh build, clipping and broken input
+ */
+void run_render_tests() {
     test_small_calls();
     test_perspective_interpolation();
     test_mesh_cube_mixed_winding();
     test_mesh_cube_inside_out();
     test_mesh_smooth_sphere();
     test_clipping_floor();
-    test_threads_match_single();
-    test_threads_match_single_textured();
     test_hostile_input();
-    run_image_tests();
-    run_texture_tests();
-    run_lighting_tests();
-    run_normal_map_tests();
-    run_obj_tests();
-    run_gltf_tests();
+}
 
-    printf("%d checks, %d failed\n", g_checks, g_failures);
-    return g_failures == 0 ? 0 : 1;
+/**
+ * @brief the tests in groups that don't need each other, so they can run side by side
+ */
+struct test_group_t {
+    const char *name;
+    void (*run)();
+};
+
+// the slowest first, they start first: drawing everything again with several thread counts takes far longer than all the
+// others together
+constexpr test_group_t GROUPS[] = {
+    {"threads_texture", [] { test_threads_match_single_textured("textured soup", false, false); }},
+    {"threads_texture_white", [] { test_threads_match_single_textured("white textured soup", false, true); }},
+    {"threads_normal_map", [] { test_threads_match_single_textured("normal mapped soup", true, false); }},
+    {"threads_normal_map_white", [] { test_threads_match_single_textured("white normal mapped soup", true, true); }},
+    {"threads", test_threads_match_single},
+    {"raster", run_raster_tests},
+    {"render", run_render_tests},
+    {"image", run_image_tests},
+    {"texture", run_texture_tests},
+    {"lighting", run_lighting_tests},
+    {"normal_map", run_normal_map_tests},
+    {"obj", run_obj_tests},
+    {"gltf", run_gltf_tests},
+};
+constexpr size_t GROUP_COUNT = std::size(GROUPS);
+
+/**
+ * @brief how a group went, in memory the processes share
+ */
+struct group_result_t {
+    int checks;
+    int failures;
+    bool finished; // false when its process ended before its last test
+};
+
+void run_group(const test_group_t &group, group_result_t *result) {
+    const int checks = g_checks, failures = g_failures;
+    const auto start = std::chrono::steady_clock::now();
+    group.run();
+    const std::chrono::duration<double> seconds = std::chrono::steady_clock::now() - start;
+    *result = {g_checks - checks, g_failures - failures, true};
+    printf("%s: %d checks, %d failed, %.1f s\n", group.name, result->checks, result->failures, seconds.count());
+}
+
+/**
+ * @brief runs every group in a process of its own, as many at a time as there are cpus. what a group prints goes
+ *        to a file first and is shown when it is done, so the groups don't mix
+ * @return false when a process couldn't be started
+ */
+bool run_groups_side_by_side(group_result_t *results) {
+    pid_t pids[GROUP_COUNT] = {};
+    FILE *outputs[GROUP_COUNT] = {};
+    const size_t at_once = std::max(1u, std::thread::hardware_concurrency());
+    size_t started = 0, done = 0;
+    while (done < GROUP_COUNT) {
+        if (started < GROUP_COUNT && started - done < at_once) {
+            outputs[started] = std::tmpfile();
+            fflush(nullptr);
+            const pid_t pid = outputs[started] ? fork() : -1;
+            if (pid < 0) return false;
+            if (pid == 0) {
+                dup2(fileno(outputs[started]), STDOUT_FILENO);
+                dup2(fileno(outputs[started]), STDERR_FILENO);
+                run_group(GROUPS[started], &results[started]);
+                std::exit(0);
+            }
+            pids[started++] = pid;
+            continue;
+        }
+
+        int status = 0;
+        const pid_t pid = wait(&status);
+        if (pid < 0) return false;
+        const size_t g = static_cast<size_t>(std::find(pids, pids + started, pid) - pids);
+        if (g == started) continue;
+        ++done;
+        std::rewind(outputs[g]);
+        char block[4096];
+        for (size_t n; (n = fread(block, 1, sizeof(block), outputs[g])) > 0;) fwrite(block, 1, n, stdout);
+        fclose(outputs[g]);
+        // it crashed, or a sanitizer found something, maybe only when the process ended (memory leaks)
+        if (!results[g].finished || status != 0) {
+            printf("  FAIL %s: its process ended with %s %d\n", GROUPS[g].name, WIFSIGNALED(status) ? "signal" : "exit code",
+                   WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status));
+            ++results[g].failures;
+        }
+        fflush(stdout);
+    }
+    return true;
+}
+
+int main(const int argc, char **argv) {
+    // line by line also into a file or a pipe, so a crash doesn't take the output before it along
+    setvbuf(stdout, nullptr, _IOLBF, BUFSIZ);
+    printf("openrast tests\n");
+    void *shared = mmap(nullptr, sizeof(group_result_t) * GROUP_COUNT, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (shared == MAP_FAILED) {
+        fprintf(stderr, "no memory\n");
+        return 2;
+    }
+    group_result_t *results = static_cast<group_result_t *>(shared);
+
+    if (argc == 1) {
+        if (!run_groups_side_by_side(results)) {
+            fprintf(stderr, "can't start a process for every group\n");
+            return 2;
+        }
+    }
+    // named groups run one after the other in this process, which is easier to debug
+    for (int i = 1; i < argc; ++i) {
+        const test_group_t *group =
+            std::find_if(std::begin(GROUPS), std::end(GROUPS), [&](const test_group_t &g) { return std::strcmp(g.name, argv[i]) == 0; });
+        if (group == std::end(GROUPS)) {
+            fprintf(stderr, "there is no test group %s, only", argv[i]);
+            for (const test_group_t &g : GROUPS) fprintf(stderr, " %s", g.name);
+            fprintf(stderr, "\n");
+            return 2;
+        }
+        run_group(*group, &results[group - std::begin(GROUPS)]);
+    }
+
+    int checks = 0, failures = 0;
+    for (size_t g = 0; g < GROUP_COUNT; ++g) {
+        checks += results[g].checks;
+        failures += results[g].failures;
+    }
+    printf("%d checks, %d failed\n", checks, failures);
+    return failures == 0 ? 0 : 1;
 }

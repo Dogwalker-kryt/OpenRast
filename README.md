@@ -114,9 +114,9 @@ Useful `make` targets:
 | `make rebuild` | Clean, then build. |
 | `make gtk` | Open the real-time preview of `MODEL` with the depth buffer. |
 | `make bench` | Run the headless benchmark on `MODEL`. |
-| `make test` | Build and run the unit tests (`build/openrast_tests`). |
+| `make test` | Build and run the unit tests (`build/openrast_tests`), every group in a process of its own. `ARGS="raster texture"` runs only those groups. |
 | `make models` | Generate the test models (torus, cube, 100k and 400k triangle knots, a textured torus, a checkerboard plane and a torus with normal maps) into `models/`. |
-| `make asan` | Build with AddressSanitizer and UBSan into `build-asan/`. |
+| `make asan` | Build with AddressSanitizer and UBSan into `build-asan/`; run the tests there with `build-asan/openrast_tests`. |
 | `make fuzz` | Build the libFuzzer targets with Clang into `build-fuzz/` and run one (`FUZZER=image` or `model`, `FUZZ_TIME` seconds). |
 | `make compare` | Render the test models with OpenRast and with Mesa's llvmpipe: check that the images match, then time both (`QUICK=1` for a short run). See [bench/RESULTS.md](bench/RESULTS.md). |
 | `make docs` | Generate the API reference with Doxygen into `build-docs/html/`. See [Documentation](#documentation). |

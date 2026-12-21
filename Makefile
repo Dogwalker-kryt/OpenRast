@@ -41,7 +41,8 @@ SIZE_ARGS = $(if $(W),-w $(W)) $(if $(H),-h $(H))
 
 # float-cast-overflow is not part of gcc's undefined, nan or huge floats converted to integers are undefined too.
 # -g1 has the line numbers the sanitizers' backtraces need, and no local variables: with -g, tracking them through
-# the big pixel loops makes gcc take three times as long
+# the big pixel loops makes gcc take three times as long. -O1 (below) more than halves the rest of the time, and
+# optimizes less of the undefined behavior away before the checks see it
 ASAN_FLAGS := -fsanitize=address,undefined,float-cast-overflow -fno-omit-frame-pointer -g1
 
 .PHONY: all build clean rebuild gtk bench test asan fuzz compare docs media release models help
@@ -74,15 +75,14 @@ bench: build $(MODEL)
 	$(BIN) -model $(MODEL) -z -bench $(FRAMES) $(SIZE_ARGS) $(ARGS)
 
 test: build
-	$(BUILD_DIR)/openrast_tests
+	$(BUILD_DIR)/openrast_tests $(ARGS)
 
-$(ASAN_DIR)/CMakeCache.txt:
-	cmake -S . -B $(ASAN_DIR) -G "$(GENERATOR)" \
+# configures every time, so a build-asan/ from before gets the current flags too
+asan:
+	cmake -S . -B $(ASAN_DIR) -G "$(GENERATOR)" -DOPENRAST_OPTIMIZATION=-O1 \
 		-DCMAKE_C_FLAGS="$(ASAN_FLAGS)" \
 		-DCMAKE_CXX_FLAGS="$(ASAN_FLAGS)" \
 		-DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
-
-asan: $(ASAN_DIR)/CMakeCache.txt
 	cmake --build $(ASAN_DIR)
 
 # the corpus grows in build-fuzz/corpus-FUZZER and is kept between runs, crashes land in build-fuzz/.
