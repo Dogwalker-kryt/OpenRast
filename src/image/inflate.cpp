@@ -198,7 +198,7 @@ bool read_dynamic_tables(bit_reader_t &br, huffman_t *literals, huffman_t *dista
             continue;
         }
 
-        uint32_t repeat;
+        uint32_t repeat = 0;
         uint8_t value = 0;
         bool ok;
         if (symbol == 16) {

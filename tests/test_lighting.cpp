@@ -23,7 +23,7 @@ mesh_t make_sphere(const bool textured) {
     constexpr int RINGS = 24;
     constexpr int SEGMENTS = 48;
     std::string text;
-    char line[128];
+    char line[256];
     for (int r = 0; r <= RINGS; ++r) {
         const float theta = 3.14159265f * static_cast<float>(r) / RINGS;
         for (int s = 0; s <= SEGMENTS; ++s) {
