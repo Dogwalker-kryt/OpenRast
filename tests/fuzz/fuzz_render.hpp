@@ -28,9 +28,9 @@ inline void fuzz_render(const openrast::mesh_t &mesh, const uint8_t flags) {
     settings.msaa = ((flags >> 1) ^ (flags >> 5)) & 1 ? 4 : 1;
     settings.lighting = lighting_preset(static_cast<lighting_preset_t>((flags / 3) % LIGHTING_PRESET_COUNT));
 
-    // shadows from one of the lights, into a small map of any size, not only powers of two
+    // shadows from one of the lights if there are any, into a small map of any size, not only powers of two
     static shadow_map_t shadow_map;
-    if (((flags >> 2) ^ (flags >> 6)) & 1) {
+    if (settings.lighting.count > 0 && (((flags >> 2) ^ (flags >> 6)) & 1)) {
         const int light = (flags >> 4) % settings.lighting.count;
         if (shadow_map_aim(&shadow_map, settings.lighting, light, camera, {0.0f, 0.0f, 0.0f}, 1.0f, 5 + flags % 61)) {
             renderer.render_shadow_map(&shadow_map, &mesh, &matrix);
