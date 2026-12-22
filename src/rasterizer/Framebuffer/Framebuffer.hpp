@@ -27,6 +27,33 @@ typedef struct pixel_t {
 } pixel_t;
 
 /**
+ * @brief writes pixels as a binary ppm (P6), a row at a time
+ * @return false if the file can't be created or not all of it gets written; a full disk can show only when the file
+ *         gets closed
+ */
+static inline bool write_ppm_pixels(const char *file_name, const uint32_t *pixels, const size_t width, const size_t height) {
+    FILE *ppm_file = fopen(file_name, "wb");
+    if (!ppm_file) return false;
+
+    bool written = fprintf(ppm_file, "P6\n%zu %zu\n255\n", width, height) > 0;
+    std::unique_ptr<unsigned char[]> row(new unsigned char[width * 3]);
+    for (size_t y = 0; y < height && written; ++y) {
+        for (size_t x = 0; x < width; ++x) {
+            const uint32_t pixel = pixels[y * width + x];
+
+            // Assumes pixel format: 0xAARRGGBB
+            row[3 * x]     = (pixel >> 16) & 0xff;
+            row[3 * x + 1] = (pixel >> 8)  & 0xff;
+            row[3 * x + 2] = pixel & 0xff;
+        }
+        written = fwrite(row.get(), 1, width * 3, ppm_file) == width * 3;
+    }
+
+    const bool closed = fclose(ppm_file) == 0;
+    return written && closed;
+}
+
+/**
  * @brief Framebuffer class for storing pixel data in a 2D array.
  */
 template<size_t Width, size_t Height>
@@ -77,29 +104,7 @@ public:
     }
 
     bool write_ppm(const char *file_name) {
-        FILE *ppm_file = fopen(file_name, "wb");
-
-        if (!ppm_file) return false;
-
-        fprintf(ppm_file, "P6\n%zu %zu\n255\n", Width, Height);
-
-        for (size_t y = 0; y < Height; ++y) {
-            for (size_t x = 0; x < Width; ++x) {
-                const uint32_t pixel = pixels_[y * Width + x];
-
-                // Assumes pixel format: 0xAARRGGBB
-                const unsigned char red   = (pixel >> 16) & 0xff;
-                const unsigned char green = (pixel >> 8)  & 0xff;
-                const unsigned char blue  = pixel & 0xff;
-
-                fputc(red, ppm_file);
-                fputc(green, ppm_file);
-                fputc(blue, ppm_file);
-            }
-        }
-
-        fclose(ppm_file);
-        return true;
+        return write_ppm_pixels(file_name, pixels_, Width, Height);
     }
 };
 
@@ -149,29 +154,7 @@ __always_inline void clear_buf_FB2(FB2 *fb, uint32_t color_) noexcept {
 }
 
 static inline bool write_ppm_FB2(FB2 *fb, const char *file_name) {
-    FILE *ppm_f = fopen(file_name, "wb");
-    
-    if (!ppm_f) return 0;
-    
-    fprintf(ppm_f, "P6\n%u %u\n255\n", fb->width, fb->height);
-
-    for (size_t y = 0; y < fb->height; ++y) {
-        for (size_t x = 0; x < fb->width; ++x) {
-            const uint32_t pixel = fb->buffer[y * fb->width + x];
-
-            // Assumes pixel format: 0xAARRGGBB
-            const unsigned char red   = (pixel >> 16) & 0xff;
-            const unsigned char green = (pixel >> 8)  & 0xff;
-            const unsigned char blue  = pixel & 0xff;
-
-            fputc(red, ppm_f);
-            fputc(green, ppm_f);
-            fputc(blue, ppm_f);
-        }
-    }
-
-    fclose(ppm_f);
-    return true;
+    return write_ppm_pixels(file_name, fb->buffer, fb->width, fb->height);
 }
 
 __always_inline void set_pixel_FB2(FB2 *fb, const uint32_t x_, const uint32_t y_, const uint32_t color_) {

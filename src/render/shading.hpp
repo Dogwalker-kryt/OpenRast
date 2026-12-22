@@ -6,6 +6,7 @@
  */
 
 #include "../rasterizer/math/mat4.h"
+#include "../rasterizer/simd/loads.hpp"
 #include "../rasterizer/vector/vec.h"
 #include "lighting.hpp"
 #include "texture_sample.hpp"
@@ -13,6 +14,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <type_traits>
 
 namespace openrast {
 
@@ -255,25 +257,40 @@ struct shadow8_t {
         const __m256i iy = _mm256_cvttps_epi32(y0);
         const __m256 reference = _mm256_sub_ps(z, bias);
         const __m256 one = _mm256_set1_ps(1.0f);
-        const __m256 far = _mm256_set1_ps(INFINITY);
         const __m256i minus_one = _mm256_set1_epi32(-1);
+        const __m256i jx = _mm256_sub_epi32(ix, minus_one);
+        const __m256i jy = _mm256_sub_epi32(iy, minus_one);
 
-        const auto texel = [&](const int dx, const int dy) {
-            const __m256i cx = _mm256_add_epi32(ix, _mm256_set1_epi32(dx));
-            const __m256i cy = _mm256_add_epi32(iy, _mm256_set1_epi32(dy));
-            const __m256i inside = _mm256_and_si256(
-                _mm256_and_si256(_mm256_cmpgt_epi32(cx, minus_one), _mm256_cmpgt_epi32(size, cx)),
-                _mm256_and_si256(_mm256_cmpgt_epi32(cy, minus_one), _mm256_cmpgt_epi32(size, cy)));
-            const __m256i index = _mm256_add_epi32(_mm256_mullo_epi32(cy, size), cx);
-            // only texels inside get loaded, the others count as nothing in the way
-            const __m256 stored = _mm256_mask_i32gather_ps(far, depth, index, _mm256_castsi256_ps(inside), 4);
-            return _mm256_and_ps(_mm256_cmp_ps(reference, stored, _CMP_LE_OQ), one);
+        const auto within = [&](const __m256i cx, const __m256i cy) {
+            return _mm256_and_si256(_mm256_and_si256(_mm256_cmpgt_epi32(cx, minus_one), _mm256_cmpgt_epi32(size, cx)),
+                                    _mm256_and_si256(_mm256_cmpgt_epi32(cy, minus_one), _mm256_cmpgt_epi32(size, cy)));
         };
-
-        const __m256 t00 = texel(0, 0);
-        const __m256 t10 = texel(1, 0);
-        const __m256 t01 = texel(0, 1);
-        const __m256 t11 = texel(1, 1);
+        // the 4 texels around the place: mostly all of them are inside, or none. outside nothing is in the way
+        const __m256i far = _mm256_castps_si256(_mm256_set1_ps(INFINITY));
+        openrast::simd::two8_t near_row = {far, far}, next_row = {far, far};
+        const __m256i first = within(ix, iy), last = within(jx, jy);
+        if (openrast::simd::all_lanes(_mm256_and_si256(first, last))) {
+            const __m256i index = _mm256_add_epi32(_mm256_mullo_epi32(iy, size), ix);
+            near_row = openrast::simd::load8_twice(depth, index);
+            next_row = openrast::simd::load8_twice(depth, _mm256_add_epi32(index, size));
+        } else {
+            const __m256i others = _mm256_or_si256(within(jx, iy), within(ix, jy));
+            if (_mm256_movemask_epi8(_mm256_or_si256(_mm256_or_si256(first, last), others)) != 0) {
+                // only texels inside get looked at, the others load the first one
+                const auto texel = [&](const __m256i cx, const __m256i cy) {
+                    const __m256i inside = within(cx, cy);
+                    const __m256i index = _mm256_and_si256(_mm256_add_epi32(_mm256_mullo_epi32(cy, size), cx), inside);
+                    return _mm256_blendv_epi8(far, openrast::simd::load8(depth, index), inside);
+                };
+                near_row = {texel(ix, iy), texel(jx, iy)};
+                next_row = {texel(ix, jy), texel(jx, jy)};
+            }
+        }
+        const auto free = [&](const __m256i stored) { return _mm256_and_ps(_mm256_cmp_ps(reference, _mm256_castsi256_ps(stored), _CMP_LE_OQ), one); };
+        const __m256 t00 = free(near_row.first);
+        const __m256 t10 = free(near_row.second);
+        const __m256 t01 = free(next_row.first);
+        const __m256 t11 = free(next_row.second);
         const __m256 top = _mm256_fmadd_ps(fx, _mm256_sub_ps(t10, t00), t00);
         const __m256 bottom = _mm256_fmadd_ps(fx, _mm256_sub_ps(t11, t01), t01);
         // max(nan, 0) is 0: a nan coordinate ends up in shadow instead of making the color nan
@@ -380,18 +397,82 @@ struct phong_shader_t {
 };
 
 /**
+ * @brief turns a normal like its normal map says: the texel (x, y, z) (see normal_map.hpp) gives x * tangent +
+ *        y * bitangent + z * normal, the bitangent is bitangent_sign * cross(normal, tangent). none of them gets made
+ *        unit length first, the light takes care of the length (that is also how bakers that follow MikkTSpace expect
+ *        it). a flat texel (128, 128, 255) leaves the normal exactly as it is
+ */
+__always_inline void apply_normal_map(const texel8_t &t, const __m256 *tangent, const __m256 bitangent_sign, __m256 *normal) {
+    // 128 is 0 and 255 is 1, exactly
+    const __m256 center = _mm256_set1_ps(128.0f);
+    const __m256 inv_127 = _mm256_set1_ps(1.0f / 127.0f);
+    const __m256 x = _mm256_mul_ps(_mm256_sub_ps(t.r, center), inv_127);
+    const __m256 y = _mm256_mul_ps(_mm256_sub_ps(t.g, center), inv_127);
+    const __m256 z = _mm256_mul_ps(_mm256_sub_ps(t.b, center), inv_127);
+
+    const __m256 nx = normal[0], ny = normal[1], nz = normal[2];
+    const __m256 tx = tangent[0], ty = tangent[1], tz = tangent[2];
+    const __m256 bx = _mm256_mul_ps(bitangent_sign, _mm256_fmsub_ps(ny, tz, _mm256_mul_ps(nz, ty)));
+    const __m256 by = _mm256_mul_ps(bitangent_sign, _mm256_fmsub_ps(nz, tx, _mm256_mul_ps(nx, tz)));
+    const __m256 bz = _mm256_mul_ps(bitangent_sign, _mm256_fmsub_ps(nx, ty, _mm256_mul_ps(ny, tx)));
+    // the normal last, so z = 1 with x = y = 0 gives it back unchanged
+    normal[0] = _mm256_fmadd_ps(nx, z, _mm256_fmadd_ps(bx, y, _mm256_mul_ps(tx, x)));
+    normal[1] = _mm256_fmadd_ps(ny, z, _mm256_fmadd_ps(by, y, _mm256_mul_ps(ty, x)));
+    normal[2] = _mm256_fmadd_ps(nz, z, _mm256_fmadd_ps(bz, y, _mm256_mul_ps(tz, x)));
+}
+
+/**
+ * @brief the lanes where a cutout texture is solid: its alpha at (u, v), filtered like the color, is at least cutoff.
+ *        kept out of line, so shaders that can cut out pixels are no bigger for the triangles that don't
+ * @param cutoff texture_t::alpha_cutoff times 255
+ * @param ddx, ddy the derivatives of u and v
+ */
+__attribute__((noinline)) inline __m256i alpha_cover(const texture_t &t, const __m256 u, const __m256 v, const __m256 *ddx,
+                                                     const __m256 *ddy, const texture_filter_t filter, const __m256 cutoff) {
+    const alpha8_t alpha = texture_sample<alpha8_t>(t, filter, u, v, ddx, ddy);
+    return _mm256_castps_si256(_mm256_cmp_ps(alpha.a, cutoff, _CMP_GE_OQ));
+}
+
+/**
+ * @brief what msaa asks a cutout at the shading point of 8 pixels: margin, how far its alpha is above the cutoff, and
+ *        dx and dy, how much that changes per pixel step. a sample x and y pixels away from the shading point stays
+ *        where margin + dx * x + dy * y is at least 0
+ */
+struct cover_slope8_t {
+    __m256 margin;
+    __m256 dx, dy;
+};
+
+/**
+ * @brief alpha_cover() for msaa: the alpha filtered like the color minus cutoff, and its slope on the screen, which is
+ *        its slope along u and v times how much they change per pixel step. a slope that comes out nan or infinite (a
+ *        broken triangle) counts as flat
+ */
+__attribute__((noinline)) inline cover_slope8_t alpha_cover_slope(const texture_t &t, const __m256 u, const __m256 v, const __m256 *ddx,
+                                                                  const __m256 *ddy, const texture_filter_t filter, const __m256 cutoff) {
+    const alpha_slope8_t alpha = texture_sample<alpha_slope8_t>(t, filter, u, v, ddx, ddy);
+    const __m256 sign = _mm256_set1_ps(-0.0f);
+    const __m256 infinity = _mm256_set1_ps(INFINITY);
+    __m256 dx = _mm256_fmadd_ps(alpha.da_du, ddx[0], _mm256_mul_ps(alpha.da_dv, ddx[1]));
+    __m256 dy = _mm256_fmadd_ps(alpha.da_du, ddy[0], _mm256_mul_ps(alpha.da_dv, ddy[1]));
+    dx = _mm256_and_ps(dx, _mm256_cmp_ps(_mm256_andnot_ps(sign, dx), infinity, _CMP_LT_OQ));
+    dy = _mm256_and_ps(dy, _mm256_cmp_ps(_mm256_andnot_ps(sign, dy), infinity, _CMP_LT_OQ));
+    return {_mm256_sub_ps(alpha.a, cutoff), dx, dy};
+}
+
+/**
  * @brief a texture times the surface color, lit per triangle (flat) or per pixel (Smooth)
  * @note varyings: normal xyz when Smooth, then the tangent xyz with NormalMap, then u v, then rgb when VertexColor,
  *       then the shadow map coordinates when Shadow. u and v are in image space: (0, 0) is the top left corner of
  *       the texture, (1, 1) the bottom right
- * @note with NormalMap the normal map turns the normal: its texel (x, y, z) (see normal_map.hpp) gives
- *       x * tangent + y * bitangent + z * normal, the bitangent is bitangent_sign * cross(normal, tangent). none of
- *       them gets made unit length first, the light takes care of the length (that is also how bakers that follow
- *       MikkTSpace expect it). a flat texel (128, 128, 255) leaves the normal exactly as it is
+ * @note with NormalMap the normal map turns the normal, see apply_normal_map()
+ * @note with a cutout texture (texture_t::alpha_cutoff) the rasterizer asks cover() first, and leaves out the pixels
+ *       where the texture is see-through before it writes their depth
  */
 template <bool Smooth, bool VertexColor, bool Shadow = false, bool NormalMap = false>
 struct textured_shader_t {
     static_assert(Smooth || !NormalMap, "normal maps need per pixel lighting");
+    static constexpr bool CUTOUT = true;
     static constexpr int TANGENT = 3;
     static constexpr int UV = Smooth ? (NormalMap ? 6 : 3) : 0;
     static constexpr int COLOR = UV + 2;
@@ -409,20 +490,26 @@ struct textured_shader_t {
     __m256 base_r, base_g, base_b;    // surface color / 255, without VertexColor
     const shadow8_t *shadow;          // Shadow only
     texture_filter_t filter;
+    bool cutout;                      // the texture is a cutout one
+    __m256 cutoff;                    // its alpha_cutoff times 255
+
+    /**
+     * @brief the lanes where the texture is solid, only asked when cutout is set
+     */
+    __always_inline __m256i cover(const __m256 *var, const __m256 *ddx, const __m256 *ddy) const {
+        return alpha_cover(*texture, var[UV], var[UV + 1], ddx, ddy, filter, cutoff);
+    }
+
+    /**
+     * @brief the same for msaa, which moves it to every sample
+     */
+    __always_inline cover_slope8_t cover_slope(const __m256 *var, const __m256 *ddx, const __m256 *ddy) const {
+        return alpha_cover_slope(*texture, var[UV], var[UV + 1], ddx, ddy, filter, cutoff);
+    }
 
     __always_inline __m256i shade(const __m256 *var, const __m256 *ddx, const __m256 *ddy) const {
-        const __m256 u = texture_wrap(var[UV]);
-        const __m256 v = texture_wrap(var[UV + 1]);
-
-        // one filter for the whole frame, the branch always goes the same way
-        texel8_t texel;
-        if (filter == FILTER_TRILINEAR) {
-            texel = texture_sample_trilinear(*texture, u, v, texture_lod(*texture, ddx[0], ddx[1], ddy[0], ddy[1]));
-        } else if (filter == FILTER_BILINEAR) {
-            texel = texture_sample_bilinear(*texture, u, v, _mm256_setzero_si256());
-        } else {
-            texel = texture_sample_nearest(*texture, u, v);
-        }
+        const __m256 u = var[UV], v = var[UV + 1];
+        const texel8_t texel = texture_sample(*texture, filter, u, v, ddx, ddy);
 
         __m256 r = base_r;
         __m256 g = base_g;
@@ -441,38 +528,10 @@ struct textured_shader_t {
         if constexpr (Shadow) in_light = shadow->lit(var[SHADOW], var[SHADOW + 1], var[SHADOW + 2]);
 
         if constexpr (Smooth) {
-            __m256 nx = var[0];
-            __m256 ny = var[1];
-            __m256 nz = var[2];
-            if constexpr (NormalMap) {
-                texel8_t t;
-                if (filter == FILTER_TRILINEAR) {
-                    t = texture_sample_trilinear(*normal_map, u, v, texture_lod(*normal_map, ddx[0], ddx[1], ddy[0], ddy[1]));
-                } else if (filter == FILTER_BILINEAR) {
-                    t = texture_sample_bilinear(*normal_map, u, v, _mm256_setzero_si256());
-                } else {
-                    t = texture_sample_nearest(*normal_map, u, v);
-                }
-                // 128 is 0 and 255 is 1, exactly
-                const __m256 center = _mm256_set1_ps(128.0f);
-                const __m256 inv_127 = _mm256_set1_ps(1.0f / 127.0f);
-                const __m256 x = _mm256_mul_ps(_mm256_sub_ps(t.r, center), inv_127);
-                const __m256 y = _mm256_mul_ps(_mm256_sub_ps(t.g, center), inv_127);
-                const __m256 z = _mm256_mul_ps(_mm256_sub_ps(t.b, center), inv_127);
-
-                const __m256 tx = var[TANGENT];
-                const __m256 ty = var[TANGENT + 1];
-                const __m256 tz = var[TANGENT + 2];
-                const __m256 bx = _mm256_mul_ps(bitangent_sign, _mm256_fmsub_ps(ny, tz, _mm256_mul_ps(nz, ty)));
-                const __m256 by = _mm256_mul_ps(bitangent_sign, _mm256_fmsub_ps(nz, tx, _mm256_mul_ps(nx, tz)));
-                const __m256 bz = _mm256_mul_ps(bitangent_sign, _mm256_fmsub_ps(nx, ty, _mm256_mul_ps(ny, tx)));
-                // the normal last, so z = 1 with x = y = 0 gives it back unchanged
-                nx = _mm256_fmadd_ps(nx, z, _mm256_fmadd_ps(bx, y, _mm256_mul_ps(tx, x)));
-                ny = _mm256_fmadd_ps(ny, z, _mm256_fmadd_ps(by, y, _mm256_mul_ps(ty, x)));
-                nz = _mm256_fmadd_ps(nz, z, _mm256_fmadd_ps(bz, y, _mm256_mul_ps(tz, x)));
-            }
+            __m256 normal[3] = {var[0], var[1], var[2]};
+            if constexpr (NormalMap) apply_normal_map(texture_sample(*normal_map, filter, u, v, ddx, ddy), var + TANGENT, bitangent_sign, normal);
             __m256 l[3], s[3];
-            light->template terms<Shadow>(nx, ny, nz, l, s, in_light);
+            light->template terms<Shadow>(normal[0], normal[1], normal[2], l, s, in_light);
             return pack_rgb(_mm256_fmadd_ps(r, l[0], s[0]), _mm256_fmadd_ps(g, l[1], s[1]), _mm256_fmadd_ps(b, l[2], s[2]));
         } else if constexpr (Shadow) {
             __m256 l[3], s[3];

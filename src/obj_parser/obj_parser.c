@@ -3,14 +3,24 @@
  * @brief wavefront obj parser, written in c
  */
 
+// newlocale() and uselocale() are POSIX 2008, declared also when the compiler is told to follow strict c11
+#if !defined(_WIN32) && !defined(__APPLE__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "obj_parser.h"
 #include <errno.h>
+#include <locale.h>
+#ifdef __APPLE__
+#include <xlocale.h>
+#endif
 #include <stdarg.h>
 #include <stdlib.h>
 #include <ctype.h>
 #include <math.h>
 
-#define OBJ_LINE_MAX 4096
+#define OBJ_LINE_MAX 4096     // bytes of one line with its '\n' and the '\0' after it
+#define OBJ_READ_BLOCK 65536  // bytes read from the file at once
 #define OBJ_MAX_FLOATS 7
 
 /**
@@ -38,6 +48,51 @@ static bool grow_array(void **array, size_t *capacity, const size_t needed, cons
     return true;
 }
 
+/**
+ * @brief hands out the lines of a file, reads it in big blocks: faster than fgets(), which locks the file on each call
+ */
+typedef struct line_reader {
+    FILE *file;
+    char *block;  // OBJ_READ_BLOCK bytes
+    size_t begin; // the first byte in block not handed out yet
+    size_t end;   // bytes in block
+} line_reader;
+
+/**
+ * @brief copies the next line with its '\n' into line and puts a '\0' after it, like fgets()
+ * @note copied, not used in place: strtof() and strtol() skip spaces and line breaks before a number, in place they
+ *       could read on into the next line
+ * @return the line's length, 0 at the end of the file or on a read error (ferror() tells), SIZE_MAX when the line
+ *         has more than line_size - 2 chars besides its '\n'
+ */
+static size_t read_line(line_reader *reader, char *line, const size_t line_size) {
+    size_t length = 0;
+
+    while (true) {
+        if (reader->begin == reader->end) {
+            reader->begin = 0;
+            reader->end = fread(reader->block, 1, OBJ_READ_BLOCK, reader->file);
+            if (reader->end == 0) break;
+        }
+
+        const char *start = reader->block + reader->begin;
+        const size_t available = reader->end - reader->begin;
+        const char *newline = memchr(start, '\n', available);
+        const size_t take = newline ? (size_t)(newline - start) + 1 : available;
+        if (take > line_size - 1 - length) return SIZE_MAX;
+
+        memcpy(line + length, start, take);
+        length += take;
+        reader->begin += take;
+        if (newline) break;
+    }
+
+    // the last line without a '\n' may only be as long as the others without theirs
+    if (length == line_size - 1 && line[length - 1] != '\n') return SIZE_MAX;
+    line[length] = '\0';
+    return length;
+}
+
 static inline const char *skip_blank(const char *s) {
     while (*s == ' ' || *s == '\t') ++s;
     return s;
@@ -45,6 +100,87 @@ static inline const char *skip_blank(const char *s) {
 
 static inline bool is_line_end(const char c) {
     return c == '\0' || c == '\n' || c == '\r' || c == '#';
+}
+
+/**
+ * @brief the float strtof() gives, faster for plain numbers such as -12.375 or 1.5e-05
+ * @note the digits as a whole number up to 2^53 and the powers of ten up to 10^22 are exact doubles, so one division
+ *       or multiplication rounds the exact value correctly to a double. rounding that double to a float gives the
+ *       float closest to the exact value, the one strtof() returns, unless the double lands exactly halfway between
+ *       two floats: the exact value can then lie on either side, and strtof() decides. it also gets everything else
+ *       (more digits, a bigger exponent, inf, nan, hex). the value is between 1e-22 and 9e37, so never subnormal or
+ *       too big for a float
+ */
+static inline float parse_float(const char *s, char **end) {
+    static const double POWERS_OF_TEN[] = {1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,  1e10, 1e11,
+                                           1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+    const uint64_t MAX_DIGITS = (uint64_t)1 << 53;
+    const char *p = s;
+    const bool negative = *p == '-';
+    if (*p == '-' || *p == '+') ++p;
+
+    uint64_t digits = 0;
+    int exponent = 0; // of ten
+    bool any_digit = false;
+    for (; *p >= '0' && *p <= '9'; ++p) {
+        digits = digits * 10 + (uint64_t)(*p - '0');
+        if (digits > MAX_DIGITS) return strtof(s, end);
+        any_digit = true;
+    }
+    if (*p == '.') {
+        for (++p; *p >= '0' && *p <= '9'; ++p) {
+            digits = digits * 10 + (uint64_t)(*p - '0');
+            if (digits > MAX_DIGITS || --exponent < -22) return strtof(s, end);
+            any_digit = true;
+        }
+    }
+    if (!any_digit) return strtof(s, end);
+
+    if (*p == 'e' || *p == 'E') {
+        const char *q = p + 1;
+        const bool negative_exponent = *q == '-';
+        if (*q == '-' || *q == '+') ++q;
+        int written = 0;
+        const char *first = q;
+        for (; *q >= '0' && *q <= '9' && q - first < 3; ++q) written = written * 10 + (*q - '0');
+        if (q == first || (*q >= '0' && *q <= '9')) return strtof(s, end);
+        exponent += negative_exponent ? -written : written;
+        p = q;
+    }
+
+    // only where the number clearly ends, strtof() could read on (0x1p3) or fail differently
+    if (!(*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == '\0' || *p == '#')) return strtof(s, end);
+    if (exponent < -22 || exponent > 22) return strtof(s, end);
+
+    // the sign first, then the rounding also matches strtof() in the other rounding modes
+    const double whole = negative ? -(double)digits : (double)digits;
+    const double value = exponent < 0 ? whole / POWERS_OF_TEN[-exponent] : whole * POWERS_OF_TEN[exponent];
+    uint64_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    // a double has 29 more mantissa bits than a float, exactly halfway is the highest of them alone
+    if ((bits & 0x1FFFFFFF) == 0x10000000) return strtof(s, end);
+
+    *end = (char *)p;
+    return (float)value;
+}
+
+/**
+ * @brief the long strtol(s, end, 10) gives, faster: up to 18 digits can't overflow, more go to strtol()
+ */
+static inline long parse_long(const char *s, char **end) {
+    const char *p = s;
+    const bool negative = *p == '-';
+    if (*p == '-' || *p == '+') ++p;
+    if (*p < '0' || *p > '9') return strtol(s, end, 10);
+
+    const char *first = p;
+    unsigned long long value = 0;
+    for (; *p >= '0' && *p <= '9'; ++p) {
+        if (p - first >= 18) return strtol(s, end, 10);
+        value = value * 10 + (unsigned long long)(*p - '0');
+    }
+    *end = (char *)p;
+    return negative ? -(long)value : (long)value;
 }
 
 /**
@@ -59,7 +195,7 @@ static int parse_floats(const char *s, float *out, const int max) {
         if (is_line_end(*s)) break;
 
         char *end = NULL;
-        const float value = strtof(s, &end);
+        const float value = parse_float(s, &end);
         if (end == s || !isfinite(value)) return -1;
 
         out[count++] = value;
@@ -93,13 +229,15 @@ static bool resolve_index(const long raw, const size_t count, uint32_t *out) {
     return false;
 }
 
+typedef enum { FACE_OK, FACE_MALFORMED, FACE_OUT_OF_MEMORY } face_result;
+
 /**
  * @brief parses one "f" line, supports v, v/vt, v//vn and v/vt/vn corners
+ * @note the corners go at the end of model->corners, which is as it was again when the face is malformed. the
+ *       caller points face->indexes into it once all faces are read, model->corners still moves while it grows
  */
-static bool parse_face(const char *s, const obj_model *model, obj_face *face) {
-    size_t capacity = 0;
-    face->indexes = NULL;
-    face->count = 0;
+static face_result parse_face(const char *s, obj_model *model, size_t *corner_capacity, obj_face *face) {
+    const size_t first = model->corner_count;
 
     while (true) {
         s = skip_blank(s);
@@ -108,39 +246,44 @@ static bool parse_face(const char *s, const obj_model *model, obj_face *face) {
         obj_list_idx idx = {OBJ_IDX_NONE, OBJ_IDX_NONE, OBJ_IDX_NONE};
         char *end = NULL;
 
-        long raw = strtol(s, &end, 10);
-        if (end == s || !resolve_index(raw, model->vertex_count, &idx.v)) goto FAIL;
+        long raw = parse_long(s, &end);
+        if (end == s || !resolve_index(raw, model->vertex_count, &idx.v)) goto MALFORMED;
         s = end;
 
         if (*s == '/') {
             ++s;
             if (*s != '/') {
-                raw = strtol(s, &end, 10);
-                if (end == s || !resolve_index(raw, model->texcoords_count, &idx.vt)) goto FAIL;
+                raw = parse_long(s, &end);
+                if (end == s || !resolve_index(raw, model->texcoords_count, &idx.vt)) goto MALFORMED;
                 s = end;
             }
 
             if (*s == '/') {
                 ++s;
-                raw = strtol(s, &end, 10);
-                if (end == s || !resolve_index(raw, model->normals_count, &idx.vn)) goto FAIL;
+                raw = parse_long(s, &end);
+                if (end == s || !resolve_index(raw, model->normals_count, &idx.vn)) goto MALFORMED;
                 s = end;
             }
         }
 
-        if (!is_line_end(*s) && *s != ' ' && *s != '\t') goto FAIL;
+        if (!is_line_end(*s) && *s != ' ' && *s != '\t') goto MALFORMED;
 
-        if (!grow_array((void**)&face->indexes, &capacity, face->count + 1, sizeof(obj_list_idx))) goto FAIL;
-        face->indexes[face->count++] = idx;
+        if (!grow_array((void **)&model->corners, corner_capacity, model->corner_count + 1, sizeof(obj_list_idx))) {
+            model->corner_count = first;
+            return FACE_OUT_OF_MEMORY;
+        }
+        model->corners[model->corner_count++] = idx;
     }
 
-    if (face->count >= 3) return true;
+    if (model->corner_count - first >= 3) {
+        face->indexes = NULL;
+        face->count = model->corner_count - first;
+        return FACE_OK;
+    }
 
-FAIL:
-    free(face->indexes);
-    face->indexes = NULL;
-    face->count = 0;
-    return false;
+MALFORMED:
+    model->corner_count = first;
+    return FACE_MALFORMED;
 }
 
 /**
@@ -197,14 +340,15 @@ static inline uint32_t float_to_channel(const float value) {
     return (uint32_t)(clamped * 255.0f + 0.5f);
 }
 
-bool obj_parse_file(FILE *file, obj_model *model) {
-    memset(model, 0, sizeof(*model));
-    if (!file) return false;
-
+/**
+ * @brief the work of obj_parse_file(), line by line
+ */
+static bool parse_lines(line_reader *reader, obj_model *model) {
     size_t vertex_capacity = 0;
     size_t texcoords_capacity = 0;
     size_t normals_capacity = 0;
     size_t face_capacity = 0;
+    size_t corner_capacity = 0;
     size_t library_capacity = 0;
     size_t material_capacity = 0;
     uint32_t current_material = OBJ_IDX_NONE;
@@ -213,12 +357,13 @@ bool obj_parse_file(FILE *file, obj_model *model) {
     size_t line_number = 0;
     float values[OBJ_MAX_FLOATS];
 
-    while (fgets(line, sizeof(line), file) != NULL) {
+    while (true) {
+        const size_t length = read_line(reader, line, sizeof(line));
+        if (length == 0) break;
         ++line_number;
 
-        const size_t len = strlen(line);
-        if (len == sizeof(line) - 1 && line[len - 1] != '\n' && !feof(file)) {
-            set_error(model, "obj line %zu is longer than %d chars", line_number, OBJ_LINE_MAX - 1);
+        if (length == SIZE_MAX) {
+            set_error(model, "obj line %zu is longer than %d chars", line_number, OBJ_LINE_MAX - 2);
             return false;
         }
 
@@ -265,7 +410,9 @@ bool obj_parse_file(FILE *file, obj_model *model) {
         // f a b c ...
         if (s[0] == 'f' && (s[1] == ' ' || s[1] == '\t')) {
             if (!grow_array((void**)&model->faces, &face_capacity, model->face_count + 1, sizeof(obj_face))) goto OOM;
-            if (!parse_face(s + 2, model, &model->faces[model->face_count])) goto PARSE_ERROR;
+            const face_result result = parse_face(s + 2, model, &corner_capacity, &model->faces[model->face_count]);
+            if (result == FACE_MALFORMED) goto PARSE_ERROR;
+            if (result == FACE_OUT_OF_MEMORY) goto OOM;
 
             model->faces[model->face_count].material = current_material;
             model->face_count++;
@@ -301,7 +448,7 @@ bool obj_parse_file(FILE *file, obj_model *model) {
         // comments, empty lines, o, g, s, l, p, ... are ignored
     }
 
-    if (ferror(file)) {
+    if (ferror(reader->file)) {
         set_error(model, "failed reading the obj file");
         return false;
     }
@@ -316,6 +463,42 @@ PARSE_ERROR:
 OOM:
     set_error(model, "out of memory while parsing obj line %zu", line_number);
     return false;
+}
+
+bool obj_parse_file(FILE *file, obj_model *model) {
+    memset(model, 0, sizeof(*model));
+    if (!file) return false;
+
+    line_reader reader = {file, malloc(OBJ_READ_BLOCK), 0, 0};
+    if (!reader.block) {
+        set_error(model, "out of memory while parsing the obj file");
+        return false;
+    }
+
+#ifndef _WIN32
+    // strtof() reads "1.5" as 1 where the decimal point is a comma, e.g. once a gtk or qt app switched to a german
+    // locale: this thread uses the "C" locale while it parses, the rest of the program keeps its own
+    const locale_t c_locale = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+    const locale_t previous = c_locale ? uselocale(c_locale) : (locale_t)0;
+#endif
+
+    const bool ok = parse_lines(&reader, model);
+
+#ifndef _WIN32
+    if (c_locale) {
+        uselocale(previous);
+        freelocale(c_locale);
+    }
+#endif
+    free(reader.block);
+
+    // model->corners moved while it grew, so the faces point into it only now
+    const obj_list_idx *corners = model->corners;
+    for (size_t i = 0; i < model->face_count; ++i) {
+        model->faces[i].indexes = (obj_list_idx *)corners;
+        corners += model->faces[i].count;
+    }
+    return ok;
 }
 
 bool obj_load(const char *path, obj_model *model) {
@@ -334,14 +517,13 @@ bool obj_load(const char *path, obj_model *model) {
 void obj_free(obj_model *model) {
     if (!model) return;
 
-    for (size_t i = 0; i < model->face_count; ++i) free(model->faces[i].indexes);
-
     for (size_t i = 0; i < model->material_lib_count; ++i) free(model->material_libs[i]);
     for (size_t i = 0; i < model->material_name_count; ++i) free(model->material_names[i]);
     free(model->material_libs);
     free(model->material_names);
 
     free(model->faces);
+    free(model->corners);
     free(model->vertices);
     free(model->texcoords);
     free(model->normals);

@@ -4,17 +4,23 @@
  */
 
 #include "ui.hpp"
+#include "../image/image.hpp"
 #include "../log.h"
 #include <locale.h>
 #include <glib-unix.h>
 #include <signal.h>
 #include <cmath>
+#include <ctime>
+#include <string>
 
 namespace {
 
 constexpr float SPIN_SPEED = 0.8f;        // rad/s
 constexpr float ORBIT_SPEED = 0.008f;     // rad per dragged pixel
 constexpr float ZOOM_PER_SCROLL = 0.1f;   // distance changes by e^0.1 per wheel notch
+constexpr float EXPOSURE_STEP = 1.25992105f; // 2^(1/3), cameras have such steps too
+constexpr float TURN_STEP = 0.0872665f;   // of the environment, in radians: 5 degrees
+constexpr float SUN_STEP = 2.5f;          // degrees
 constexpr int64_t TITLE_INTERVAL_US = 500000;
 
 application_t *app_state(gpointer data) {
@@ -37,9 +43,12 @@ void set_title(application_t *state, const char *status) {
             snprintf(filter, sizeof(filter), "  ·  %s%s", texture_filter_name(state->settings.filter),
                      state->mesh.normal_mapped() && !state->settings.normal_maps ? ", no normal maps" : "");
         }
-        snprintf(title, sizeof(title), "OpenRast  ·  %s%s  ·  culling %s  ·  msaa %s  ·  %s lights%s  ·  %s  ·  %zu tris",
-                 shade_mode_name(state->settings.shade), filter, state->settings.cull_backfaces ? "on" : "off",
-                 state->settings.msaa == 4 ? "4x" : "off", lighting_preset_name(state->lights), state->shadows ? ", shadows" : "",
+        char environment[32] = "";
+        if (state->settings.shade == SHADE_PBR) snprintf(environment, sizeof(environment), " (%s)", environment_name(state));
+        const bool no_lights = current_lights(state) == LIGHTING_NONE && !sun_shines(state);
+        snprintf(title, sizeof(title), "OpenRast  ·  %s%s%s  ·  culling %s  ·  msaa %s  ·  %s lights%s  ·  %s  ·  %zu tris",
+                 shade_mode_name(state->settings.shade), environment, filter, culling_name(state->settings.culling),
+                 state->settings.msaa == 4 ? "4x" : "off", no_lights ? "no" : current_lights_name(state).c_str(), state->shadows ? ", shadows" : "",
                  status, state->mesh.triangle_count());
     } else {
         snprintf(title, sizeof(title), "OpenRast  ·  demo  ·  %s", status);
@@ -131,6 +140,79 @@ void select_shading(application_t *state, const shade_mode_t mode) {
     log_gtk("shading " ANSI_BOLD "%s" ANSI_RESET, shade_mode_name(mode));
 }
 
+/**
+ * @brief l: every shading mode remembers its lights. without any only pbr shading has something to show
+ */
+void next_lights(application_t *state) {
+    const bool pbr = state->settings.shade == SHADE_PBR;
+    const int choices = pbr ? LIGHTING_PRESET_COUNT : LIGHTING_NONE;
+    lighting_preset_t &lights = pbr ? state->pbr_lights : state->lights;
+    lights = static_cast<lighting_preset_t>((lights + 1) % choices);
+    log_gtk("lights " ANSI_BOLD "%s" ANSI_RESET, current_lights_name(state).c_str());
+}
+
+/**
+ * @return what to say about keys that only change pbr shading
+ */
+const char *only_for_pbr(const application_t *state) {
+    return state->settings.shade == SHADE_PBR ? "" : ANSI_GRAY " (only for pbr shading)" ANSI_RESET;
+}
+
+void change_exposure(application_t *state, const float factor) {
+    state->settings.exposure = std::clamp(state->settings.exposure * factor, MIN_EXPOSURE, MAX_EXPOSURE);
+    log_gtk("exposure " ANSI_BOLD "%.2f" ANSI_RESET "%s", state->settings.exposure, only_for_pbr(state));
+}
+
+/**
+ * @brief e: the studio, the sky, and the file when -env named one. a file that can't be read anymore is skipped
+ */
+void next_environment(application_t *state) {
+    do {
+        state->environment_kind = static_cast<environment_kind_t>((state->environment_kind + 1) % ENVIRONMENT_KIND_COUNT);
+    } while ((state->environment_kind == ENVIRONMENT_FILE && !state->environment_path) || !load_environment(state));
+}
+
+/**
+ * @brief up and down: only the sun of the sky can move, whoever does that wants to see it
+ */
+void move_sun(application_t *state, const float degrees) {
+    state->sun_height = std::clamp(state->sun_height + degrees, SUN_MIN_HEIGHT, SUN_MAX_HEIGHT);
+    state->environment_kind = ENVIRONMENT_SKY;
+    load_environment(state);
+}
+
+void turn_environment(application_t *state, const float radians) {
+    float turn = state->settings.environment_turn + radians;
+    if (turn > 3.14159265f) turn -= 6.28318531f;
+    if (turn < -3.14159265f) turn += 6.28318531f;
+    state->settings.environment_turn = turn;
+    log_gtk("environment turned to " ANSI_BOLD "%.0f°" ANSI_RESET "%s", turn * RADIANS_TO_DEGREES, only_for_pbr(state));
+}
+
+/**
+ * @brief p: the frame as the window shows it, into openrast-<date>-<time>.png in the working directory
+ */
+void save_screenshot(const application_t *state) {
+    char stamp[32];
+    const std::time_t now = std::time(nullptr);
+    std::tm local{};
+    localtime_r(&now, &local);
+    std::strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &local);
+    // another one in the same second gets a number
+    std::string path = std::string("openrast-") + stamp + ".png";
+    for (int n = 2; n < 100 && g_file_test(path.c_str(), G_FILE_TEST_EXISTS); ++n) {
+        path = std::string("openrast-") + stamp + "-" + std::to_string(n) + ".png";
+    }
+
+    const openrast::FB2 *fb = state->frame_buffer_;
+    std::string error;
+    if (openrast::png_write(path.c_str(), fb->buffer, fb->width, fb->height, &error)) {
+        log_gtk("screenshot " ANSI_BOLD "%s" ANSI_RESET ANSI_GRAY " (%u × %u)" ANSI_RESET, path.c_str(), fb->width, fb->height);
+    } else {
+        log_error("screenshot failed: %s", error.c_str());
+    }
+}
+
 gboolean on_key(GtkEventControllerKey *, const guint keyval, guint, GdkModifierType, gpointer data) {
     application_t *state = app_state(data);
 
@@ -143,6 +225,10 @@ gboolean on_key(GtkEventControllerKey *, const guint keyval, guint, GdkModifierT
         case GDK_KEY_space:
             state->spinning = !state->spinning;
             break;
+
+        case GDK_KEY_p:
+            save_screenshot(state);
+            return TRUE; // nothing changed, no new frame needed
 
         case GDK_KEY_1:
         case GDK_KEY_KP_1:
@@ -159,13 +245,58 @@ gboolean on_key(GtkEventControllerKey *, const guint keyval, guint, GdkModifierT
             select_shading(state, SHADE_NORMALS);
             break;
 
+        case GDK_KEY_4:
+        case GDK_KEY_KP_4:
+            select_shading(state, SHADE_PBR);
+            break;
+
+        case GDK_KEY_plus:
+        case GDK_KEY_equal: // the same key without shift on many keyboards
+        case GDK_KEY_KP_Add:
+            change_exposure(state, EXPOSURE_STEP);
+            break;
+
+        case GDK_KEY_minus:
+        case GDK_KEY_KP_Subtract:
+            change_exposure(state, 1.0f / EXPOSURE_STEP);
+            break;
+
+        case GDK_KEY_e:
+            next_environment(state);
+            break;
+
+        case GDK_KEY_b:
+            state->background = static_cast<background_t>((state->background + 1) % BACKGROUND_COUNT);
+            log_gtk("background " ANSI_BOLD "%s" ANSI_RESET "%s", background_name(state->background), only_for_pbr(state));
+            break;
+
+        case GDK_KEY_Left:
+        case GDK_KEY_KP_Left:
+            turn_environment(state, -TURN_STEP);
+            break;
+
+        case GDK_KEY_Right:
+        case GDK_KEY_KP_Right:
+            turn_environment(state, TURN_STEP);
+            break;
+
+        case GDK_KEY_Up:
+        case GDK_KEY_KP_Up:
+            move_sun(state, SUN_STEP);
+            break;
+
+        case GDK_KEY_Down:
+        case GDK_KEY_KP_Down:
+            move_sun(state, -SUN_STEP);
+            break;
+
         case GDK_KEY_m:
             select_shading(state, static_cast<shade_mode_t>((state->settings.shade + 1) % SHADE_MODE_COUNT));
             break;
 
         case GDK_KEY_c:
-            state->settings.cull_backfaces = !state->settings.cull_backfaces;
-            log_gtk("back face culling " ANSI_BOLD "%s" ANSI_RESET, state->settings.cull_backfaces ? "on" : "off");
+            state->settings.culling = static_cast<culling_t>((state->settings.culling + 1) % CULLING_COUNT);
+            log_gtk("back face culling " ANSI_BOLD "%s" ANSI_RESET, culling_name(state->settings.culling));
             break;
 
         case GDK_KEY_r:
@@ -178,14 +309,22 @@ gboolean on_key(GtkEventControllerKey *, const guint keyval, guint, GdkModifierT
             break;
 
         case GDK_KEY_l:
-            state->lights = static_cast<lighting_preset_t>((state->lights + 1) % LIGHTING_PRESET_COUNT);
-            state->settings.lighting = lighting_preset(state->lights);
-            log_gtk("lights " ANSI_BOLD "%s" ANSI_RESET, lighting_preset_name(state->lights));
+            next_lights(state);
             break;
 
         case GDK_KEY_s:
             state->shadows = !state->shadows;
             log_gtk("shadows " ANSI_BOLD "%s" ANSI_RESET, state->shadows ? "on" : "off");
+            break;
+
+        case GDK_KEY_o:
+            state->soft = !state->soft;
+            log_gtk("soft shadows " ANSI_BOLD "%s" ANSI_RESET "%s", state->soft ? "on" : "off", only_for_pbr(state));
+            break;
+
+        case GDK_KEY_i:
+            state->bounces = state->bounces == 0 ? SOFT_SHADOWS_BOUNCES : 0;
+            log_gtk("bounced light " ANSI_BOLD "%s" ANSI_RESET "%s", state->bounces > 0 ? "on" : "off", only_for_pbr(state));
             break;
 
         case GDK_KEY_n:
@@ -235,7 +374,8 @@ gboolean realtime_tick(GtkWidget *widget, GdkFrameClock *clock, gpointer data) {
 
     if (state->needs_render) {
         const double raster_ms = rasterize_frame_timed(state);
-        state->needs_render = false;
+        // the next soft shadows want to be finished
+        state->needs_render = soft_shadows_visible(state) && state->next_soft_scene.directions != 0;
         state->stats_raster_ms += raster_ms;
         state->stats_frames++;
         state->realtime_raster_ms += raster_ms;
@@ -316,6 +456,8 @@ void activate(GtkApplication *, gpointer data) {
 
     rasterize_frame(state);
     state->needs_render = false;
+    // from now on a change of the light must not stop the picture
+    if (state->renderer) state->soft_per_frame = 2 * state->renderer->threads();
     gtk_widget_add_tick_callback(state->area_, realtime_tick, state, nullptr);
 
     g_unix_signal_add(SIGINT, quit_on_signal, state->gtk_app_);

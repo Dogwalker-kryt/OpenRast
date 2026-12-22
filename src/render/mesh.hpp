@@ -16,11 +16,20 @@
 namespace openrast {
 
 /**
+ * @brief what is known about the sides of a triangle, the bits of mesh_t::triangle_sides
+ */
+enum triangle_side_t : uint8_t {
+    SIDE_NO_BACK = 1,     // it can't be seen from the back, its material is one-sided (material_t::one_sided)
+    SIDE_NO_FRONT = 2,    // the same, but mesh_build() turned it around, so it is its front that can't be seen
+    SIDE_BACK_HIDDEN = 4, // it is part of a closed surface without holes: seen from outside there is a front face before its back
+};
+
+/**
  * @brief indexed triangle mesh ready for rendering, built once from an obj_model
  * @note every render vertex is a unique (position, normal, uv, material) combination, so vertices on hard edges,
  *       texture seams and material borders get split. with normal maps also where the texture is mirrored
- * @note triangles are wound so their geometric normal agrees with the vertex normals,
- *       counter clockwise = front side, which makes back face culling work for any closed model
+ * @note triangles are wound counter clockwise seen from their front, the side the vertex normals point to. neighbours stay
+ *       wound alike where a normal from the file bends away from a small fold, so back face culling works for any closed model
  */
 struct mesh_t {
     std::vector<vec3f_t> positions;     // per vertex, model space
@@ -28,8 +37,9 @@ struct mesh_t {
     std::vector<vec3f_t> colors;        // per vertex, rgb in [0, 1], vertex color times the material color
     std::vector<uint32_t> indexes;      // 3 per triangle
 
-    // only when a material has a texture or a normal map: uv per vertex in image space ((0, 0) top left, (1, 1)
-    // bottom right, repeating outside), a texture per triangle, textures[0] is plain white for triangles without one
+    // only when a material has a texture of any kind: uv per vertex in image space ((0, 0) top left, (1, 1) bottom right,
+    // the texture's sampler says what is beyond), a texture per triangle, textures[0] is plain white for triangles without
+    // one. a cutout material's texture has its alpha_cutoff. an image that is used in several ways has a texture for each
     std::vector<vec2f_t> uvs;
     std::vector<uint32_t> triangle_textures;
     std::vector<texture_t> textures;
@@ -41,14 +51,25 @@ struct mesh_t {
     std::vector<vec4f_t> tangents;
     std::vector<uint32_t> triangle_normal_maps;
 
+    // for SHADE_PBR: how the materials reflect light, and per triangle which of them it has. triangle_surfaces is empty
+    // when there is only one, no surfaces at all are the same as a single surface_t{}. mesh_build() makes at least one,
+    // change them as you like
+    std::vector<surface_t> surfaces;
+    std::vector<uint32_t> triangle_surfaces;
+
     std::vector<vec3f_t> face_normals;  // per triangle, unit length, (0, 0, 0) for degenerate triangles
     std::vector<vec3f_t> face_colors;   // per triangle, average of its corners
 
     bool uniform_color = true;          // every vertex has the same color, shaders can skip interpolating it
     vec3f_t uniform_rgb = {1.0f, 1.0f, 1.0f};
-    // every edge is shared by exactly two triangles running along it in opposite directions, the front faces
-    // point out. light can only reach the inside through a front face then, so shadow maps skip the back faces
+    // every edge is shared by exactly two triangles running along it in opposite directions, and the front faces of every
+    // connected piece point out. light can only reach the inside through a front face then, and so can the view from outside:
+    // shadow maps and CULLING_AUTO skip the back faces. when you cut a hole into a mesh, or when a part of it is turned
+    // inside out and reaches out of the rest, set it to false and clear triangle_sides
     bool closed = false;
+    // per triangle the bits of triangle_side_t, when not all of them are alike: some materials are one-sided, or only some
+    // pieces are closed. empty: closed holds for all triangles
+    std::vector<uint8_t> triangle_sides;
 
     size_t file_normal_corners = 0;     // corners that use a vn from the file
     size_t computed_normal_corners = 0; // corners whose normal got computed from the faces around them
@@ -58,12 +79,19 @@ struct mesh_t {
     size_t vertex_count() const { return positions.size(); }
     bool textured() const { return !textures.empty(); }
     bool normal_mapped() const { return !tangents.empty(); }
+    // some of its textures are cutouts (texture_t::alpha_cutoff)
+    bool has_cutouts() const {
+        for (const texture_t &t : textures) {
+            if (t.alpha_cutoff > 0.0f) return true;
+        }
+        return false;
+    }
 };
 
 /**
  * @brief fan triangulates the faces, picks a normal for every corner and merges equal corners into shared vertices
- * @param library materials of the model from materials_load(), can be null. textures and normal maps come from its
- *        images
+ * @note the textures are built side by side, on threads that end before this returns
+ * @param library materials of the model from materials_load(), can be null. textures of all kinds come from its images
  * @param crease_angle radians, corners without a vn from the file average the normals of the faces around them
  *        that are within this angle of their own face, so a cube keeps hard edges and a sphere gets smooth
  * @return false when out of memory
@@ -82,8 +110,21 @@ constexpr float MESH_DEFAULT_CREASE_ANGLE = 1.0471976f;
  *        aren't defined, ... (those parts get white)
  * @param error when not null, gets why it failed
  * @return false when the file can't be read, isn't a valid obj, or memory runs out
- * @warning numbers are parsed with strtof, so the LC_NUMERIC locale must be "C", see obj_parse_file()
+ * @note numbers are read with a '.' as the decimal point whatever the locale, see obj_parse_file()
  */
 bool mesh_load_obj(const char *path, mesh_t *mesh, std::vector<std::string> *warnings = nullptr, std::string *error = nullptr);
+
+/**
+ * @return true when path ends in .gltf or .glb, in any case: mesh_load() reads it as glTF 2.0
+ */
+bool is_gltf_path(const char *path);
+
+/**
+ * @brief mesh_load_obj() for any model file OpenRast reads: glTF 2.0 for paths ending in .gltf or .glb (gltf_load()
+ *        in gltf/gltf.hpp), wavefront obj for the others
+ * @param warnings when not null, gets what could be worked around or was left out
+ * @param error when not null, gets why it failed
+ */
+bool mesh_load(const char *path, mesh_t *mesh, std::vector<std::string> *warnings = nullptr, std::string *error = nullptr);
 
 } // namespace openrast

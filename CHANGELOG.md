@@ -2,6 +2,119 @@
 
 Each version's section is also the text of its GitHub release.
 
+## Unreleased
+
+### Added
+
+- Physically based shading, `-shade pbr` or `4` in the viewer, `SHADE_PBR` in the library: a surface is its color, how
+  metallic and how rough it is, and gets its light from all around. Metals mirror their surroundings in their color,
+  plastic a little of them in white, and the rougher a surface is the more they blur (GGX microfacets, with the light
+  that bounces between them). It works in linear light and squeezes bright colors into what a screen can show at the end
+  (the PBR neutral tone mapper of the Khronos group). A frame takes about twice as long as with smooth shading
+- The surroundings are a photo studio with three lamps that is built in, any panorama in a Radiance `.hdr` file
+  (`-env sky.hdr`, `environment_load()`), or in the library a function (`environment_build()`). `-exposure` or `+` and
+  `-` make everything brighter or darker. Directional lights and their shadow come on top; `-lights none` is the
+  default there
+- A computed sky as the surroundings, `-env sky` and `sky_build()`: the light of the sun, scattered by air, haze and ozone
+  once and more than once around a round earth, compared with random light paths through the same air. `-sun` or the
+  arrow keys up and down set how high the sun is, from noon to sunset and dusk; it is a light of its own that casts shadows.
+  It takes about 35 ms to compute
+- The environment behind the model: `-background sharp|blurred` or `b` in the viewer, `renderer_t::render_background()` in the
+  library, on by default with `-env`. With `-floor` the model stands on the ground of the sky or the photo and throws
+  its shadow onto it. It is only drawn where no mesh is, smooth outlines with MSAA included, and adds about 2.5 ms to a
+  frame of 1280 × 720 on 4 cores
+- A sun in an `.hdr` panorama is found and becomes a directional light (`panorama_take_sun()`), so photos give sharp shadows
+  that lie like the real ones in the picture
+- Soft shadows in the light from all around, with every pbr picture: it gets darker in folds, between the parts of a model,
+  under it and on the ground it stands on. The model is looked at from 256 directions, more of them where more light comes
+  from, and what is known about a grid of points holds for every camera until the light or the model changes.
+  `-softshadows on|off|<directions>`, `o` in the viewer, `soft_shadows_aim()` and `renderer_t::render_soft_shadows()` in the
+  library
+- Bounced light: what is in the way of the light from all around gives light of its own color instead, 4 times from surface
+  to surface. A red wall in the sun makes a white one next to it reddish, and glowing surfaces are lamps. `-bounces <n>`,
+  `i` in the viewer. Both together take a quarter to half a second on 4 cores for the test models, and the viewer
+  spreads that over several frames
+- `-envturn` or the arrow keys left and right turn the surroundings around the model, `e` in the viewer switches between
+  the studio, the sky and the file of `-env`
+- Materials say how metallic and rough they are, what they give off and where light from all around doesn't get to:
+  glTF's metallic-roughness, occlusion and emissive with their textures, `KHR_materials_emissive_strength` and
+  `KHR_materials_pbrSpecularGlossiness`; `Pm`, `Pr`, `Ke`, `map_Pm`, `map_Pr` and `map_Ke` in MTL files. MTL files
+  without them get the roughness from their highlight (`Ks`, `Ns`, `illum`), and the one Blender wrote into `Ns` comes
+  back as it was. `-metallic` and `-roughness` try other values on a whole model
+- PNG output: `-png <path>` writes the frame as a PNG, `png_write()` and `png_encode()` do it in the library. The
+  encoder and its deflate are written from scratch; on rendered frames the files are about as small as with libpng and
+  zlib's default level, and a 1080p frame takes about 100 ms
+- `p` in the viewer saves a screenshot, `openrast-<date>-<time>.png` in the working directory
+- `examples/render_obj` writes a PNG, or a PPM when the file name ends in `.ppm`, and reads glTF models too
+- Anisotropic texture filtering, `-filter anisotropic` or `t` in the viewer: up to 16 trilinear samples along the
+  long axis of a pixel's footprint, so textures seen at a grazing angle stay sharp where trilinear blurs them
+- glTF 2.0 models: `-model scene.gltf` or `-model scene.glb`, and `mesh_load()` in the library, which picks the
+  loader by the file's extension (`gltf_load()` and `gltf_parse()` in `gltf/gltf.hpp` do the glTF part). It reads
+  `.gltf` files with their buffers and images next to them or inside as data URIs, and `.glb` files; the meshes of the
+  scene with the transforms of their nodes, triangles, strips and fans, every kind of accessor including sparse and
+  quantized ones (`KHR_mesh_quantization`), `EXT_mesh_gpu_instancing`, vertex colors, base colors and their textures
+  with `KHR_texture_transform`, and normal maps. Every index and offset is checked, so a broken file fails with the
+  reason. Of the Khronos sample models, all 126 files of the 58 tried that aren't Draco or meshopt compressed load;
+  those fail with a message that says so
+- A JSON parser, `json_parse()` in `gltf/json.hpp`, written for the glTF loader
+- `-model <path>` names the model to render, for every format; `-obj` stays as another name for it
+- A libFuzzer target for glTF files, `make fuzz FUZZER=gltf`, with a dictionary of glTF's names
+- Cutouts: leaves, fences and other surfaces with holes in their texture. `map_d` in MTL files gives the alpha (the
+  image's alpha, its brightness, or the channel `-imfchan` names), glTF materials with `alphaMode` `MASK` theirs with
+  `alphaCutoff`; in the library it is `material_t::alpha_cutoff`. A see-through pixel is left out before its depth is
+  written, so whatever is behind shows through in any triangle order; shadow maps and the normals view get the holes
+  too. MSAA smooths the edges of the holes like the edges of triangles, with one texture sample per pixel. The smaller
+  mip levels of a cutout texture keep about as much of it solid as the full size one (`texture_keep_coverage()`), so
+  grass, leaves and fences don't thin out and vanish in the distance. Triangles without a cutout run their own copy of
+  the pixel loop and are as fast as before. glTF's `BLEND` is drawn solid, with a warning
+- Culling that only leaves out what can't be seen, now the default: `-cull auto`, `CULLING_AUTO` in the library. When a model
+  is loaded OpenRast finds out which of its connected parts are closed; as long as the camera is outside of them, their back
+  faces are hidden and don't get drawn. Frames of closed models are 1.3 to 1.8 times as fast, open ones look as before.
+  `-cull on` leaves out all back faces, as `-cull` did and still does, `-cull off` none
+- glTF materials only show their front unless they say `doubleSided`, as the specification wants it. In the library it is
+  `material_t::one_sided`
+- Textures that end at their edges or get mirrored there instead of repeating, and pixel art whose texels stay squares up
+  close, with smooth edges between them: the samplers of glTF files (`wrapS`, `wrapT`, and `magFilter` `NEAREST`) and
+  `-clamp on` in MTL files. In the library every texture of a `material_t` has its `texture_sampler_t`
+
+### Changed
+
+- `render_settings_t::culling` with `CULLING_AUTO`, `CULLING_OFF` and `CULLING_ON` takes the place of `cull_backfaces`, and `c`
+  in the viewer goes through the three
+- The images of a model are decoded, converted and get their mip levels on all cores, and the conversions go through 8
+  texels at a time: DamagedHelmet of the glTF sample models, with textures of 2048 × 2048, loads in 130 instead of
+  330 ms on 4 cores, Sponza with its 69 images in 0.5 instead of 2 s
+- The default number of threads counts only the CPU cores the program may use: those `taskset` or `docker --cpuset-cpus`
+  leave it, and no more than the time a control group gives it (`docker --cpus`, `CPUQuota=` of systemd; versions 1 and
+  2). It used to start a thread for every core of the machine. With time for 2 of 4 CPUs the picture stood still for
+  about 50 ms ten times a second; now the slowest frame of the 100k triangle knot takes 11 ms
+- Texels, shadow maps and environments are looked up with single loads instead of AVX2's gather instructions, which take
+  about 3 times as long on Intel CPUs with the fix for Downfall. On a Cascade Lake Xeon frames with textures, shadows or
+  pbr shading take 6 to 22 % less time, and the pictures stay the same to the bit
+- Models load about twice as fast with less than half the memory: the 400k triangle knot in 150 instead of 280 ms,
+  and the program peaks at 100 instead of 230 MB. The OBJ parser is 4 to 5 times as fast: it reads the file in blocks,
+  numbers such as `-12.375` or `1.5e-05` without `strtof()` (to exactly the float it gives), and puts the corners of
+  all faces into one block, `obj_model.corners`, instead of one allocation each. `mesh_build()` finds the neighbours
+  of all triangles once instead of searching for them twice per edge, and adds up a smooth normal once per position
+  instead of once per corner; the meshes it builds are the same to the bit
+
+### Fixed
+
+- `-ppm` said it wrote the file when it couldn't (a full disk, for example); it now reports the error, and writes a
+  row at a time instead of a byte at a time
+- Small folds in models that bring their own normals showed as dark dots: a triangle there can face away from the
+  normals around it and was turned against its neighbours, so it was lit from the wrong side. Neighbours with matching
+  normals now stay wound alike, and such a mesh counts as closed again, which makes its shadow map faster
+- Single pixels in the wrong color at the outlines of closed models, where the back of the model won against its front
+- A mesh drawn with a matrix that mirrors was lit from the wrong side, and with `-cull` its fronts were missing instead of
+  its backs
+- `image_load()` left its file open when memory ran out while reading it
+- Running out of memory (a huge `-w` and `-h`, a huge model) ends with a message instead of a crash, also when it
+  happens on one of the worker threads
+- OBJ and MTL numbers are read with a `.` as the decimal point in any locale. A program that loaded a model after GTK
+  or Qt switched to a German locale, for example, got "malformed obj line" for any model with decimals in it and lost
+  its material colors; the parsers now switch their own thread to the C locale while they run
+
 ## 0.1.0 - 2026-12-18
 
 The first release.

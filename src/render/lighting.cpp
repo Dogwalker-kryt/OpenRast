@@ -40,6 +40,11 @@ lighting_t lighting_preset(const lighting_preset_t preset) {
             break;
         }
 
+        case LIGHTING_NONE:
+            lighting.ambient = {0.0f, 0.0f, 0.0f};
+            lighting.count = 0;
+            break;
+
         case LIGHTING_CAMERA:
         default:
             break;
@@ -52,6 +57,7 @@ const char *lighting_preset_name(const lighting_preset_t preset) {
         case LIGHTING_CAMERA: return "camera";
         case LIGHTING_SUN: return "sun";
         case LIGHTING_STUDIO: return "studio";
+        case LIGHTING_NONE: return "none";
         default: return "?";
     }
 }

@@ -1,15 +1,14 @@
 /**
  * libFuzzer target: a flag byte, obj text, a NUL byte, mtl text. The model goes through mesh_build() and gets
- * rendered into a small framebuffer with 2 threads, the flags pick the shading, culling, filter, camera, lights and
- * shadows. Bump maps of the mtl text become normal maps made from the checkerboard, as heights or as normals.
+ * rendered by fuzz_render(), the flags pick the shading, culling, filter, camera, lights and shadows. Bump maps of the mtl
+ * text become normal maps made from the checkerboard, as heights or as normals. map_d makes a cutout of a checkerboard with
+ * see-through texels, the x of its -s is the alpha cutoff. Roughness, metallic and emissive maps are checkerboards too.
  * Build and run with `make fuzz`, see the README.
  */
-#include "../../src/render/camera.hpp"
 #include "../../src/render/material.hpp"
 #include "../../src/render/mesh.hpp"
 #include "../../src/render/normal_map.hpp"
-#include "../../src/render/renderer.hpp"
-#include "../../src/render/shadow_map.hpp"
+#include "fuzz_render.hpp"
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -45,7 +44,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     // the checkerboard as heights and as normals, with the multiplier of the first bump statement
     float multiplier = 1.0f;
     for (const mtl_material_t &p : parsed_mtl) {
-        if (!p.bump_map.empty()) {
+        if (!p.bump_map.file.empty()) {
             multiplier = p.bump_multiplier;
             break;
         }
@@ -54,15 +53,29 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     library.images.push_back(normal_map_from_normals(checker, multiplier));
     library.image_paths.push_back("checker heights");
     library.image_paths.push_back("checker normals");
+    // and with an alpha from 0 to 255, for cutouts
+    image_t holes = checker;
+    for (uint32_t i = 0; i < 12; ++i) holes.pixels[i] = (holes.pixels[i] & 0x00FFFFFFu) | ((i * 23u) << 24);
+    library.images.push_back(holes);
+    library.image_paths.push_back("checker with holes");
     for (size_t i = 0; i < model.material_name_count; ++i) {
         material_t m;
         if (!parsed_mtl.empty()) {
             const mtl_material_t &p = parsed_mtl[i % parsed_mtl.size()];
             m.diffuse = p.diffuse;
-            m.uv_scale = p.uv_scale;
-            m.uv_offset = p.uv_offset;
-            if (!p.diffuse_map.empty()) m.image = 0;
-            if (!p.bump_map.empty()) m.normal_image = p.bump_is_normal_map ? 2 : 1;
+            m.uv_scale = p.diffuse_map.uv_scale;
+            m.uv_offset = p.diffuse_map.uv_offset;
+            if (!p.diffuse_map.file.empty()) m.image = 0;
+            if (!p.bump_map.file.empty()) m.normal_image = p.bump_is_normal_map ? 2 : 1;
+            if (!p.alpha_map.file.empty()) {
+                m.image = 3;
+                m.alpha_cutoff = p.alpha_map.uv_scale.x;
+            }
+            m.surface.roughness = p.roughness;
+            m.surface.metallic = p.metallic;
+            m.surface.emissive = p.emissive;
+            if (!p.roughness_map.file.empty() || !p.metallic_map.file.empty()) m.surface.surface_map = 0;
+            if (!p.emissive_map.file.empty()) m.surface.emissive_map = 3;
         }
         library.materials.push_back(m);
     }
@@ -72,31 +85,6 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     obj_free(&model);
     if (!built) return 0;
 
-    static renderer_t renderer(2);
-    static openrast::FB2 *fb = openrast::create_FB2(67, 45);
-    static openrast::DB *db = openrast::create_DB(67, 45);
-    camera_t camera;
-    camera.yaw = (flags & 7) * 0.9f;
-    camera.pitch = ((flags >> 3) & 3) * 0.5f - 0.7f;
-    camera.distance = (flags & 32) ? 0.3f : fit_camera_distance(&camera, 67.0f / 45.0f); // close: near plane clipping
-    const mat4f_t matrix = fit_model_matrix(&mesh);
-    render_settings_t settings;
-    settings.shade = static_cast<shade_mode_t>(flags % SHADE_MODE_COUNT);
-    settings.cull_backfaces = (flags & 16) != 0;
-    settings.filter = static_cast<texture_filter_t>((flags >> 2) % FILTER_COUNT);
-    settings.msaa = ((flags >> 1) ^ (flags >> 5)) & 1 ? 4 : 1;
-    settings.lighting = lighting_preset(static_cast<lighting_preset_t>((flags / 3) % LIGHTING_PRESET_COUNT));
-
-    // shadows from one of the lights, into a small map of any size, not only powers of two
-    static shadow_map_t shadow_map;
-    if (((flags >> 2) ^ (flags >> 6)) & 1) {
-        const int light = (flags >> 4) % settings.lighting.count;
-        if (shadow_map_aim(&shadow_map, settings.lighting, light, camera, {0.0f, 0.0f, 0.0f}, 1.0f, 5 + flags % 61)) {
-            renderer.render_shadow_map(&shadow_map, &mesh, &matrix);
-            settings.shadows = &shadow_map;
-        }
-    }
-    const color_t clear = 0xFF000000u;
-    renderer.render_mesh(fb, db, &mesh, &matrix, &camera, &settings, &clear);
+    fuzz_render(mesh, flags);
     return 0;
 }

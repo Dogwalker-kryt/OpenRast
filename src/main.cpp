@@ -9,7 +9,11 @@
 #include <string.h>
 #include <algorithm>
 #include <cmath>
+#include <exception>
+#include <new>
+#include <string>
 #include "rasterizer/openrast_rasterizer.hpp"
+#include "image/image.hpp"
 #if OPENRAST_HAVE_GTK
 #include "gtkui/ui.hpp"
 #endif
@@ -24,26 +28,40 @@ namespace {
 
 constexpr unsigned long MAX_FRAMEBUFFER_SIDE = 16384;
 constexpr unsigned long MAX_THREADS = 256;
-constexpr float RADIANS_TO_DEGREES = 57.2957795f;
 
 void print_usage() {
     printf(
         "usage: openrast [options]\n"
         "\n"
-        "  -obj <path>        render a wavefront .obj model instead of the demo triangles\n"
+        "  -model <path>      render a model instead of the demo triangles: wavefront .obj, glTF 2.0 .gltf or .glb\n"
+        "  -obj <path>        the same as -model\n"
         "  -gtk               open the interactive window\n"
+        "  -png <path>        write the rendered frame as a png image\n"
         "  -ppm <path>        write the rendered frame as a binary ppm image\n"
         "  -w, -width <px>    framebuffer width (default %d)\n"
         "  -h, -height <px>   framebuffer height (default %d)\n"
-        "  -shade <mode>      flat, smooth or normals (default smooth)\n"
-        "  -filter <mode>     texture filter: nearest, bilinear or trilinear (default trilinear)\n"
-        "  -normalmaps <on|off>  the normal and bump maps of the materials, in smooth shading (default on)\n"
-        "  -cull              skip triangles that face away, faster but only right for closed models\n"
+        "  -shade <mode>      flat, smooth, normals or pbr, the physically based one (default smooth)\n"
+        "  -filter <mode>     texture filter: nearest, bilinear, trilinear or anisotropic (default trilinear)\n"
+        "  -normalmaps <on|off>  the normal and bump maps of the materials, in smooth and pbr shading (default on)\n"
+        "  -cull [auto|on|off]  leave out triangles that face away: those nobody sees, which are the backs of closed models\n"
+        "                     and of one-sided glTF materials (auto, the default), all (on, holes in open models) or none\n"
         "  -msaa <1|4>        samples per pixel, 4 smooths the edges (default 1)\n"
-        "  -lights <preset>   camera (one light moving with the camera), sun or studio (three colored lights)\n"
+        "  -lights <preset>   camera (one light moving with the camera), sun, studio (three colored lights) or none\n"
         "  -shadows           the first light casts shadows\n"
-        "  -floor             a floor under the model, catches the shadows\n"
-        "  -threads <n>       render threads, 0 = one per cpu core (default 0)\n"
+        "  -softshadows <on|off|directions>  pbr: soft shadows in the light from all around, looked at from 256 directions\n"
+        "                     or as many as you say, %u to %u (default on)\n"
+        "  -bounces <n>       pbr: how often light goes on from one surface to the next, up to %u, 0 = never (default %u).\n"
+        "                     only together with soft shadows\n"
+        "  -floor             a floor under the model, catches the shadows. with a background its ground does that\n"
+        "  -env <what>        pbr: the light from all around: studio (a photo studio, the default), sky (computed, with a\n"
+        "                     sun) or a panorama, a .hdr file. a sun in it becomes a light of its own\n"
+        "  -sun <degrees>     pbr: how high the sun of the sky is, less than 0 after sunset (default 35)\n"
+        "  -envturn <degrees> pbr: turns the environment around the model, its sun too\n"
+        "  -background <off|sharp|blurred>  pbr: the environment behind the model (default sharp with -env, else off)\n"
+        "  -exposure <factor> pbr: all light times this (default 1)\n"
+        "  -metallic <0-1>    pbr: how metallic all materials are, instead of what they say (maps still vary it)\n"
+        "  -roughness <0-1>   pbr: the same, from polished (0) to dull (1)\n"
+        "  -threads <n>       render threads, 0 = one per cpu core it may use (default 0)\n"
         "  -bench <frames>    render frames during one camera turn and print frame times\n"
         "  -yaw <degrees>     turn the camera around the model (default 34.4)\n"
         "  -pitch <degrees>   look from above (> 0) or below (< 0), up to 88.8 (default 20.1)\n"
@@ -54,14 +72,20 @@ void print_usage() {
         "window controls:\n"
         "  left drag  orbit                 right drag  pan\n"
         "  scroll     zoom                  space       start / stop spinning\n"
-        "  1 2 3      flat / smooth / normals          m   next shading mode\n"
-        "  c          back face culling                r   reset camera\n"
+        "  1 2 3 4    flat / smooth / normals / pbr    m   next shading mode\n"
+        "  c          culling: auto, off, on           r   reset camera\n"
         "  t          next texture filter              a   msaa (smooth edges) on / off\n"
         "  l          next lights                      s   shadows on / off\n"
         "  f          floor on / off                   n   normal maps on / off\n"
+        "  p          screenshot (openrast-<date>-<time>.png)\n"
         "  q, esc     quit\n"
+        "and for pbr:\n"
+        "  e          next environment                 b   background off / sharp / blurred\n"
+        "  left right turn the environment             up down  the sun of the sky\n"
+        "  + -        exposure                         o   soft shadows on / off\n"
+        "  i          bounced light on / off\n"
         "\n",
-        WIDTH, HEIGHT);
+        WIDTH, HEIGHT, SOFT_SHADOWS_MIN_DIRECTIONS, SOFT_SHADOWS_MAX_DIRECTIONS, SOFT_SHADOWS_MAX_BOUNCES, SOFT_SHADOWS_BOUNCES);
 }
 
 /**
@@ -99,6 +123,8 @@ bool parse_float(const char *text, const float min, const float max, float *out)
  * @return false on bad input, the reason was already printed
  */
 bool parse_args(const int argc, char **argv, application_t *state, bool *show_help) {
+    bool shade_given = false, pbr_wanted = false, no_lights = false, env_given = false, sun_given = false;
+    int background = -1;
     for (int i = 1; i < argc; ++i) {
         const char *arg = argv[i];
         const char *value = i + 1 < argc ? argv[i + 1] : nullptr;
@@ -126,10 +152,16 @@ bool parse_args(const int argc, char **argv, application_t *state, bool *show_he
         } else if (is("-z", "-depth")) {
             state->use_depth_buffer = true;
         } else if (is("-cull")) {
-            state->settings.cull_backfaces = true;
-        } else if (is("-obj")) {
+            // on without a value
+            state->settings.culling = CULLING_ON;
+            if (value && culling_parse(value, &state->settings.culling)) ++i;
+        } else if (is("-model", "-obj")) {
             if (!need_value("a file path")) return false;
-            state->obj_file_path = value;
+            state->model_path = value;
+            ++i;
+        } else if (is("-png")) {
+            if (!need_value("a file name")) return false;
+            state->png_file_path = value;
             ++i;
         } else if (is("-ppm")) {
             if (!need_value("a file name")) return false;
@@ -151,16 +183,79 @@ bool parse_args(const int argc, char **argv, application_t *state, bool *show_he
             else state->height = size;
             ++i;
         } else if (is("-shade")) {
-            if (!need_value("flat, smooth or normals")) return false;
+            if (!need_value("flat, smooth, normals or pbr")) return false;
             if (!shade_mode_parse(value, &state->settings.shade)) {
-                log_error("unknown shading mode " ANSI_BOLD "%s" ANSI_RESET ANSI_GRAY " (flat, smooth or normals)" ANSI_RESET, value);
+                log_error("unknown shading mode " ANSI_BOLD "%s" ANSI_RESET ANSI_GRAY " (flat, smooth, normals or pbr)" ANSI_RESET, value);
                 return false;
             }
+            shade_given = true;
+            ++i;
+        } else if (is("-env")) {
+            if (!need_value("studio, sky or a .hdr file")) return false;
+            state->environment_path = nullptr;
+            if (strcmp(value, "studio") == 0) {
+                state->environment_kind = ENVIRONMENT_STUDIO;
+            } else if (strcmp(value, "sky") == 0) {
+                state->environment_kind = ENVIRONMENT_SKY;
+            } else {
+                state->environment_kind = ENVIRONMENT_FILE;
+                state->environment_path = value;
+            }
+            env_given = true;
+            pbr_wanted = true;
+            ++i;
+        } else if (is("-sun")) {
+            if (!need_value("an angle in degrees")) return false;
+            if (!parse_float(value, SUN_MIN_HEIGHT, SUN_MAX_HEIGHT, &state->sun_height)) {
+                log_error(ANSI_BOLD "-sun" ANSI_RESET " needs an angle between " ANSI_BOLD "%.0f" ANSI_RESET " and " ANSI_BOLD "%.0f" ANSI_RESET " degrees, got " ANSI_BOLD "%s" ANSI_RESET,
+                          SUN_MIN_HEIGHT, SUN_MAX_HEIGHT, value);
+                return false;
+            }
+            sun_given = true;
+            pbr_wanted = true;
+            ++i;
+        } else if (is("-background")) {
+            if (!need_value("off, sharp or blurred")) return false;
+            for (background = 0; background < BACKGROUND_COUNT; ++background) {
+                if (strcmp(value, background_name(static_cast<background_t>(background))) == 0) break;
+            }
+            if (background == BACKGROUND_COUNT) {
+                log_error("unknown background " ANSI_BOLD "%s" ANSI_RESET ANSI_GRAY " (off, sharp or blurred)" ANSI_RESET, value);
+                return false;
+            }
+            pbr_wanted = true;
+            ++i;
+        } else if (is("-envturn")) {
+            float degrees = 0.0f;
+            if (!need_value("an angle in degrees")) return false;
+            if (!parse_float(value, -3600.0f, 3600.0f, &degrees)) {
+                log_error(ANSI_BOLD "-envturn" ANSI_RESET " needs an angle in degrees, got " ANSI_BOLD "%s" ANSI_RESET, value);
+                return false;
+            }
+            state->settings.environment_turn = degrees / RADIANS_TO_DEGREES;
+            pbr_wanted = true;
+            ++i;
+        } else if (is("-exposure")) {
+            if (!need_value("a factor")) return false;
+            if (!parse_float(value, MIN_EXPOSURE, MAX_EXPOSURE, &state->settings.exposure)) {
+                log_error(ANSI_BOLD "-exposure" ANSI_RESET " needs a factor between " ANSI_BOLD "%g" ANSI_RESET " and " ANSI_BOLD "%g" ANSI_RESET ", got " ANSI_BOLD "%s" ANSI_RESET,
+                          MIN_EXPOSURE, MAX_EXPOSURE, value);
+                return false;
+            }
+            pbr_wanted = true;
+            ++i;
+        } else if (is("-metallic") || is("-roughness")) {
+            if (!need_value("a number from 0 to 1")) return false;
+            if (!parse_float(value, 0.0f, 1.0f, arg[1] == 'm' ? &state->metallic : &state->roughness)) {
+                log_error(ANSI_BOLD "%s" ANSI_RESET " needs a number from " ANSI_BOLD "0" ANSI_RESET " to " ANSI_BOLD "1" ANSI_RESET ", got " ANSI_BOLD "%s" ANSI_RESET, arg, value);
+                return false;
+            }
+            pbr_wanted = true;
             ++i;
         } else if (is("-filter")) {
-            if (!need_value("nearest, bilinear or trilinear")) return false;
+            if (!need_value("nearest, bilinear, trilinear or anisotropic")) return false;
             if (!texture_filter_parse(value, &state->settings.filter)) {
-                log_error("unknown texture filter " ANSI_BOLD "%s" ANSI_RESET ANSI_GRAY " (nearest, bilinear or trilinear)" ANSI_RESET, value);
+                log_error("unknown texture filter " ANSI_BOLD "%s" ANSI_RESET ANSI_GRAY " (nearest, bilinear, trilinear or anisotropic)" ANSI_RESET, value);
                 return false;
             }
             ++i;
@@ -182,15 +277,41 @@ bool parse_args(const int argc, char **argv, application_t *state, bool *show_he
             state->settings.msaa = static_cast<uint8_t>(samples);
             ++i;
         } else if (is("-lights")) {
-            if (!need_value("camera, sun or studio")) return false;
-            if (!lighting_preset_parse(value, &state->lights)) {
-                log_error("unknown lights " ANSI_BOLD "%s" ANSI_RESET ANSI_GRAY " (camera, sun or studio)" ANSI_RESET, value);
+            if (!need_value("camera, sun, studio or none")) return false;
+            if (!lighting_preset_parse(value, &state->pbr_lights)) {
+                log_error("unknown lights " ANSI_BOLD "%s" ANSI_RESET ANSI_GRAY " (camera, sun, studio or none)" ANSI_RESET, value);
                 return false;
             }
-            state->settings.lighting = lighting_preset(state->lights);
+            no_lights = state->pbr_lights == LIGHTING_NONE;
+            // the keys 1 and 2 of the window still have to show something
+            if (!no_lights) state->lights = state->pbr_lights;
             ++i;
         } else if (is("-shadows")) {
             state->shadows = true;
+        } else if (is("-softshadows")) {
+            unsigned long directions = SOFT_SHADOWS_DIRECTIONS;
+            if (!need_value("on, off or a number of directions")) return false;
+            state->soft = strcmp(value, "off") != 0;
+            if (state->soft && strcmp(value, "on") != 0 && !parse_uint(value, SOFT_SHADOWS_MIN_DIRECTIONS, SOFT_SHADOWS_MAX_DIRECTIONS, &directions)) {
+                log_error(ANSI_BOLD "-softshadows" ANSI_RESET " needs " ANSI_BOLD "on" ANSI_RESET ", " ANSI_BOLD "off" ANSI_RESET " or a number of directions between "
+                          ANSI_BOLD "%u" ANSI_RESET " and " ANSI_BOLD "%u" ANSI_RESET ", got " ANSI_BOLD "%s" ANSI_RESET,
+                          SOFT_SHADOWS_MIN_DIRECTIONS, SOFT_SHADOWS_MAX_DIRECTIONS, value);
+                return false;
+            }
+            state->soft_directions = static_cast<uint32_t>(directions);
+            pbr_wanted = true;
+            ++i;
+        } else if (is("-bounces")) {
+            unsigned long bounces = 0;
+            if (!need_value("a number")) return false;
+            if (!parse_uint(value, 0, SOFT_SHADOWS_MAX_BOUNCES, &bounces)) {
+                log_error(ANSI_BOLD "-bounces" ANSI_RESET " needs a number between " ANSI_BOLD "0" ANSI_RESET " and " ANSI_BOLD "%u" ANSI_RESET ", got " ANSI_BOLD "%s" ANSI_RESET,
+                          SOFT_SHADOWS_MAX_BOUNCES, value);
+                return false;
+            }
+            state->bounces = static_cast<uint32_t>(bounces);
+            pbr_wanted = true;
+            ++i;
         } else if (is("-floor")) {
             state->show_floor = true;
         } else if (is("-threads")) {
@@ -236,6 +357,21 @@ bool parse_args(const int argc, char **argv, application_t *state, bool *show_he
         }
     }
 
+    if (sun_given && env_given && state->environment_kind != ENVIRONMENT_SKY) {
+        log_error(ANSI_BOLD "-sun" ANSI_RESET " needs " ANSI_BOLD "-env sky" ANSI_RESET ", only the sky has one");
+        return false;
+    }
+    if (sun_given) state->environment_kind = ENVIRONMENT_SKY;
+    if (background >= 0) state->background = static_cast<background_t>(background);
+    else if (env_given || sun_given) state->background = BACKGROUND_SHARP;
+
+    // who sets how metallic something is wants to see it
+    if (pbr_wanted && !shade_given) state->settings.shade = SHADE_PBR;
+    if (no_lights && (state->settings.shade == SHADE_FLAT || state->settings.shade == SHADE_SMOOTH)) {
+        log_error(ANSI_BOLD "-lights none" ANSI_RESET " needs " ANSI_BOLD "-shade pbr" ANSI_RESET ", %s shading would be black without lights",
+                  shade_mode_name(state->settings.shade));
+        return false;
+    }
     return true;
 }
 
@@ -248,8 +384,8 @@ int run(application_t *state, const int argc, char **argv) {
         return 0;
     }
 
-    // must happen before gtk starts, see load_model()
-    if (state->obj_file_path && !load_model(state)) return -1;
+    if (state->model_path && !load_model(state)) return -1;
+    if (state->environment_kind != ENVIRONMENT_STUDIO && !load_environment(state)) return -1;
 
     // -yaw and -pitch are already in the camera, the distance only exists now that the model is fitted
     camera_orbit(&state->camera, state->camera.yaw, state->camera.pitch);
@@ -271,14 +407,18 @@ int run(application_t *state, const int argc, char **argv) {
     if (state->has_model) {
         state->renderer = std::make_unique<renderer_t>(state->threads);
         log_info("shading       " ANSI_BOLD "%s" ANSI_RESET ANSI_GRAY " · back face culling " ANSI_RESET "%s%s%s%s%s" ANSI_GRAY " · msaa " ANSI_RESET "%s"
-                 ANSI_GRAY " · lights " ANSI_RESET "%s" ANSI_GRAY " · shadows " ANSI_RESET "%s%s",
-                 shade_mode_name(state->settings.shade), state->settings.cull_backfaces ? "on" : "off",
+                 ANSI_GRAY " · lights " ANSI_RESET "%s" ANSI_GRAY " · shadows " ANSI_RESET "%s%s%s%s%s%s",
+                 shade_mode_name(state->settings.shade), culling_name(state->settings.culling),
                  state->mesh.textured() ? ANSI_GRAY " · texture filter " ANSI_RESET : "",
                  state->mesh.textured() ? texture_filter_name(state->settings.filter) : "",
                  state->mesh.normal_mapped() ? ANSI_GRAY " · normal maps " ANSI_RESET : "",
                  state->mesh.normal_mapped() ? (state->settings.normal_maps ? "on" : "off") : "",
-                 state->settings.msaa == 4 ? "4x" : "off", lighting_preset_name(state->lights), state->shadows ? "on" : "off",
-                 state->show_floor ? ANSI_GRAY " · floor" ANSI_RESET : "");
+                 state->settings.msaa == 4 ? "4x" : "off", current_lights_name(state).c_str(), state->shadows ? "on" : "off",
+                 state->settings.shade == SHADE_PBR ? ANSI_GRAY " · soft shadows " ANSI_RESET : "",
+                 state->settings.shade == SHADE_PBR ? (state->soft ? "on" : "off") : "",
+                 state->show_floor ? ANSI_GRAY " · floor" ANSI_RESET : "",
+                 state->settings.shade == SHADE_PBR ? ANSI_GRAY " · background " ANSI_RESET : "",
+                 state->settings.shade == SHADE_PBR ? background_name(state->background) : "");
         log_info("threads       " ANSI_BOLD "%u" ANSI_RESET "%s", state->renderer->threads(),
                  state->renderer->threads() > 1 ? ANSI_GRAY " · screen split into 32 or 64 px tiles" ANSI_RESET : "");
     }
@@ -303,6 +443,17 @@ int run(application_t *state, const int argc, char **argv) {
     rasterize_frame(state);
 #endif
 
+    if (state->png_file_path != nullptr) {
+        std::string error;
+        if (!openrast::png_write(state->png_file_path, state->frame_buffer_->buffer, state->frame_buffer_->width,
+                                 state->frame_buffer_->height, &error)) {
+            log_error("%s", error.c_str());
+            return -1;
+        }
+        log_ok("wrote png " ANSI_BOLD "%s" ANSI_RESET ANSI_GRAY " (%u × %u)" ANSI_RESET,
+               state->png_file_path, state->frame_buffer_->width, state->frame_buffer_->height);
+    }
+
     if (state->write_ppm) {
         if (!openrast::write_ppm_FB2(state->frame_buffer_, state->ppm_file_name)) {
             log_error("could not write ppm " ANSI_BOLD "%s" ANSI_RESET, state->ppm_file_name);
@@ -321,7 +472,16 @@ int main(int argc, char **argv) {
     log_header(OPENRAST_VERSION);
 
     application_t state{};
-    state.exit_code = static_cast<int8_t>(run(&state, argc, argv));
+    // the buffers of a big frame, a big model or its textures can be more than there is memory for
+    try {
+        state.exit_code = static_cast<int8_t>(run(&state, argc, argv));
+    } catch (const std::bad_alloc &) {
+        log_error("out of memory " ANSI_GRAY "(a smaller -w and -h or a smaller model need less)" ANSI_RESET);
+        state.exit_code = -1;
+    } catch (const std::exception &e) {
+        log_error("%s", e.what());
+        state.exit_code = -1;
+    }
 
     free_state(&state);
     log_exit("exited with code " ANSI_RESET ANSI_BOLD "%s%d" ANSI_RESET, state.exit_code == 0 ? ANSI_GREEN : ANSI_RED, state.exit_code);

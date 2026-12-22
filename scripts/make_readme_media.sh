@@ -4,8 +4,10 @@
 # usage: scripts/make_readme_media.sh        (make media also draws the benchmark chart)
 #
 # Needs build/openrast (make), ffmpeg with drawtext and python3 for the test models.
-# Environment: BIN (default build/openrast), OUT (default docs/media), ONLY (some of turntables, filtering,
-# msaa, shadows, normalmaps, viewer, separated by spaces, to make only those; default all).
+# Environment: BIN (default build/openrast), OUT (default docs/media), ONLY (some of turntables, materials, sky,
+# panorama, filtering, msaa, shadows, normalmaps, cutouts, viewer, separated by spaces, to make only those; default all),
+# PANORAMA (an .hdr file for the panorama picture, which is skipped without it. The README's is
+# san_giuseppe_bridge_2k.hdr from https://polyhaven.com/a/san_giuseppe_bridge, CC0).
 #
 # The animations are rendered at twice their size and scaled down: hard stair-stepped edges turn into
 # flickering dither once a GIF squeezes them into 256 colors. The texture filter picture is not scaled, it
@@ -15,7 +17,8 @@ cd "$(dirname "$0")/.."
 
 BIN=${BIN:-build/openrast}
 OUT=${OUT:-docs/media}
-ONLY=${ONLY:-turntables filtering msaa shadows normalmaps viewer}
+ONLY=${ONLY:-turntables materials sky panorama filtering msaa shadows normalmaps cutouts viewer}
+PANORAMA=${PANORAMA:-}
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
@@ -29,7 +32,7 @@ wanted() {
     [[ " $ONLY " == *" $1 "* ]]
 }
 
-for model in torus textured_torus knot_100k knot_400k checker_plane bumpy_torus; do
+for model in torus knot_100k knot_400k checker_plane bumpy_torus lattice_torus material_spheres; do
     [ -f "models/$model.obj" ] || python3 scripts/gen_test_models.py "models/$model.obj"
 done
 mkdir -p "$OUT"
@@ -54,7 +57,7 @@ turntable() {
         angles=$(awk -v i="$i" -v n="$frames" -v p="$pitch" -v a="$nod" \
             'BEGIN { t = 6.28318531 * i / n; printf "-yaw %.3f -pitch %.3f", 34.4 + 360 * i / n, p + a * sin(t) }')
         # shellcheck disable=SC2086
-        "$BIN" -obj "models/$model.obj" -w $((2 * w)) -h $((2 * h)) $angles "$@" \
+        "$BIN" -model "models/$model.obj" -w $((2 * w)) -h $((2 * h)) $angles "$@" \
             -ppm "$(printf '%s/%03d.ppm' "$dir" "$i")" >/dev/null
     done
 }
@@ -82,16 +85,70 @@ gif() {
     echo "wrote $OUT/$out ($(du -k "$OUT/$out" | cut -f1) KiB)"
 }
 
+# sky_gif <out> <fps> <width> <height> <dir>
+# One frame sequence with the sky in it, scaled to <width> × <height>. Its colors change so much and so softly that every
+# frame gets a palette of its own.
+sky_gif() {
+    local out=$1 fps=$2 w=$3 h=$4 dir=$5
+    ffmpeg -v error -y -framerate "$fps" -i "$WORK/$dir/%03d.ppm" -filter_complex \
+        "scale=$w:$h:flags=area,split[a][b];[a]palettegen=max_colors=256:stats_mode=single[pal];[b][pal]paletteuse=new=1:dither=sierra2_4a" \
+        -loop 0 "$OUT/$out"
+    echo "wrote $OUT/$out ($(du -k "$OUT/$out" | cut -f1) KiB)"
+}
+
 if wanted turntables; then
     echo "rendering the turntables ..."
-    turntable textured textured_torus 440 330 60 28 12 -filter trilinear
-    turntable knot knot_400k 440 330 60 18 10
-    gif hero.gif 20 440 330 textured: knot:
+    turntable hero knot_400k 720 360 60 13 4 -sun 17 -roughness 0.15 -shadows -floor -zoom 0.88
+    sky_gif hero.gif 16 720 360 hero
 
-    turntable flat torus 296 222 48 38 24 -shade flat
-    turntable smooth torus 296 222 48 38 24 -shade smooth
-    turntable normals torus 296 222 48 38 24 -shade normals
-    gif shading.gif 16 296 222 flat:flat smooth:smooth normals:normals
+    for shade in flat smooth normals "pbr -roughness 0.2"; do
+        # shellcheck disable=SC2086
+        turntable "${shade%% *}" torus 222 190 48 38 24 -shade $shade -zoom 0.9
+    done
+    gif shading.gif 16 222 190 flat:flat smooth:smooth normals:normals pbr:pbr
+fi
+
+if wanted materials; then
+    # from far away and cut, spheres near the edge of a wide view would look like eggs
+    echo "rendering the materials ..."
+    "$BIN" -model models/material_spheres.obj -shade pbr -yaw 0 -pitch 0 -zoom 1.3 -w 3840 -h 2560 -msaa 4 \
+        -ppm "$WORK/materials.ppm" >/dev/null
+    ffmpeg -v error -y -i "$WORK/materials.ppm" -vf "crop=1520:808,scale=920:489:flags=area" -frames:v 1 "$OUT/materials.png"
+    echo "wrote $OUT/materials.png ($(du -k "$OUT/materials.png" | cut -f1) KiB)"
+
+    # glazed tiles and metal rivets: the same material looks like paint in smooth shading
+    turntable pbr_smooth bumpy_torus 440 300 60 34 10 -shade smooth -zoom 1.15
+    turntable pbr_pbr bumpy_torus 440 300 60 34 10 -shade pbr -zoom 1.15
+    gif pbr.gif 15 440 300 "pbr_smooth:-shade smooth" "pbr_pbr:-shade pbr"
+fi
+
+if wanted sky; then
+    # the sun goes down to 4 degrees below the horizon and comes up again, slower the lower it is
+    echo "rendering the sky ..."
+    mkdir -p "$WORK/sky"
+    frames=64
+    for ((i = 0; i < frames; i++)); do
+        sun=$(awk -v i="$i" -v n="$frames" \
+            'BEGIN { up = (1 + cos(6.28318531 * i / n)) / 2; printf "%.3f", -4 + 44 * up ^ 1.6 }')
+        "$BIN" -model models/lattice_torus.obj -sun "$sun" -shadows -floor -yaw 143 -pitch 9 -zoom 1.1 -w 1040 -h 600 \
+            -ppm "$(printf '%s/sky/%03d.ppm' "$WORK" "$i")" >/dev/null
+    done
+    sky_gif sky.gif 13 520 300 sky
+fi
+
+if wanted panorama; then
+    if [ -f "$PANORAMA" ]; then
+        echo "rendering the panorama ..."
+        "$BIN" -model models/material_spheres.obj -env "$PANORAMA" -shadows -floor -yaw 60 -pitch 10 -zoom 0.9 -msaa 4 \
+            -w 918 -h 620 -ppm "$WORK/panorama1.ppm" >/dev/null
+        "$BIN" -model models/lattice_torus.obj -env "$PANORAMA" -shadows -floor -yaw 80 -pitch 14 -zoom 1.05 -msaa 4 \
+            -w 918 -h 620 -ppm "$WORK/panorama2.ppm" >/dev/null
+        ffmpeg -v error -y -i "$WORK/panorama1.ppm" -i "$WORK/panorama2.ppm" -filter_complex \
+            "[0:v]pad=922:620:0:0:0x2a2a2a[a];[a][1:v]hstack=inputs=2" -frames:v 1 -q:v 3 "$OUT/panorama.jpg"
+        echo "wrote $OUT/panorama.jpg ($(du -k "$OUT/panorama.jpg" | cut -f1) KiB)"
+    else
+        echo "skipping panorama.jpg: PANORAMA isn't set to an .hdr file"
+    fi
 fi
 
 if wanted filtering; then
@@ -99,17 +156,17 @@ if wanted filtering; then
     inputs=()
     graph=""
     k=0
-    for filter in nearest bilinear trilinear; do
+    for filter in nearest bilinear trilinear anisotropic; do
         # rendered taller and cut, so that the plane fills the picture instead of an empty sky
-        "$BIN" -obj models/checker_plane.obj -w 296 -h 300 -yaw 20 -pitch 12 -zoom 0.25 -filter "$filter" \
+        "$BIN" -model models/checker_plane.obj -w 296 -h 300 -yaw 20 -pitch 12 -zoom 0.25 -filter "$filter" \
             -ppm "$WORK/$filter.ppm" >/dev/null
         inputs+=(-i "$WORK/$filter.ppm")
         pad=""
-        [ "$filter" != trilinear ] && pad=",pad=298:200:0:0:0x2a2a2a"
+        [ "$filter" != anisotropic ] && pad=",pad=298:200:0:0:0x2a2a2a"
         graph+="[$k:v]crop=296:200:0:82,$(label "$filter")$pad[p$k];"
         k=$((k + 1))
     done
-    ffmpeg -v error -y "${inputs[@]}" -filter_complex "${graph}[p0][p1][p2]hstack=inputs=3" -frames:v 1 "$OUT/filtering.png"
+    ffmpeg -v error -y "${inputs[@]}" -filter_complex "${graph}[p0][p1][p2][p3]hstack=inputs=4" -frames:v 1 "$OUT/filtering.png"
     echo "wrote $OUT/filtering.png ($(du -k "$OUT/filtering.png" | cut -f1) KiB)"
 fi
 
@@ -117,7 +174,7 @@ if wanted msaa; then
     # the same crop of the knot without and with msaa, every pixel scaled to 3 x 3 so the edges can be seen
     echo "rendering msaa ..."
     for samples in 1 4; do
-        "$BIN" -obj models/knot_100k.obj -w 480 -h 300 -yaw 60 -pitch 25 -zoom 0.8 -msaa "$samples" \
+        "$BIN" -model models/knot_100k.obj -w 480 -h 300 -yaw 60 -pitch 25 -zoom 0.8 -msaa "$samples" \
             -ppm "$WORK/msaa$samples.ppm" >/dev/null
     done
     crop="crop=110:80:205:70,scale=330:240:flags=neighbor"
@@ -142,6 +199,13 @@ if wanted normalmaps; then
     gif normalmaps.gif 16 360 248 "flat_bumps:-normalmaps off" "bumps:-normalmaps on"
 fi
 
+if wanted cutouts; then
+    # the holes of the perforated torus show its inside and the floor, and let the sun through onto the floor
+    echo "rendering the cutouts ..."
+    turntable cutouts lattice_torus 520 330 60 24 8 -lights sun -shadows -floor -zoom 1.1
+    gif cutouts.gif 20 520 330 cutouts:
+fi
+
 # The viewer animation records the real GTK window, with its frame and the live stats in the title, on a
 # virtual X screen while xdotool plays the keys and the mouse. It needs xvfb-run, xdotool, openbox (the window
 # frame) and a build with GTK, and is skipped without them.
@@ -164,7 +228,7 @@ EOF
 set -eu
 openbox --config-file "$WORK/openbox.xml" >/dev/null 2>&1 &
 sleep 1
-"$BIN" -gtk -obj models/knot_100k.obj -w 640 -h 320 >/dev/null 2>&1 &
+"$BIN" -gtk -model models/knot_100k.obj -w 640 -h 320 >/dev/null 2>&1 &
 viewer=$!
 window=$(xdotool search --sync --onlyvisible --name '^OpenRast' | head -1)
 xdotool mousemove 799 479         # the pointer waits outside the window

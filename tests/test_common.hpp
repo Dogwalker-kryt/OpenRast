@@ -65,5 +65,17 @@ inline bool load_obj_text(const char *text, obj_model *model) {
 
 void run_image_tests();
 void run_texture_tests();
+void run_sampler_tests();
 void run_lighting_tests();
 void run_normal_map_tests();
+void run_obj_tests();
+void run_gltf_tests();
+void run_environment_tests();
+void run_pbr_tests();
+void run_background_tests();
+void run_culling_tests();
+void run_soft_shadow_tests();
+void run_bounced_light_tests();
+void run_sky_tests();
+void run_material_tests();
+void run_thread_pool_tests();

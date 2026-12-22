@@ -23,7 +23,7 @@ mesh_t make_sphere(const bool textured) {
     constexpr int RINGS = 24;
     constexpr int SEGMENTS = 48;
     std::string text;
-    char line[128];
+    char line[256];
     for (int r = 0; r <= RINGS; ++r) {
         const float theta = 3.14159265f * static_cast<float>(r) / RINGS;
         for (int s = 0; s <= SEGMENTS; ++s) {
@@ -102,6 +102,41 @@ lighting_t random_lighting(std::mt19937 &rng, const int count) {
         l.follow_camera = i % 2 == 0;
     }
     return lighting;
+}
+
+/**
+ * @brief every preset is found by its name and has lights, only none has none: flat and smooth shading are black then,
+ *        pbr shading still has the environment
+ */
+void test_presets() {
+    for (int i = 0; i < LIGHTING_PRESET_COUNT; ++i) {
+        const auto preset = static_cast<lighting_preset_t>(i);
+        const char *name = lighting_preset_name(preset);
+        lighting_preset_t parsed = LIGHTING_PRESET_COUNT;
+        CHECK(lighting_preset_parse(name, &parsed) && parsed == preset, "preset %d: not found by its name %s", i, name);
+        const lighting_t lighting = lighting_preset(preset);
+        CHECK((lighting.count > 0) == (preset != LIGHTING_NONE), "preset %s: %d lights", name, lighting.count);
+        for (int l = 0; l < lighting.count; ++l) {
+            const directional_light_t &light = lighting.lights[l];
+            CHECK(vec3f_length(light.direction) > 0.0f && light.diffuse.x + light.diffuse.y + light.diffuse.z > 0.0f,
+                  "preset %s: light %d does nothing", name, l);
+        }
+    }
+    for (const char *name : {"", "su", "sunny", "Sun", "?"}) {
+        lighting_preset_t kept = LIGHTING_SUN;
+        CHECK(!lighting_preset_parse(name, &kept) && kept == LIGHTING_SUN, "preset \"%s\" isn't one", name);
+    }
+
+    renderer_t renderer(1);
+    const mesh_t mesh = make_sphere(false);
+    render_settings_t settings;
+    settings.lighting = lighting_preset(LIGHTING_NONE);
+    for (const shade_mode_t shade : {SHADE_FLAT, SHADE_SMOOTH, SHADE_PBR}) {
+        settings.shade = shade;
+        const std::vector<uint32_t> pixels = render(renderer, mesh, test_camera(), settings);
+        const auto lit = std::count_if(pixels.begin(), pixels.end(), [](const uint32_t p) { return (p & 0xFFFFFFu) != 0; });
+        CHECK((lit > 0) == (shade == SHADE_PBR), "no lights, %s: %d pixels aren't black", shade_mode_name(shade), static_cast<int>(lit));
+    }
 }
 
 /**
@@ -684,13 +719,45 @@ void test_shadow_unusable() {
     CHECK(render(renderer, sphere, camera, settings) == normals_shadowed, "unusable shadows: the normals mode got shadows");
 }
 
+/**
+ * @brief a model that is 4 times as big, seen from 4 times as far away, looks the same in every shade mode: the scale of
+ *        the model matrix must not make its normals longer
+ */
+void test_scaled_model() {
+    renderer_t renderer(2);
+    const mat4f_t scaled = mat4f_scale(4.0f);
+    const camera_t camera = test_camera();
+    camera_t far_camera = camera;
+    far_camera.distance *= 4.0f;
+    far_camera.near *= 4.0f;
+    far_camera.far *= 4.0f;
+    for (const bool textured : {false, true}) {
+        const mesh_t sphere = make_sphere(textured);
+        for (int shade = 0; shade < SHADE_MODE_COUNT; ++shade) {
+            render_settings_t settings;
+            settings.shade = static_cast<shade_mode_t>(shade);
+            settings.lighting = lighting_preset(LIGHTING_STUDIO);
+            const std::vector<uint32_t> expected = render(renderer, sphere, camera, settings);
+            buffers_t buf(W, H);
+            renderer.render_mesh(buf.fb, buf.db, &sphere, &scaled, &far_camera, &settings, &BACKGROUND);
+            int worst = 0;
+            for (size_t p = 0; p < expected.size(); ++p) {
+                for (const int shift : {0, 8, 16}) worst = std::max(worst, std::abs(channel(buf.fb->buffer[p], shift) - channel(expected[p], shift)));
+            }
+            CHECK(worst <= 1, "scaled model: %s shading%s is %d of 255 off", shade_mode_name(settings.shade), textured ? " with a texture" : "", worst);
+        }
+    }
+}
+
 } // namespace
 
 void run_lighting_tests() {
+    test_presets();
     test_light_terms();
     test_light_channels();
     test_light_spaces();
     test_unusable_lights();
+    test_scaled_model();
     test_shadow_lookup();
     test_shadow_under_square();
     test_shadow_no_acne();

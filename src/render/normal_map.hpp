@@ -28,9 +28,10 @@ bool image_is_gray(const image_t &image);
 /**
  * @brief the normal map of a bump map, white is high and black is low
  * @param multiplier -bm of the mtl statement, scales the depth (see BUMP_DEPTH_PER_1024_TEXELS)
- * @note the slopes come from the neighbours on both sides; textures repeat, so at the edges they wrap around
+ * @param repeats the slopes come from the neighbours on both sides. past the edges of a texture that repeats these are the
+ *        texels at the other edge, otherwise the ones at the edge again
  */
-image_t normal_map_from_heights(const image_t &heights, float multiplier);
+image_t normal_map_from_heights(const image_t &heights, float multiplier, bool repeats = true);
 
 /**
  * @brief a normal map file in the form the shaders read

@@ -1,6 +1,7 @@
 /**
  * Tests for the parts that are easy to get subtly wrong: the fill rule, perspective correct
- * interpolation, clipping and the mesh build. Run with `make test`.
+ * interpolation, clipping and the mesh build. Run with `make test`, or only some of the groups in GROUPS (at
+ * the end of this file) with `make test ARGS="raster texture"`.
  */
 
 #include "../src/rasterizer/simd/triangle_shaded_avx2.hpp"
@@ -9,13 +10,21 @@
 #include "../src/render/normal_map.hpp"
 #include "../src/render/renderer.hpp"
 #include "../src/render/shading.hpp"
+#include "../src/render/thread_pool.hpp"
+#include "fuzz/fuzz_render.hpp"
 #include "test_common.hpp"
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
-#include <memory>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <limits>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -342,6 +351,58 @@ static void test_mesh_cube_inside_out() {
     CHECK(count_outward(mesh) == 0, "inside out cube: %d of 24 normals point out, expected all in", count_outward(mesh));
 }
 
+/**
+ * @brief a box whose top folds back over itself, with smooth normals from the file. the fold is wound like the triangles
+ *        around it but faces away from its normals, and has to stay that way. so do 2 triangles of the caps, the fan of a
+ *        polygon with a dent has some that lie the other way round
+ */
+static void test_mesh_fold() {
+    const float outline[6][2] = {{-2.0f, -1.0f}, {2.0f, -1.0f}, {2.0f, 1.0f}, {-0.2f, 1.0f}, {0.2f, 1.1f}, {-2.0f, 1.1f}};
+    std::string points, normals;
+    for (const float z : {-1.0f, 1.0f}) {
+        for (const auto &p : outline) {
+            char line[2][64];
+            snprintf(line[0], sizeof(line[0]), "v %g %g %g\n", p[0], p[1], z);
+            snprintf(line[1], sizeof(line[1]), "vn %g %g %g\n", p[0], p[1], z); // away from the middle
+            points += line[0];
+            normals += line[1];
+        }
+    }
+
+    for (const bool inside_out : {false, true}) {
+        // corners that go around counter clockwise seen from outside, or the other way round
+        const auto face = [&](std::vector<int> corners) {
+            if (inside_out) std::reverse(corners.begin(), corners.end());
+            std::string line = "f";
+            for (const int c : corners) line += " " + std::to_string(c) + "//" + std::to_string(c);
+            return line + "\n";
+        };
+        std::string faces = face({7, 8, 9, 10, 11, 12}) + face({6, 5, 4, 3, 2, 1});
+        for (int i = 0; i < 6; ++i) faces += face({i + 1, (i + 1) % 6 + 1, (i + 1) % 6 + 7, i + 7});
+
+        const char *name = inside_out ? "inside out fold" : "fold";
+        const mesh_t mesh = build_mesh_from_text(points + normals + faces, name);
+        CHECK(mesh.triangle_count() == 20 && mesh.vertex_count() == 12, "%s: %zu triangles, %zu vertices", name, mesh.triangle_count(), mesh.vertex_count());
+        CHECK(mesh.reoriented_triangles == 0, "%s: %zu triangles flipped", name, mesh.reoriented_triangles);
+        CHECK(mesh.closed, "%s: not closed, some triangle was turned against its neighbours", name);
+        CHECK(count_misoriented(mesh) == 4, "%s: %d triangles face away from their normals, expected those of the fold", name, count_misoriented(mesh));
+    }
+}
+
+/**
+ * @brief a cube wound all right, but the normals of one face in the file point in: the face goes with its normals, so it is
+ *        lit from the side that is seen
+ */
+static void test_mesh_wrong_normals() {
+    const std::string text = std::string(CUBE_POSITIONS) + "vn 1 0 0\nvn -1 0 0\nvn 0 1 0\nvn 0 -1 0\nvn 0 0 1\nvn 0 0 -1\n" +
+        "f 1//2 2//2 4//2 3//2\nf 5//1 7//1 8//1 6//1\nf 1//4 5//4 6//4 2//4\nf 3//4 4//4 8//4 7//4\nf 1//6 3//6 7//6 5//6\nf 2//5 6//5 8//5 4//5\n";
+    const mesh_t mesh = build_mesh_from_text(text, "wrong normals");
+    CHECK(mesh.reoriented_triangles == 0 && mesh.file_normal_corners == 36, "wrong normals: %zu triangles flipped, %zu normals of the file",
+          mesh.reoriented_triangles, mesh.file_normal_corners);
+    CHECK(count_misoriented(mesh) == 0, "wrong normals: %d triangles wound against their normals", count_misoriented(mesh));
+    CHECK(count_outward(mesh) == 20 && !mesh.closed, "wrong normals: %d of 24 normals point out, expected all but those of the top", count_outward(mesh));
+}
+
 static void test_mesh_smooth_sphere() {
     // uv sphere with 24 x 12 segments and no normals, neighbouring faces are within the crease angle
     std::string text;
@@ -547,10 +608,8 @@ static mesh_t build_textured_soup(const std::string &text, const bool normal_map
 }
 
 /**
- * @brief every thread count has to give the bit for bit same color and depth as one thread
- */
-/**
- * @brief renders mesh with every settings in a few sizes and views, single threaded and with several thread counts
+ * @brief every thread count has to give the bit for bit same color and depth as one thread: renders mesh with every
+ *        settings in a few sizes and views, single threaded and with several thread counts
  * @return how many threaded renders differ from the single threaded one
  */
 static int compare_threads(const mesh_t &mesh, const char *name, const std::vector<render_settings_t> &settings_list, int *cases) {
@@ -595,9 +654,9 @@ static int compare_threads(const mesh_t &mesh, const char *name, const std::vect
                     const bool same = std::memcmp(expected.fb->buffer, actual.fb->buffer, pixels * sizeof(uint32_t)) == 0 &&
                                       std::memcmp(expected.db->buffer, actual.db->buffer, pixels * sizeof(float)) == 0;
                     if (!same && mismatched++ < 5) {
-                        printf("    differs: %s, %ux%u, %u threads, view %d, %s, %s, cull %d, msaa %d\n", name, size[0], size[1], renderer->threads(),
+                        printf("    differs: %s, %ux%u, %u threads, view %d, %s, %s, culling %s, msaa %d\n", name, size[0], size[1], renderer->threads(),
                                static_cast<int>(&view - views), shade_mode_name(settings.shade), texture_filter_name(settings.filter),
-                               settings.cull_backfaces, settings.msaa);
+                               culling_name(settings.culling), settings.msaa);
                     }
                 }
             }
@@ -612,10 +671,10 @@ static void test_threads_match_single() {
 
     std::vector<render_settings_t> settings_list;
     for (int shade = 0; shade < SHADE_MODE_COUNT; ++shade) {
-        for (const bool cull : {false, true}) {
+        for (const culling_t culling : {CULLING_AUTO, CULLING_ON}) {
             render_settings_t settings;
             settings.shade = static_cast<shade_mode_t>(shade);
-            settings.cull_backfaces = cull;
+            settings.culling = culling;
             settings_list.push_back(settings);
         }
         render_settings_t settings;
@@ -646,64 +705,46 @@ static void test_threads_match_single() {
 }
 
 /**
- * @brief the textured policies through the bins: clipped triangles carry the most varyings (normal, uv, color),
- *        every filter, uniform and per vertex colors
+ * @brief the textured policies through the bins: clipped triangles carry the most varyings (normal, uv, color, and
+ *        with normal maps the tangent), every filter
+ * @param white one color for the whole mesh, which takes the policies without vertex colors
  */
-static void test_threads_match_single_textured() {
-    const mesh_t mesh = build_textured_soup(soup_obj_text(8, true));
-    CHECK(mesh.textured() && mesh.textures.size() == 3 && !mesh.uniform_color, "textured soup: isn't textured");
+static void test_threads_match_single_textured(const char *name, const bool normal_maps, const bool white) {
+    mesh_t mesh = build_textured_soup(soup_obj_text(8, true), normal_maps);
+    CHECK(mesh.textured() && mesh.textures.size() >= 3 && mesh.normal_mapped() == normal_maps && !mesh.uniform_color,
+          "%s: %zu textures, normal maps %d", name, mesh.textures.size(), mesh.normal_mapped());
+    if (white) {
+        std::fill(mesh.colors.begin(), mesh.colors.end(), vec3f_t{1.0f, 1.0f, 1.0f});
+        mesh.uniform_color = true;
+    }
 
     std::vector<render_settings_t> settings_list;
-    for (const shade_mode_t shade : {SHADE_FLAT, SHADE_SMOOTH}) {
+    for (const shade_mode_t shade : {SHADE_FLAT, SHADE_SMOOTH, SHADE_PBR}) {
+        if (normal_maps && shade == SHADE_FLAT) continue; // only per pixel lighting uses them
         for (int filter = 0; filter < FILTER_COUNT; ++filter) {
-            for (const bool cull : {false, true}) {
+            if (shade == SHADE_PBR && filter != FILTER_TRILINEAR) continue; // it takes the same code for all of them
+            for (const culling_t culling : {CULLING_AUTO, CULLING_ON}) {
                 render_settings_t settings;
                 settings.shade = shade;
                 settings.filter = static_cast<texture_filter_t>(filter);
-                settings.cull_backfaces = cull;
+                settings.culling = culling;
                 settings_list.push_back(settings);
             }
         }
+        render_settings_t studio;
+        studio.shade = shade;
+        studio.lighting = lighting_preset(LIGHTING_STUDIO);
+        settings_list.push_back(studio);
     }
     // msaa with the filter that needs the derivatives
     render_settings_t msaa;
     msaa.shade = SHADE_SMOOTH;
     msaa.msaa = 4;
     settings_list.push_back(msaa);
-    for (const shade_mode_t shade : {SHADE_FLAT, SHADE_SMOOTH}) {
-        render_settings_t studio;
-        studio.shade = shade;
-        studio.lighting = lighting_preset(LIGHTING_STUDIO);
-        settings_list.push_back(studio);
-    }
+
     int cases = 0;
-    const int mismatched = compare_threads(mesh, "textured soup", settings_list, &cases);
-    CHECK(mismatched == 0, "threads: %d of %d textured renders differ from the single threaded one", mismatched, cases);
-
-    // a white mesh has uniform colors and takes the other policies
-    mesh_t white = mesh;
-    std::fill(white.colors.begin(), white.colors.end(), vec3f_t{1.0f, 1.0f, 1.0f});
-    white.uniform_color = true;
-    cases = 0;
-    const int white_mismatched = compare_threads(white, "white textured soup", settings_list, &cases);
-    CHECK(white_mismatched == 0, "threads: %d of %d uniform textured renders differ from the single threaded one", white_mismatched, cases);
-
-    // normal maps: clipped triangles carry the tangent too, the most varyings of all
-    const mesh_t bumpy = build_textured_soup(soup_obj_text(8, true), true);
-    CHECK(bumpy.normal_mapped(), "textured soup: has no normal maps");
-    std::vector<render_settings_t> smooth_list;
-    for (const render_settings_t &s : settings_list) {
-        if (s.shade == SHADE_SMOOTH) smooth_list.push_back(s);
-    }
-    cases = 0;
-    const int bumpy_mismatched = compare_threads(bumpy, "normal mapped soup", smooth_list, &cases);
-    CHECK(bumpy_mismatched == 0, "threads: %d of %d normal mapped renders differ from the single threaded one", bumpy_mismatched, cases);
-    mesh_t white_bumpy = bumpy;
-    std::fill(white_bumpy.colors.begin(), white_bumpy.colors.end(), vec3f_t{1.0f, 1.0f, 1.0f});
-    white_bumpy.uniform_color = true;
-    cases = 0;
-    const int white_bumpy_mismatched = compare_threads(white_bumpy, "white normal mapped soup", smooth_list, &cases);
-    CHECK(white_bumpy_mismatched == 0, "threads: %d of %d uniform normal mapped renders differ", white_bumpy_mismatched, cases);
+    const int mismatched = compare_threads(mesh, name, settings_list, &cases);
+    CHECK(mismatched == 0, "threads: %s, %d of %d renders differ from the single threaded one", name, mismatched, cases);
 }
 
 /**
@@ -828,6 +869,100 @@ static void test_msaa_shading_point() {
     CHECK(same > 10000 && center_changed == 0, "msaa shading: %d samples of covered pixel centers differ from one sample per pixel (%d match)", center_changed, same);
     CHECK(edge_samples > 1000 && outside_range == 0, "msaa shading: %d of %d samples of uncovered pixel centers got a value from outside the triangle",
           outside_range, edge_samples);
+}
+
+/**
+ * @brief a cutout that stays where its varying is at least 0
+ */
+struct margin_shader_t {
+    static constexpr int DERIVATIVE_FIRST = 0;
+    static constexpr int DERIVATIVES = 1;
+    static constexpr bool CUTOUT = true;
+    static constexpr bool cutout = true;
+
+    struct margin8_t {
+        __m256 margin;
+        __m256 dx, dy;
+    };
+
+    __m256i cover(const __m256 *var, const __m256 *, const __m256 *) const {
+        return _mm256_castps_si256(_mm256_cmp_ps(var[0], _mm256_setzero_ps(), _CMP_GE_OQ));
+    }
+    margin8_t cover_slope(const __m256 *var, const __m256 *ddx, const __m256 *ddy) const { return {var[0], ddx[0], ddy[0]}; }
+    __m256i shade(const __m256 *, const __m256 *, const __m256 *) const { return _mm256_set1_epi32(-1); }
+};
+
+/**
+ * @brief a cutout keeps exactly the samples of a triangle that lie where its margin is positive, wherever the pixel
+ *        was shaded, and leaves the color and depth of the others alone. random triangles and slivers of every size,
+ *        whose margin runs across them linearly and is 0 somewhere inside
+ */
+static void test_cutout_samples() {
+    constexpr uint32_t W = 300;
+    constexpr uint32_t H = 300;
+    std::mt19937 rng(43);
+    std::uniform_real_distribution<float> small_coord(1.0f, 63.0f);
+    std::uniform_real_distribution<float> big_coord(1.0f, 299.0f);
+    std::uniform_real_distribution<float> thin(-3.0f, 3.0f);
+    std::uniform_real_distribution<float> value(1.0f, 50.0f);
+
+    for (const int samples : {1, openrast::simd::MSAA_SAMPLES}) {
+        sample_planes_t all(samples, W, H);
+        sample_planes_t cut(samples, W, H);
+        int kept = 0, left_out = 0, split_pixels = 0, wrong = 0;
+        for (int t = 0; t < 400; ++t) {
+            raster_triangle_t<1> tri{};
+            std::uniform_real_distribution<float> &coord = t % 3 == 0 ? big_coord : small_coord;
+            for (int k = 0; k < 3; ++k) {
+                const bool near_first = t % 2 == 0 && k == 2;
+                tri.x[k] = openrast::simd::snap_to_subpixel(near_first ? tri.x[1] + thin(rng) : coord(rng));
+                tri.y[k] = openrast::simd::snap_to_subpixel(near_first ? tri.y[1] + thin(rng) : coord(rng));
+                tri.z[k] = 0.5f;
+                tri.inv_w[k] = 1.0f; // no perspective, then the margin is linear on the screen too
+                tri.var[k][0] = k == t % 3 ? -value(rng) : value(rng);
+            }
+
+            std::fill(all.depth.begin(), all.depth.end(), INFINITY);
+            std::fill(cut.depth.begin(), cut.depth.end(), INFINITY);
+            std::fill(cut.color.begin(), cut.color.end(), 0u);
+            pixel_rect_t bounds;
+            if (!fill_samples(all, tri, passthrough_shader_t{}, &bounds)) continue;
+            fill_samples(cut, tri, margin_shader_t{}, &bounds);
+
+            // the margin as a plane over the screen, in double
+            const double x10 = double(tri.x[1]) - tri.x[0], y10 = double(tri.y[1]) - tri.y[0];
+            const double x20 = double(tri.x[2]) - tri.x[0], y20 = double(tri.y[2]) - tri.y[0];
+            const double m10 = double(tri.var[1][0]) - tri.var[0][0], m20 = double(tri.var[2][0]) - tri.var[0][0];
+            const double area = x10 * y20 - x20 * y10;
+            const double per_x = (m10 * y20 - m20 * y10) / area;
+            const double per_y = (m20 * x10 - m10 * x20) / area;
+            for (int32_t y = bounds.min_y; y <= bounds.max_y; ++y) {
+                for (int32_t x = bounds.min_x; x <= bounds.max_x; ++x) {
+                    int stay = 0, go = 0;
+                    for (int s = 0; s < samples; ++s) {
+                        const size_t i = cut.index(s, x, y);
+                        const bool drawn = cut.depth[i] == 0.5f && cut.color[i] == 0xFFFFFFFFu;
+                        const bool untouched = cut.depth[i] == INFINITY && cut.color[i] == 0;
+                        if (all.depth[i] == INFINITY) {
+                            wrong += !untouched;
+                            continue;
+                        }
+                        const double margin = tri.var[0][0] + per_x * (x + 0.5 + cut.sample_x(s) - tri.x[0]) + per_y * (y + 0.5 + cut.sample_y(s) - tri.y[0]);
+                        // rounding decides within 1/500 pixel of the border
+                        if (std::fabs(margin) < 0.002 * (std::fabs(per_x) + std::fabs(per_y)) + 1e-3) continue;
+                        wrong += margin > 0.0 ? !drawn : !untouched;
+                        stay += margin > 0.0;
+                        go += margin < 0.0;
+                    }
+                    kept += stay;
+                    left_out += go;
+                    split_pixels += stay > 0 && go > 0;
+                }
+            }
+        }
+        CHECK(wrong == 0 && kept > 5000 && left_out > 5000 && (samples == 1 || split_pixels > 1000),
+              "cutout samples, %d per pixel: %d wrong, %d kept, %d left out, %d pixels split", samples, wrong, kept, left_out, split_pixels);
+    }
 }
 
 /**
@@ -1040,9 +1175,10 @@ static void test_small_calls() {
     CHECK(mismatched == 0, "small calls: %d of %d threaded renders differ from the single threaded one", mismatched, cases);
 }
 
-int main() {
-    printf("openrast tests\n");
-
+/**
+ * @brief the fill rule, for one sample per pixel and for msaa, cutouts, and what msaa makes of the samples
+ */
+void run_raster_tests() {
     for (uint32_t seed = 1; seed <= 20; ++seed) {
         test_watertight_grid("small grid, random", 61, 47, 0.0f, seed);
         test_watertight_grid("small grid, half pixel corners", 61, 47, 0.5f, 100 + seed);
@@ -1072,22 +1208,193 @@ int main() {
     test_watertight_fan("huge fan around a pixel center", 20.5f, 19.5f, 1000.0f, 4);
     test_watertight_fan("huge fan around a sample", 20.5f + 0.375f, 19.5f - 0.125f, 1000.0f, 4);
     test_msaa_shading_point();
+    test_cutout_samples();
     test_msaa_resolve();
     test_msaa_several_calls();
+}
+
+/**
+ * @brief what the fuzzers do with a model, for every flag byte: all kinds of settings together, with and without
+ *        materials. nothing to compare, but it must not crash and the sanitizers must not find anything
+ */
+void test_every_setting() {
+    obj_model model{};
+    CHECK(load_obj_text("v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\nv 0 0 1\nvt 0 0\nvt 2 0\nvt 2 2\nvt 0 2\nvt 1 1\nusemtl a\nf 1/1 2/2 5/5\nf 2/2 3/3 5/5\n"
+                        "usemtl b\nf 3/3 4/4 5/5\nf 4/4 1/1 5/5\n",
+                        &model),
+          "every setting: parse failed");
+    material_library_t library;
+    image_t image;
+    image.width = image.height = 4;
+    for (uint32_t i = 0; i < 16; ++i) image.pixels.push_back((i * 17u) << 24 | (i % 3 ? 0x40C080u : 0xF0E0D0u));
+    library.images.push_back(image);
+    library.images.push_back(normal_map_from_heights(image, 1.0f));
+    library.materials.resize(2);
+    library.materials[0].image = 0;
+    library.materials[0].normal_image = 1;
+    library.materials[0].alpha_cutoff = 0.4f;
+    library.materials[0].surface = {1.0f, 0.4f, {0.2f, 0.1f, 0.0f}, 0, 0};
+    mesh_t with_materials, without, nothing;
+    CHECK(mesh_build(&model, &library, MESH_DEFAULT_CREASE_ANGLE, &with_materials) && mesh_build(&model, nullptr, 0.0f, &without), "every setting: build failed");
+    obj_free(&model);
+    for (int flags = 0; flags < 256; ++flags) {
+        for (const mesh_t *mesh : {&with_materials, &without, &nothing}) fuzz_render(*mesh, static_cast<uint8_t>(flags));
+    }
+}
+
+/**
+ * @brief interpolation, the mesh build, clipping and broken input
+ */
+void run_render_tests() {
     test_small_calls();
     test_perspective_interpolation();
     test_mesh_cube_mixed_winding();
     test_mesh_cube_inside_out();
+    test_mesh_fold();
+    test_mesh_wrong_normals();
     test_mesh_smooth_sphere();
     test_clipping_floor();
-    test_threads_match_single();
-    test_threads_match_single_textured();
     test_hostile_input();
-    run_image_tests();
-    run_texture_tests();
-    run_lighting_tests();
-    run_normal_map_tests();
+    test_every_setting();
+}
 
-    printf("%d checks, %d failed\n", g_checks, g_failures);
-    return g_failures == 0 ? 0 : 1;
+/**
+ * @brief the tests in groups that don't need each other, so they can run side by side
+ */
+struct test_group_t {
+    const char *name;
+    void (*run)();
+};
+
+// the slowest first, they start first: drawing everything again with several thread counts takes far longer than all the
+// others together
+constexpr test_group_t GROUPS[] = {
+    {"threads_texture", [] { test_threads_match_single_textured("textured soup", false, false); }},
+    {"threads_texture_white", [] { test_threads_match_single_textured("white textured soup", false, true); }},
+    {"threads_normal_map", [] { test_threads_match_single_textured("normal mapped soup", true, false); }},
+    {"threads_normal_map_white", [] { test_threads_match_single_textured("white normal mapped soup", true, true); }},
+    {"threads", test_threads_match_single},
+    {"bounced_light", run_bounced_light_tests},
+    {"soft_shadows", run_soft_shadow_tests},
+    {"raster", run_raster_tests},
+    {"render", run_render_tests},
+    {"image", run_image_tests},
+    {"texture", run_texture_tests},
+    {"samplers", run_sampler_tests},
+    {"lighting", run_lighting_tests},
+    {"environment", run_environment_tests},
+    {"pbr", run_pbr_tests},
+    {"background", run_background_tests},
+    {"culling", run_culling_tests},
+    {"sky", run_sky_tests},
+    {"materials", run_material_tests},
+    {"thread_pool", run_thread_pool_tests},
+    {"normal_map", run_normal_map_tests},
+    {"obj", run_obj_tests},
+    {"gltf", run_gltf_tests},
+};
+constexpr size_t GROUP_COUNT = std::size(GROUPS);
+
+/**
+ * @brief how a group went, in memory the processes share
+ */
+struct group_result_t {
+    int checks;
+    int failures;
+    bool finished; // false when its process ended before its last test
+};
+
+void run_group(const test_group_t &group, group_result_t *result) {
+    const int checks = g_checks, failures = g_failures;
+    const auto start = std::chrono::steady_clock::now();
+    group.run();
+    const std::chrono::duration<double> seconds = std::chrono::steady_clock::now() - start;
+    *result = {g_checks - checks, g_failures - failures, true};
+    printf("%s: %d checks, %d failed, %.1f s\n", group.name, result->checks, result->failures, seconds.count());
+}
+
+/**
+ * @brief runs every group in a process of its own, as many at a time as it may use cpus. what a group prints goes
+ *        to a file first and is shown when it is done, so the groups don't mix
+ * @return false when a process couldn't be started
+ */
+bool run_groups_side_by_side(group_result_t *results) {
+    pid_t pids[GROUP_COUNT] = {};
+    FILE *outputs[GROUP_COUNT] = {};
+    const size_t at_once = thread_pool_t::hardware_threads();
+    size_t started = 0, done = 0;
+    while (done < GROUP_COUNT) {
+        if (started < GROUP_COUNT && started - done < at_once) {
+            outputs[started] = std::tmpfile();
+            fflush(nullptr);
+            const pid_t pid = outputs[started] ? fork() : -1;
+            if (pid < 0) return false;
+            if (pid == 0) {
+                dup2(fileno(outputs[started]), STDOUT_FILENO);
+                dup2(fileno(outputs[started]), STDERR_FILENO);
+                run_group(GROUPS[started], &results[started]);
+                std::exit(0);
+            }
+            pids[started++] = pid;
+            continue;
+        }
+
+        int status = 0;
+        const pid_t pid = wait(&status);
+        if (pid < 0) return false;
+        const size_t g = static_cast<size_t>(std::find(pids, pids + started, pid) - pids);
+        if (g == started) continue;
+        ++done;
+        std::rewind(outputs[g]);
+        char block[4096];
+        for (size_t n; (n = fread(block, 1, sizeof(block), outputs[g])) > 0;) fwrite(block, 1, n, stdout);
+        fclose(outputs[g]);
+        // it crashed, or a sanitizer found something, maybe only when the process ended (memory leaks)
+        if (!results[g].finished || status != 0) {
+            printf("  FAIL %s: its process ended with %s %d\n", GROUPS[g].name, WIFSIGNALED(status) ? "signal" : "exit code",
+                   WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status));
+            ++results[g].failures;
+        }
+        fflush(stdout);
+    }
+    return true;
+}
+
+int main(const int argc, char **argv) {
+    // line by line also into a file or a pipe, so a crash doesn't take the output before it along
+    setvbuf(stdout, nullptr, _IOLBF, BUFSIZ);
+    printf("openrast tests\n");
+    void *shared = mmap(nullptr, sizeof(group_result_t) * GROUP_COUNT, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (shared == MAP_FAILED) {
+        fprintf(stderr, "no memory\n");
+        return 2;
+    }
+    group_result_t *results = static_cast<group_result_t *>(shared);
+
+    if (argc == 1) {
+        if (!run_groups_side_by_side(results)) {
+            fprintf(stderr, "can't start a process for every group\n");
+            return 2;
+        }
+    }
+    // named groups run one after the other in this process, which is easier to debug
+    for (int i = 1; i < argc; ++i) {
+        const test_group_t *group =
+            std::find_if(std::begin(GROUPS), std::end(GROUPS), [&](const test_group_t &g) { return std::strcmp(g.name, argv[i]) == 0; });
+        if (group == std::end(GROUPS)) {
+            fprintf(stderr, "there is no test group %s, only", argv[i]);
+            for (const test_group_t &g : GROUPS) fprintf(stderr, " %s", g.name);
+            fprintf(stderr, "\n");
+            return 2;
+        }
+        run_group(*group, &results[group - std::begin(GROUPS)]);
+    }
+
+    int checks = 0, failures = 0;
+    for (size_t g = 0; g < GROUP_COUNT; ++g) {
+        checks += results[g].checks;
+        failures += results[g].failures;
+    }
+    printf("%d checks, %d failed\n", checks, failures);
+    return failures == 0 ? 0 : 1;
 }

@@ -8,10 +8,15 @@
 #include "rasterizer/openrast_rasterizer.hpp"
 #include "rasterizer/math/mat4.h"
 #include "obj_parser/obj_parser.h"
+#include "gltf/gltf.hpp"
 #include "render/camera.hpp"
+#include "render/environment.hpp"
 #include "render/mesh.hpp"
+#include "render/panorama.hpp"
 #include "render/renderer.hpp"
 #include "render/shadow_map.hpp"
+#include "render/sky.hpp"
+#include "render/soft_shadows.hpp"
 #include "log.h"
 #if OPENRAST_HAVE_GTK
 #include <gtk/gtk.h>
@@ -20,6 +25,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <string>
 #include <vector>
@@ -30,6 +36,44 @@ using namespace openrast;
 // half the side of the -floor square, the model fits into a sphere with radius 1
 constexpr float FLOOR_HALF_SIZE = 3.0f;
 constexpr vec3f_t FLOOR_COLOR = {0.72f, 0.72f, 0.72f};
+
+constexpr float MIN_EXPOSURE = 0.001f, MAX_EXPOSURE = 1000.0f;
+// pbr shading with lights: this much of the environment and a light are together about as bright as the environment alone,
+// and shadows are dark enough to see
+constexpr float ENVIRONMENT_BESIDE_LIGHTS = 0.5f;
+
+constexpr float RADIANS_TO_DEGREES = 57.2957795f;
+// where the sun of the sky is, in degrees: to the right behind the camera at the start, and not lower than at night
+constexpr float SUN_SIDE = 165.0f, SUN_MIN_HEIGHT = -18.0f, SUN_MAX_HEIGHT = 90.0f;
+// how much a blurred background is blurred, in radians: 3 degrees
+constexpr float BACKGROUND_BLUR = 0.052f;
+// how high above the ground a panorama was taken, in world units. the model has a radius of 1, so most panoramas show the
+// ground around something about 1 m big
+constexpr float PANORAMA_EYE = 3.0f;
+
+// where the light from all around comes from in pbr shading
+enum environment_kind_t : uint8_t { ENVIRONMENT_STUDIO, ENVIRONMENT_SKY, ENVIRONMENT_FILE, ENVIRONMENT_KIND_COUNT };
+// how it looks behind the model
+enum background_t : uint8_t { BACKGROUND_OFF, BACKGROUND_SHARP, BACKGROUND_BLURRED, BACKGROUND_COUNT };
+
+/**
+ * @brief what soft shadows depend on, besides the model
+ */
+struct soft_scene_t {
+    uint32_t directions = 0;  // 0 = there is no scene
+    uint32_t bounces = 0;
+    uint32_t environment = 0; // application_t::environment_number
+    float turn = 0.0f;        // of the environment
+    bool ground = false;
+    bool shadows = false;     // of the first light
+    bool sun = false;         // the environment has one, that is the first light then
+    lighting_preset_t lights = LIGHTING_NONE;
+
+    bool operator==(const soft_scene_t &other) const {
+        return directions == other.directions && bounces == other.bounces && environment == other.environment && turn == other.turn &&
+               ground == other.ground && shadows == other.shadows && sun == other.sun && lights == other.lights;
+    }
+};
 
 struct application_t {
     openrast::FB2 *frame_buffer_ = nullptr;
@@ -44,22 +88,43 @@ struct application_t {
     bool use_gtk_ = false;
     bool write_ppm = false;
     char ppm_file_name[256];
+    const char *png_file_path = nullptr; // -png, points into argv
     bool use_depth_buffer = false;
     uint64_t width = WIDTH;
     uint64_t height = HEIGHT;
 
-    const char *obj_file_path = nullptr;
+    const char *model_path = nullptr; // -model (or -obj), points into argv
     mesh_t mesh{};
     bool has_model = false;
     mat4f_t model_matrix = mat4f_identity();
     camera_t camera{};
     camera_t home_camera{}; // what R in the window resets to
-    render_settings_t settings{};
-    lighting_preset_t lights = LIGHTING_CAMERA; // settings.lighting is this preset
+    render_settings_t settings{}; // rasterize_frame() fills in the lights, the shadows and the environment
+    lighting_preset_t lights = LIGHTING_CAMERA;   // of flat and smooth shading
+    lighting_preset_t pbr_lights = LIGHTING_NONE; // of pbr shading, on top of the light of the environment
+    environment_kind_t environment_kind = ENVIRONMENT_STUDIO; // -env
+    const char *environment_path = nullptr; // the file of -env, points into argv
+    float sun_height = 35.0f;               // -sun, in degrees
+    background_t background = BACKGROUND_OFF;
+    // load_environment() makes these, they are empty for the studio, which is built in
+    environment_t environment;     // without the sun
+    hdr_image_t panorama;          // the picture of it
+    hdr_image_t blurred_panorama;  // empty until it is needed
+    bool has_sun = false;          // the sky has one, and some panoramas do
+    directional_light_t sun;       // before the environment gets turned. its disc is 0 when panorama shows it already
+    float metallic = -1.0f;        // -metallic and -roughness of all materials, below 0: what they say
+    float roughness = -1.0f;
+    uint32_t environment_number = 0; // of the environment load_environment() made last
     bool shadows = false;    // -shadows: the first light casts shadows
     bool show_floor = false; // -floor: a floor under the model
     shadow_map_t shadow_map;
     mesh_t floor_mesh;
+    bool soft = true;        // -softshadows: those in the light of the environment
+    uint32_t soft_directions = SOFT_SHADOWS_DIRECTIONS;
+    uint32_t bounces = SOFT_SHADOWS_BOUNCES; // -bounces: how often light goes on from surface to surface
+    uint32_t soft_per_frame = UINT32_MAX;    // see render_soft_shadows(). the window spreads the work over frames
+    soft_shadows_t soft_shadows, next_soft_shadows; // the frames use the first until the next are done
+    soft_scene_t soft_scene, next_soft_scene;       // and what they are for
     unsigned threads = 0; // 0 = one per cpu core
     std::unique_ptr<renderer_t> renderer;
 
@@ -117,6 +182,57 @@ inline uint32_t shadow_map_size(const application_t *state) {
 }
 
 /**
+ * @brief whether the sun of the environment lights the model
+ */
+inline bool sun_shines(const application_t *state) {
+    return state->settings.shade == SHADE_PBR && state->has_sun;
+}
+
+/**
+ * @brief the lights of the shading mode that is on, without the sun of the environment. pbr shading has the light of the
+ *        environment and gets along without any, but only a light casts shadows
+ */
+inline lighting_preset_t current_lights(const application_t *state) {
+    if (state->settings.shade != SHADE_PBR) return state->lights;
+    return state->pbr_lights == LIGHTING_NONE && state->shadows && !sun_shines(state) ? LIGHTING_SUN : state->pbr_lights;
+}
+
+inline const char *environment_name(const application_t *state) {
+    switch (state->environment_kind) {
+        case ENVIRONMENT_SKY: return "sky";
+        case ENVIRONMENT_FILE: return "panorama";
+        default: return "studio";
+    }
+}
+
+/**
+ * @brief current_lights() in words, with the sun of the environment
+ */
+inline std::string current_lights_name(const application_t *state) {
+    const lighting_preset_t lights = current_lights(state);
+    if (!sun_shines(state)) return lighting_preset_name(lights);
+    std::string name = environment_name(state);
+    if (lights != LIGHTING_NONE) name.append(" + ").append(lighting_preset_name(lights));
+    return name;
+}
+
+inline const char *background_name(const background_t background) {
+    switch (background) {
+        case BACKGROUND_SHARP: return "sharp";
+        case BACKGROUND_BLURRED: return "blurred";
+        default: return "off";
+    }
+}
+
+inline bool background_visible(const application_t *state) {
+    return state->settings.shade == SHADE_PBR && state->background != BACKGROUND_OFF;
+}
+
+inline bool soft_shadows_visible(const application_t *state) {
+    return state->settings.shade == SHADE_PBR && state->soft;
+}
+
+/**
  * @brief a square floor at height y, side 2 * half, facing up
  */
 inline mesh_t make_floor(const float y, const float half, const vec3f_t color) {
@@ -133,29 +249,135 @@ inline mesh_t make_floor(const float y, const float half, const vec3f_t color) {
 }
 
 /**
- * @brief parses state->obj_file_path, builds the render mesh and points the camera at it
- * @note must happen before gtk starts, gtk sets the locale and strtof would break on "1.5" with e.g. de_DE
+ * @brief -metallic and -roughness take the place of what a material says. its maps still vary it
+ */
+inline void override_surface(const application_t *state, surface_t *surface) {
+    if (state->metallic >= 0.0f) surface->metallic = state->metallic;
+    if (state->roughness >= 0.0f) surface->roughness = state->roughness;
+}
+
+/**
+ * @brief makes the light from all around of state->environment_kind: computes the sky or reads the file
+ * @return false when the file can't be read
+ */
+inline bool load_environment(application_t *state) {
+    const auto start = std::chrono::steady_clock::now();
+    ++state->environment_number;
+    if (state->environment_kind == ENVIRONMENT_SKY) {
+        const float up = state->sun_height / RADIANS_TO_DEGREES, side = SUN_SIDE / RADIANS_TO_DEGREES;
+        sky_t sky = sky_build({std::cos(up) * std::sin(side), std::sin(up), -std::cos(up) * std::cos(side)});
+        state->panorama = std::move(sky.panorama);
+        state->has_sun = true;
+        state->sun = sky.sun;
+        // nothing in the sky needs more texels, and with 512 moving the sun takes twice as long
+        state->environment = environment_from_panorama(state->panorama, 256);
+        log_info("environment   " ANSI_BOLD "sky" ANSI_RESET ANSI_GRAY " · sun " ANSI_RESET ANSI_BOLD "%.1f°" ANSI_RESET ANSI_GRAY " high · computed in %.0f ms" ANSI_RESET,
+                 state->sun_height, elapsed_ms(start));
+    } else if (state->environment_kind == ENVIRONMENT_FILE) {
+        hdr_image_t panorama;
+        std::string error;
+        if (!hdr_load(state->environment_path, &panorama, &error)) {
+            log_error("%s: %s", state->environment_path, error.c_str());
+            return false;
+        }
+        // the picture keeps its sun, only the light from all around has to do without it
+        state->panorama = panorama;
+        state->has_sun = panorama_take_sun(&panorama, &state->sun);
+        state->sun.disc = 0.0f;
+        state->environment = environment_from_panorama(panorama);
+        char sun[64] = "";
+        if (state->has_sun) snprintf(sun, sizeof(sun), " · sun " ANSI_RESET ANSI_BOLD "%.1f°" ANSI_RESET ANSI_GRAY " high", std::asin(state->sun.direction.y) * RADIANS_TO_DEGREES);
+        log_info("environment   " ANSI_BOLD "%s" ANSI_RESET ANSI_GRAY " · %u × %u%s · loaded in %.0f ms" ANSI_RESET, state->environment_path, panorama.width, panorama.height, sun,
+                 elapsed_ms(start));
+    } else {
+        state->environment = {};
+        state->panorama = {};
+        state->has_sun = false;
+        log_info("environment   " ANSI_BOLD "studio" ANSI_RESET);
+    }
+    state->blurred_panorama = {};
+    return true;
+}
+
+/**
+ * @brief the panorama to show behind the model, sharp or blurred. it is made when it is needed for the first time
+ */
+inline const hdr_image_t *background_panorama(application_t *state) {
+    if (state->panorama.pixels.empty()) state->panorama = panorama_build(environment_studio_radiance);
+    if (state->background != BACKGROUND_BLURRED) return &state->panorama;
+    if (state->blurred_panorama.pixels.empty()) {
+        if (state->has_sun && state->sun.disc > 0.0f) {
+            hdr_image_t panorama = state->panorama;
+            panorama_add_disc(&panorama, state->sun);
+            state->blurred_panorama = panorama_blur(panorama, BACKGROUND_BLUR);
+        } else {
+            state->blurred_panorama = panorama_blur(state->panorama, BACKGROUND_BLUR);
+        }
+    }
+    return &state->blurred_panorama;
+}
+
+/**
+ * @brief the lights to draw a frame with
+ * @param environment_brightness the sun belongs to the environment, so it counts for it too
+ */
+inline lighting_t frame_lights(const application_t *state, const float environment_brightness) {
+    lighting_t lighting = lighting_preset(current_lights(state));
+    if (!sun_shines(state)) return lighting;
+
+    // the sun comes first, the first light casts the shadows
+    const int others = std::min(lighting.count, MAX_LIGHTS - 1);
+    std::copy_backward(lighting.lights, lighting.lights + others, lighting.lights + others + 1);
+    lighting.count = others + 1;
+    directional_light_t &sun = lighting.lights[0];
+    sun = state->sun;
+    const mat4f_t turn = mat4f_rotate_y(state->settings.environment_turn);
+    const vec4f_t direction = mat4f_mul_vec4f(&turn, {sun.direction.x, sun.direction.y, sun.direction.z, 0.0f});
+    sun.direction = {direction.x, direction.y, direction.z};
+    sun.diffuse = {sun.diffuse.x * environment_brightness, sun.diffuse.y * environment_brightness, sun.diffuse.z * environment_brightness};
+    // a blurred panorama has the blurred sun in it already
+    if (state->background == BACKGROUND_BLURRED) sun.disc = 0.0f;
+    return lighting;
+}
+
+/**
+ * @brief reads state->model_path (obj, or glTF 2.0 when it ends in .gltf or .glb), builds the render mesh and points
+ *        the camera at it
  */
 inline bool load_model(application_t *state) {
     const auto start = std::chrono::steady_clock::now();
+    const bool gltf = is_gltf_path(state->model_path);
 
     obj_model model{};
-    if (!obj_load(state->obj_file_path, &model)) {
+    material_library_t library;
+    std::vector<std::string> warnings;
+    double materials_ms = -1.0; // a glTF file brings its materials along, they take part of the parse time
+    if (gltf) {
+        std::string error;
+        if (!gltf_load(state->model_path, &model, &library, &warnings, &error)) {
+            log_error("%s: %s", state->model_path, error.c_str());
+            obj_free(&model);
+            return false;
+        }
+    } else if (!obj_load(state->model_path, &model)) {
         log_error("%s", model.error);
         obj_free(&model);
         return false;
     }
     const double parse_ms = elapsed_ms(start);
 
-    const auto materials_start = std::chrono::steady_clock::now();
-    material_library_t library;
-    std::vector<std::string> warnings;
-    if (!materials_load(state->obj_file_path, &model, &library, &warnings)) {
-        obj_free(&model);
-        log_error("out of memory while loading the materials");
-        return false;
+    if (!gltf) {
+        const auto materials_start = std::chrono::steady_clock::now();
+        if (!materials_load(state->model_path, &model, &library, &warnings)) {
+            obj_free(&model);
+            log_error("out of memory while loading the materials");
+            return false;
+        }
+        materials_ms = elapsed_ms(materials_start);
     }
-    const double materials_ms = elapsed_ms(materials_start);
+
+    for (material_t &material : library.materials) override_surface(state, &material.surface);
+    override_surface(state, &library.default_surface);
 
     const auto build_start = std::chrono::steady_clock::now();
     const bool built = mesh_build(&model, &library, MESH_DEFAULT_CREASE_ANGLE, &state->mesh);
@@ -183,7 +405,7 @@ inline bool load_model(application_t *state) {
     state->home_camera = state->camera;
 
     const mesh_t &mesh = state->mesh;
-    log_info("model         " ANSI_BOLD "%s" ANSI_RESET, state->obj_file_path);
+    log_info("model         " ANSI_BOLD "%s" ANSI_RESET, state->model_path);
     log_info("              " ANSI_BOLD "%zu" ANSI_RESET ANSI_GRAY " vertices · " ANSI_RESET
              ANSI_BOLD "%zu" ANSI_RESET ANSI_GRAY " faces · " ANSI_RESET
              ANSI_BOLD "%zu" ANSI_RESET ANSI_GRAY " triangles" ANSI_RESET,
@@ -196,13 +418,20 @@ inline bool load_model(application_t *state) {
              parse_ms, build_ms);
 
     if (material_count > 0) {
+        char loaded[48] = "loaded with the model";
+        if (materials_ms >= 0.0) std::snprintf(loaded, sizeof(loaded), "loaded in %.0f ms", materials_ms);
         log_info("              " ANSI_BOLD "%zu" ANSI_RESET ANSI_GRAY " materials · " ANSI_RESET ANSI_BOLD "%zu" ANSI_RESET
-                 ANSI_GRAY " textures%s · loaded in %.0f ms" ANSI_RESET,
-                 material_count, library.images.size(), mesh.textured() ? "" : " (none used)", materials_ms);
+                 ANSI_GRAY " textures%s · %s" ANSI_RESET,
+                 material_count, library.images.size(), mesh.textured() ? "" : " (none used)", loaded);
+        // the images of cutout materials
+        std::vector<bool> cutout(library.images.size(), false);
+        for (const material_t &m : library.materials) {
+            if (m.image >= 0 && static_cast<size_t>(m.image) < cutout.size() && m.alpha_cutoff > 0.0f) cutout[static_cast<size_t>(m.image)] = true;
+        }
         for (size_t i = 0; i < library.images.size(); ++i) {
-            log_info("              " ANSI_GRAY "texture " ANSI_RESET "%s" ANSI_GRAY " · %u × %u · %d mip levels" ANSI_RESET,
+            log_info("              " ANSI_GRAY "texture " ANSI_RESET "%s" ANSI_GRAY " · %u × %u · %d mip levels%s" ANSI_RESET,
                      library.image_paths[i].c_str(), library.images[i].width, library.images[i].height,
-                     mesh.textured() ? mesh.textures[i + 1].levels : 0);
+                     mesh.textured() ? mesh.textures[i + 1].levels : 0, cutout[i] ? " · cutout" : "");
         }
     }
     for (const std::string &warning : warnings) log_warn("%s", warning.c_str());
@@ -237,11 +466,57 @@ inline void draw_triangles(openrast::FB2 *fb) {
 }
 
 /**
+ * @brief hands settings the soft shadows, and brings them up to date. until that is done the old ones stay
+ * @param settings everything else is there already, the shadow map too
+ */
+inline void update_soft_shadows(application_t *state, render_settings_t *settings) {
+    if (!soft_shadows_visible(state)) return;
+    soft_scene_t scene;
+    scene.directions = state->soft_directions;
+    scene.bounces = state->bounces;
+    scene.environment = state->environment_number;
+    scene.turn = settings->environment_turn;
+    scene.ground = state->show_floor;
+    scene.shadows = settings->shadows != nullptr;
+    scene.sun = sun_shines(state);
+    scene.lights = current_lights(state);
+
+    const auto start = std::chrono::steady_clock::now();
+    if (state->next_soft_scene.directions == 0 && !(scene == state->soft_scene)) {
+        const placed_mesh_t mesh = {&state->mesh, state->model_matrix};
+        soft_shadows_aim(&state->next_soft_shadows, &mesh, 1, scene.ground ? state->floor_mesh.positions[0].y : -INFINITY, *settings, scene.directions, scene.bounces);
+        state->next_soft_scene = scene;
+    }
+    if (state->next_soft_scene.directions != 0) {
+        const bool done = state->renderer->render_soft_shadows(&state->next_soft_shadows, state->soft_per_frame);
+        const double ms = elapsed_ms(start);
+        if (done) {
+            std::swap(state->soft_shadows, state->next_soft_shadows);
+            state->soft_scene = state->next_soft_scene;
+            state->next_soft_scene = {};
+        }
+        if (state->soft_per_frame == UINT32_MAX) {
+            log_info("soft shadows  " ANSI_BOLD "%u" ANSI_RESET ANSI_GRAY " directions · " ANSI_RESET ANSI_BOLD "%u" ANSI_RESET ANSI_GRAY " bounces of light · computed in %.0f ms" ANSI_RESET,
+                     scene.directions, scene.bounces, ms);
+        } else {
+            // as much as fits into every frame without anyone noticing, but something for every thread
+            const uint32_t threads = state->renderer->threads();
+            if (ms > 10.0) state->soft_per_frame = std::max(state->soft_per_frame - std::min(threads, state->soft_per_frame), threads);
+            if (ms < 5.0 && !done) state->soft_per_frame += threads;
+        }
+    }
+    settings->soft_shadows = &state->soft_shadows;
+}
+
+/**
  * @brief clears the buffers and draws one frame, the loaded model or the demo triangles
  */
 inline void rasterize_frame(application_t *state) {
     if (state->has_model) {
         render_settings_t settings = state->settings;
+        settings.environment = state->environment.empty() ? nullptr : &state->environment;
+        if (current_lights(state) != LIGHTING_NONE) settings.environment_brightness = ENVIRONMENT_BESIDE_LIGHTS;
+        settings.lighting = frame_lights(state, settings.environment_brightness);
         settings.shadows = nullptr;
         // the model fits into a sphere with radius 1 around the origin, everything that casts shadows. aimed every
         // frame, the light may follow the camera
@@ -249,12 +524,21 @@ inline void rasterize_frame(application_t *state) {
             state->renderer->render_shadow_map(&state->shadow_map, &state->mesh, &state->model_matrix);
             settings.shadows = &state->shadow_map;
         }
+        update_soft_shadows(state, &settings);
 
         // the renderer clears its tiles itself, every thread its own
-        const color_t background = BLACK;
+        const color_t clear_color = BLACK;
         state->renderer->render_mesh(state->frame_buffer_, state->depth_buffer, &state->mesh, &state->model_matrix,
-                                     &state->camera, &settings, &background);
-        if (state->show_floor) {
+                                     &state->camera, &settings, &clear_color);
+        if (background_visible(state)) {
+            // the model stands on the ground of the panorama then, no other floor is needed
+            ground_t ground;
+            ground.height = state->floor_mesh.positions[0].y;
+            // the other two look the same from everywhere on their ground
+            if (state->environment_kind == ENVIRONMENT_FILE) ground.eye = PANORAMA_EYE;
+            state->renderer->render_background(state->frame_buffer_, state->depth_buffer, background_panorama(state), &state->camera, &settings,
+                                               state->show_floor ? &ground : nullptr);
+        } else if (state->show_floor) {
             const mat4f_t identity = mat4f_identity();
             state->renderer->render_mesh(state->frame_buffer_, state->depth_buffer, &state->floor_mesh, &identity,
                                          &state->camera, &settings, nullptr);
@@ -292,13 +576,14 @@ inline void run_benchmark(application_t *state) {
 
     log_bench(ANSI_BOLD "%u" ANSI_RESET " frames" ANSI_GRAY " (+%u warmup) · " ANSI_RESET
               ANSI_BOLD "%lu × %lu" ANSI_RESET ANSI_GRAY " · " ANSI_RESET "%s" ANSI_GRAY " shading · culling " ANSI_RESET "%s"
-              ANSI_GRAY " · msaa " ANSI_RESET "%s" ANSI_GRAY " · lights " ANSI_RESET "%s" ANSI_GRAY " · shadows " ANSI_RESET "%s%s"
+              ANSI_GRAY " · msaa " ANSI_RESET "%s" ANSI_GRAY " · lights " ANSI_RESET "%s" ANSI_GRAY " · shadows " ANSI_RESET "%s%s%s%s"
               ANSI_GRAY " · " ANSI_RESET ANSI_BOLD "%u" ANSI_RESET ANSI_GRAY " threads · " ANSI_RESET
               ANSI_BOLD "%zu" ANSI_RESET ANSI_GRAY " triangles per frame" ANSI_RESET,
               frames, warmup_frames, state->width, state->height,
-              shade_mode_name(state->settings.shade), state->settings.cull_backfaces ? "on" : "off",
-              state->settings.msaa == 4 ? "4x" : "off", lighting_preset_name(state->lights), state->shadows ? "on" : "off",
-              state->show_floor ? ANSI_GRAY " · floor" ANSI_RESET : "",
+              shade_mode_name(state->settings.shade), culling_name(state->settings.culling),
+              state->settings.msaa == 4 ? "4x" : "off", current_lights_name(state).c_str(), state->shadows ? "on" : "off",
+              soft_shadows_visible(state) ? ANSI_GRAY " · soft shadows" ANSI_RESET : "",
+              state->show_floor ? ANSI_GRAY " · floor" ANSI_RESET : "", background_visible(state) ? ANSI_GRAY " · background" ANSI_RESET : "",
               state->renderer ? state->renderer->threads() : 1u, frame_triangle_count(state));
 
     for (uint32_t i = 0; i < warmup_frames; ++i) rasterize_frame(state);

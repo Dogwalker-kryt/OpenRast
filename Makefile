@@ -27,7 +27,7 @@ GENERATOR  ?= $(if $(shell command -v ninja 2>/dev/null),Ninja,Unix Makefiles)
 
 BIN        := $(BUILD_DIR)/openrast
 GEN_MODELS := scripts/gen_test_models.py
-ALL_MODELS := $(addprefix $(MODELS_DIR)/,torus.obj cube.obj knot_100k.obj knot_400k.obj textured_torus.obj checker_plane.obj bumpy_torus.obj)
+ALL_MODELS := $(addprefix $(MODELS_DIR)/,torus.obj cube.obj knot_100k.obj knot_400k.obj textured_torus.obj checker_plane.obj bumpy_torus.obj lattice_torus.obj material_spheres.obj room.obj)
 
 # the version in project() of CMakeLists.txt
 VERSION   ?= $(shell sed -n 's/^ *VERSION \([0-9.]*\)$$/\1/p' CMakeLists.txt)
@@ -39,8 +39,11 @@ MODEL  ?= $(MODELS_DIR)/knot_100k.obj
 FRAMES ?= 200
 SIZE_ARGS = $(if $(W),-w $(W)) $(if $(H),-h $(H))
 
-# float-cast-overflow is not part of gcc's undefined, nan or huge floats converted to integers are undefined too
-ASAN_FLAGS := -fsanitize=address,undefined,float-cast-overflow -fno-omit-frame-pointer -g
+# float-cast-overflow is not part of gcc's undefined, nan or huge floats converted to integers are undefined too.
+# -g1 has the line numbers the sanitizers' backtraces need, and no local variables: with -g, tracking them through
+# the big pixel loops makes gcc take three times as long. -O1 (below) more than halves the rest of the time, and
+# optimizes less of the undefined behavior away before the checks see it
+ASAN_FLAGS := -fsanitize=address,undefined,float-cast-overflow -fno-omit-frame-pointer -g1
 
 .PHONY: all build clean rebuild gtk bench test asan fuzz compare docs media release models help
 
@@ -66,21 +69,20 @@ $(MODELS_DIR)/%.obj:
 models: $(ALL_MODELS)
 
 gtk: build $(MODEL)
-	$(BIN) -gtk -obj $(MODEL) -z $(SIZE_ARGS) $(ARGS)
+	$(BIN) -gtk -model $(MODEL) -z $(SIZE_ARGS) $(ARGS)
 
 bench: build $(MODEL)
-	$(BIN) -obj $(MODEL) -z -bench $(FRAMES) $(SIZE_ARGS) $(ARGS)
+	$(BIN) -model $(MODEL) -z -bench $(FRAMES) $(SIZE_ARGS) $(ARGS)
 
 test: build
-	$(BUILD_DIR)/openrast_tests
+	$(BUILD_DIR)/openrast_tests $(ARGS)
 
-$(ASAN_DIR)/CMakeCache.txt:
-	cmake -S . -B $(ASAN_DIR) -G "$(GENERATOR)" \
+# configures every time, so a build-asan/ from before gets the current flags too
+asan:
+	cmake -S . -B $(ASAN_DIR) -G "$(GENERATOR)" -DOPENRAST_OPTIMIZATION=-O1 \
 		-DCMAKE_C_FLAGS="$(ASAN_FLAGS)" \
 		-DCMAKE_CXX_FLAGS="$(ASAN_FLAGS)" \
 		-DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
-
-asan: $(ASAN_DIR)/CMakeCache.txt
 	cmake --build $(ASAN_DIR)
 
 # the corpus grows in build-fuzz/corpus-FUZZER and is kept between runs, crashes land in build-fuzz/.
@@ -91,7 +93,8 @@ fuzz:
 	python3 tests/fuzz/make_seeds.py $(FUZZ_DIR)/seeds
 	mkdir -p $(FUZZ_DIR)/corpus-$(FUZZER)
 	$(FUZZ_DIR)/fuzz_$(FUZZER) $(FUZZ_DIR)/corpus-$(FUZZER) $(FUZZ_DIR)/seeds/$(FUZZER) \
-		-max_total_time=$(FUZZ_TIME) -rss_limit_mb=3000 -timeout=20 -artifact_prefix=$(FUZZ_DIR)/ $(ARGS)
+		-max_total_time=$(FUZZ_TIME) -rss_limit_mb=3000 -timeout=20 -artifact_prefix=$(FUZZ_DIR)/ \
+		$(if $(wildcard tests/fuzz/$(FUZZER).dict),-dict=tests/fuzz/$(FUZZER).dict) $(ARGS)
 
 # results in build-compare/results.txt (raw) and results.md, see bench/RESULTS.md. QUICK=1 runs a short subset
 compare:

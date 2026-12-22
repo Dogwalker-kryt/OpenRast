@@ -4,7 +4,10 @@
  */
 
 #include "texture.hpp"
+#include <immintrin.h>
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
 
 namespace openrast {
 
@@ -20,17 +23,35 @@ uint32_t average4(const uint32_t a, const uint32_t b, const uint32_t c, const ui
 }
 
 /**
+ * @brief average4() of 4 blocks of 2 x 2 texels, 8 in the upper row and 8 below them, as 16 bits per channel
+ */
+__m256i average_blocks(const __m256i upper, const __m256i lower) {
+    const __m256i zero = _mm256_setzero_si256();
+    // the texels 0, 1, 4 and 5, and the texels 2, 3, 6 and 7
+    const __m256i first = _mm256_add_epi16(_mm256_unpacklo_epi8(upper, zero), _mm256_unpacklo_epi8(lower, zero));
+    const __m256i second = _mm256_add_epi16(_mm256_unpackhi_epi8(upper, zero), _mm256_unpackhi_epi8(lower, zero));
+    const __m256i sum = _mm256_add_epi16(_mm256_unpacklo_epi64(first, second), _mm256_unpackhi_epi64(first, second));
+    return _mm256_srli_epi16(_mm256_add_epi16(sum, _mm256_set1_epi16(2)), 2);
+}
+
+/**
  * @brief 2 x 2 texels into 1, for even sizes (a size of 1 stays 1, the clamp repeats the texel)
  */
 void downsample_even(const uint32_t *src, const uint32_t sw, const uint32_t sh, uint32_t *dst, const uint32_t dw, const uint32_t dh) {
     for (uint32_t y = 0; y < dh; ++y) {
-        const uint32_t y0 = std::min(y * 2, sh - 1);
-        const uint32_t y1 = std::min(y * 2 + 1, sh - 1);
-        for (uint32_t x = 0; x < dw; ++x) {
+        const uint32_t *upper = src + static_cast<size_t>(std::min(y * 2, sh - 1)) * sw;
+        const uint32_t *lower = src + static_cast<size_t>(std::min(y * 2 + 1, sh - 1)) * sw;
+        uint32_t *out = dst + static_cast<size_t>(y) * dw;
+        uint32_t x = 0;
+        for (; x + 8 <= dw; x += 8) {
+            const auto load = [x](const uint32_t *row, const uint32_t i) { return _mm256_loadu_si256(reinterpret_cast<const __m256i *>(row + x * 2 + i)); };
+            const __m256i packed = _mm256_packus_epi16(average_blocks(load(upper, 0), load(lower, 0)), average_blocks(load(upper, 8), load(lower, 8)));
+            _mm256_storeu_si256(reinterpret_cast<__m256i *>(out + x), _mm256_permute4x64_epi64(packed, _MM_SHUFFLE(3, 1, 2, 0)));
+        }
+        for (; x < dw; ++x) {
             const uint32_t x0 = std::min(x * 2, sw - 1);
             const uint32_t x1 = std::min(x * 2 + 1, sw - 1);
-            dst[static_cast<size_t>(y) * dw + x] = average4(src[static_cast<size_t>(y0) * sw + x0], src[static_cast<size_t>(y0) * sw + x1],
-                                                            src[static_cast<size_t>(y1) * sw + x0], src[static_cast<size_t>(y1) * sw + x1]);
+            out[x] = average4(upper[x0], upper[x1], lower[x0], lower[x1]);
         }
     }
 }
@@ -76,18 +97,17 @@ void downsample_box(const uint32_t *src, const uint32_t sw, const uint32_t sh, u
         const box_taps_t &ty = ys[y];
         for (uint32_t x = 0; x < dw; ++x) {
             const box_taps_t &tx = xs[x];
-            float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            __m128 sum = _mm_setzero_ps(); // of every channel
             for (int j = 0; j < ty.count; ++j) {
                 const uint32_t *row = src + static_cast<size_t>(ty.first + j) * sw + tx.first;
                 for (int i = 0; i < tx.count; ++i) {
-                    const float weight = ty.weight[j] * tx.weight[i];
-                    for (int c = 0; c < 4; ++c) sum[c] += weight * static_cast<float>((row[i] >> (c * 8)) & 0xFF);
+                    const __m128 texel = _mm_cvtepi32_ps(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(static_cast<int>(row[i]))));
+                    sum = _mm_fmadd_ps(_mm_set1_ps(ty.weight[j] * tx.weight[i]), texel, sum);
                 }
             }
-
-            uint32_t out = 0;
-            for (int c = 0; c < 4; ++c) out |= std::min(static_cast<uint32_t>(sum[c] + 0.5f), 255u) << (c * 8);
-            dst[static_cast<size_t>(y) * dw + x] = out;
+            // rounded, to bytes, at most 255
+            const __m128i words = _mm_packus_epi32(_mm_cvttps_epi32(_mm_add_ps(sum, _mm_set1_ps(0.5f))), _mm_setzero_si128());
+            dst[static_cast<size_t>(y) * dw + x] = static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_packus_epi16(words, words)));
         }
     }
 }
@@ -118,8 +138,9 @@ texture_t texture_build(const image_t &image) {
         h = std::max(1u, h / 2);
     }
 
+    texture.texels.reserve(total);
+    texture.texels.assign(image.pixels.begin(), image.pixels.end());
     texture.texels.resize(total);
-    std::copy(image.pixels.begin(), image.pixels.end(), texture.texels.begin());
 
     for (int level = 1; level < texture.levels; ++level) {
         const uint32_t *src = &texture.texels[static_cast<size_t>(texture.level_offset[level - 1])];
@@ -138,6 +159,61 @@ texture_t texture_build(const image_t &image) {
     }
 
     return texture;
+}
+
+void texture_keep_coverage(texture_t *texture) {
+    // a texel is solid where its alpha (a whole number) reaches k. the same float product as the shaders compare with
+    const double cutoff = static_cast<double>(texture->alpha_cutoff * 255.0f);
+    if (!(cutoff > 0.0) || cutoff > 255.0 || texture->levels < 2) return;
+    const int k = static_cast<int>(std::ceil(cutoff));
+
+    const auto level_texels = [texture](const int level) {
+        return static_cast<size_t>(texture->level_width[level]) * static_cast<size_t>(texture->level_height[level]);
+    };
+    const uint32_t *level0 = texture->texels.data();
+    size_t solid = 0;
+    for (size_t i = 0; i < level_texels(0); ++i) solid += (level0[i] >> 24) >= static_cast<uint32_t>(k);
+    const double coverage = static_cast<double>(solid) / static_cast<double>(level_texels(0));
+
+    for (int level = 1; level < texture->levels; ++level) {
+        uint32_t *texels = &texture->texels[static_cast<size_t>(texture->level_offset[level])];
+        const size_t n = level_texels(level);
+        // at_least[t]: the texels with alpha >= t
+        size_t at_least[257] = {};
+        for (size_t i = 0; i < n; ++i) ++at_least[texels[i] >> 24];
+        for (int t = 255; t >= 0; --t) at_least[t] += at_least[t + 1];
+
+        // the threshold t whose texels come closest to the coverage of level 0, the nearest one to k of those
+        const double wanted = coverage * static_cast<double>(n);
+        int best = k;
+        double best_error = std::fabs(static_cast<double>(at_least[k]) - wanted);
+        for (int t = 1; t <= 256; ++t) {
+            const double error = std::fabs(static_cast<double>(at_least[t]) - wanted);
+            if (error < best_error || (error == best_error && std::abs(t - k) < std::abs(best - k))) {
+                best = t;
+                best_error = error;
+            }
+        }
+        if (best == k) continue;
+
+        // alpha times scale, rounded: from best up it comes out at least k, below it less than k. at 256 even an
+        // alpha of 255 has to stay below k
+        const double scale = best == 256 ? (k - 1) / 255.0 : (k - 0.5) / (best - 0.5);
+        for (size_t i = 0; i < n; ++i) {
+            const uint32_t alpha = static_cast<uint32_t>(std::min(std::lround((texels[i] >> 24) * scale), 255L));
+            texels[i] = (texels[i] & 0x00FFFFFFu) | (alpha << 24);
+        }
+    }
+}
+
+float texture_coordinate(const float u, const texture_wrap_t wrap) {
+    if (!std::isfinite(u)) return 0.0f;
+    if (wrap == WRAP_CLAMP) return std::min(std::max(u, 0.0f), 1.0f);
+    if (wrap == WRAP_MIRROR) {
+        const float twice = 2.0f * (u * 0.5f - std::floor(u * 0.5f)); // from 0 to 2, the second half goes back
+        return twice > 1.0f ? 2.0f - twice : twice;
+    }
+    return u - std::floor(u);
 }
 
 texture_t texture_white() {

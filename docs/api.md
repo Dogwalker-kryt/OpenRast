@@ -1,9 +1,10 @@
 # OpenRast API reference
 
-OpenRast renders Wavefront OBJ models on the CPU: one mesh with its materials and textures, a perspective camera,
-clipping, a depth buffer and flat, smooth (per-pixel Blinn-Phong) or normal-visualizing shading with up to 4
-colored lights and shadows, on all cores with AVX2. This reference lists every type and function with its comment. How they work together, from the `.obj` file to
-the finished image, is described in
+OpenRast renders Wavefront OBJ and glTF 2.0 models on the CPU: one mesh with its materials and textures, a perspective
+camera, clipping, a depth buffer and flat, smooth (per-pixel Blinn-Phong), physically based or normal-visualizing shading
+with up to 4 colored lights, shadows and the light that surfaces give each other, in front of a computed sky or a
+panorama, on all cores with AVX2. This reference lists every type and function with its comment. How they work together,
+from the model file to the finished image, is described in
 [docs/architecture.md](https://github.com/Dogwalker-kryt/OpenRast/blob/main/docs/architecture.md); building and
 running the program in the [README](https://github.com/Dogwalker-kryt/OpenRast#readme).
 
@@ -14,31 +15,43 @@ The C++ names are in namespace `openrast`, which the tables and the text here le
 | Task | Look at |
 | --- | --- |
 | Draw a mesh | `renderer_t` and `renderer_t::render_mesh()` in `render/renderer.hpp`, `render_settings_t` |
-| Load a model | `mesh_load_obj()` and `mesh_t` in `render/mesh.hpp`; step by step `obj_load()` in `obj_parser/obj_parser.h`, `materials_load()` in `render/material.hpp`, `mesh_build()` |
+| Load a model | `mesh_load()` and `mesh_t` in `render/mesh.hpp`, for `.obj`, `.gltf` and `.glb`; step by step `obj_load()` in `obj_parser/obj_parser.h` and `materials_load()` in `render/material.hpp`, or `gltf_load()` in `gltf/gltf.hpp`, then `mesh_build()` |
+| Read JSON | `json_parse()` and `json_t` in `gltf/json.hpp` |
 | Place the camera | `camera_t`, `fit_model_matrix()`, `fit_camera_distance()`, `camera_orbit()` in `render/camera.hpp` |
 | Color and depth buffers | `FB2`, `DB`, `create_FB2()`, `write_ppm_FB2()` in `rasterizer/Framebuffer/Framebuffer.hpp` |
 | Rasterize a triangle yourself | `simd::fill_triangle_shaded()` in `rasterizer/simd/triangle_shaded_avx2.hpp` |
 | Lights | `lighting_t`, `directional_light_t`, `lighting_preset()` in `render/lighting.hpp`, `render_settings_t::lighting` |
 | Shadows | `shadow_map_t`, `shadow_map_aim()` in `render/shadow_map.hpp`, `renderer_t::render_shadow_map()` |
+| Soft shadows, light from other surfaces | `soft_shadows_t`, `soft_shadows_aim()` in `render/soft_shadows.hpp`, `renderer_t::render_soft_shadows()` |
+| Physically based shading | `SHADE_PBR`, `render_settings_t::environment`, `render_settings_t::exposure`, `surface_t` in `render/material.hpp`; the shader in `render/pbr.hpp` |
+| Light from all around | `environment_load()`, `environment_from_panorama()`, `environment_build()`, `environment_studio()` in `render/environment.hpp` |
+| A sky with a sun | `sky_build()` and `sky_t` in `render/sky.hpp` |
+| Panoramas | `hdr_load()` in `image/image.hpp`; `panorama_build()`, `panorama_take_sun()`, `panorama_add_disc()`, `panorama_blur()` in `render/panorama.hpp` |
+| Something behind the meshes | `renderer_t::render_background()`, `ground_t` in `render/renderer.hpp` |
+| Metallic and roughness maps | `surface_t::surface_map`, `surface_map_build()`, `metallic_from_specular()` in `render/surface_map.hpp` |
 | Normal maps | `material_t::normal_image`, `normal_map_from_heights()`, `normal_map_from_normals()` in `render/normal_map.hpp`, `mesh_t::tangents`, `render_settings_t::normal_maps` |
+| Hidden sides | `render_settings_t::culling`, `culling_t`, `mesh_t::closed`, `mesh_t::triangle_sides`, `material_t::one_sided` |
+| Cutouts | `material_t::alpha_cutoff`, `texture_t::alpha_cutoff`, `texture_keep_coverage()`, `mesh_t::has_cutouts()`, `alpha8_t` from the samplers in `render/texture_sample.hpp` |
 | Shading | The shaders in `render/shading.hpp` |
-| Textures | `texture_t`, `texture_build()` in `render/texture.hpp`, the samplers in `render/texture_sample.hpp` |
-| Decode images | `image_load()`, `image_decode()` and `image_t` in `image/image.hpp` |
-| Threads | `thread_pool_t` in `render/thread_pool.hpp` |
+| Textures | `texture_t`, `texture_build()` in `render/texture.hpp`, `texture_sample()` and the samplers it is made of in `render/texture_sample.hpp` |
+| Past the edges of a texture, pixel art | `texture_sampler_t`: `texture_t::sampler`, and for each texture of a material `material_t::image_sampler`, `normal_sampler`, `surface_sampler` and `emissive_sampler` |
+| Decode images | `image_load()`, `image_decode()` and `image_t` in `image/image.hpp`; `hdr_decode()` and `hdr_image_t` for `.hdr` files |
+| Write images | `png_write()`, `png_encode()` in `image/image.hpp`; `write_ppm_FB2()` |
+| Threads | `thread_pool_t` in `render/thread_pool.hpp`, `count_cpus()` in `render/cpus.hpp` |
 
-## Rendering a model to a PPM file
+## Rendering a model to a PNG file
 
-This is what the program does for `openrast -obj model.obj -w 1920 -h 1080 -ppm model.ppm`, without the logging.
-`openrast.hpp` includes every header of the library:
+This is what the program does for `openrast -model model.obj -w 1920 -h 1080 -png model.png`, without the logging.
+`openrast.hpp` includes everything that takes:
 
 ```cpp
 #include <openrast.hpp>
 
-bool render_to_ppm(const char *obj_path, const char *ppm_path, std::string *error) {
-    // obj_load(), materials_load() and mesh_build() in one call
+bool render_to_png(const char *model_path, const char *png_path, std::string *error) {
+    // reading the file, its materials and textures, and mesh_build() in one call
     openrast::mesh_t mesh;
     std::vector<std::string> warnings; // textures that could not be loaded, unknown materials, ...
-    if (!openrast::mesh_load_obj(obj_path, &mesh, &warnings, error)) return false;
+    if (!openrast::mesh_load(model_path, &mesh, &warnings, error)) return false;
 
     // the model in a unit sphere at the origin, the camera far enough back to see all of it
     const mat4f_t model_matrix = openrast::fit_model_matrix(&mesh);
@@ -48,12 +61,12 @@ bool render_to_ppm(const char *obj_path, const char *ppm_path, std::string *erro
     openrast::FB2 *fb = openrast::create_FB2(1920, 1080);
     openrast::DB *db = openrast::create_DB(1920, 1080);
     openrast::renderer_t renderer(0);     // one thread per physical core
-    openrast::render_settings_t settings; // smooth shading, trilinear filtering, no culling
+    openrast::render_settings_t settings; // smooth shading, trilinear filtering
     settings.msaa = 4;                    // smooth edges
     const color_t background = openrast::BLACK;
     renderer.render_mesh(fb, db, &mesh, &model_matrix, &camera, &settings, &background);
 
-    const bool written = openrast::write_ppm_FB2(fb, ppm_path);
+    const bool written = openrast::png_write(png_path, fb->buffer, fb->width, fb->height, error);
     openrast::destroy_DB(db);
     openrast::destroy_FB2(fb);
     return written;
@@ -66,9 +79,12 @@ README's "Use as a library" shows all three. Code that includes the headers need
 ways add them. The version is in `openrast_version.h`: `OPENRAST_VERSION_MAJOR`, `OPENRAST_VERSION_MINOR`,
 `OPENRAST_VERSION_PATCH` and `OPENRAST_VERSION_STRING`.
 
-`mesh_load_obj()` does the three steps of loading a model in one call. To change something in between, for example
-the materials or the crease angle, call them yourself: `obj_load()` (on failure `obj_model::error` says why),
-`materials_load()`, `mesh_build()` and `obj_free()`.
+`mesh_load()` does the steps of loading a model in one call and picks the format by the file's extension:
+`.gltf` and `.glb` are glTF 2.0, everything else Wavefront OBJ (`mesh_load_obj()` reads OBJ whatever the name). To
+change something in between, for example the materials or the crease angle, call them yourself: for OBJ `obj_load()`
+(on failure `obj_model::error` says why) and `materials_load()`, for glTF `gltf_load()`, which fills the same
+`obj_model` and `material_library_t` with the triangles of the scene, then `mesh_build()` and `obj_free()`.
+`gltf_parse()` reads a glTF file that is already in memory.
 
 Several meshes go into one image with several `render_mesh()` calls: the first with a clear color, the others with
 `nullptr`. A call for a small mesh costs about as much as with one thread, the other threads only start when there is
@@ -101,16 +117,140 @@ renderer.render_mesh(fb, db, &mesh, &model_matrix, &camera, &settings, &backgrou
 renderer.render_mesh(fb, db, &floor, &floor_matrix, &camera, &settings, nullptr); // receives them too
 ```
 
-Only the light the map was aimed with casts shadows, in flat and smooth shading. The map can be kept between frames
+Only the light the map was aimed with casts shadows, in every shading mode but normals. The map can be kept between frames
 while that light stays in the world and the meshes that cast shadows don't move; aim it again (which empties it) and
 redraw it when they do, or when the light follows the camera and the camera moves. A map with as many texels per side
 as the shorter side of the image has pixels gives sharp shadows when the sphere about fills the view.
+
+## Physically based shading
+
+`SHADE_PBR` lights a mesh from all around, by an `environment_t`. `render_settings_t` starts with one directional light;
+turn it off when the environment is to be the only light:
+
+```cpp
+openrast::render_settings_t settings;
+settings.shade = openrast::SHADE_PBR;
+settings.lighting = openrast::lighting_preset(openrast::LIGHTING_NONE);
+
+openrast::environment_t sky; // the settings point to it: it has to live as long as frames are drawn with it
+std::string error;
+if (openrast::environment_load("sky.hdr", &sky, &error)) settings.environment = &sky; // else a built-in photo studio
+settings.exposure = 1.5f; // all light times this
+renderer.render_mesh(fb, db, &mesh, &model_matrix, &camera, &settings, &background);
+```
+
+Directional lights come on top of the environment. Their `diffuse` is linear light, 1 makes a white surface that faces them
+white; `specular` and the ambient light aren't used. An environment as bright as the built-in one hides a light's shadow, so
+make it darker next to them: the program sets `environment_brightness` to 0.5.
+
+`environment_build()` makes an environment from any function that says how much light comes from a direction, a room with
+one lamp for example:
+
+```cpp
+const openrast::environment_t room = openrast::environment_build([](const vec3f_t direction) -> vec3f_t {
+    const vec3f_t lamp = {0.48f, 0.8f, 0.36f};                                 // where it is, length 1
+    if (vec3f_dot(direction, lamp) > 0.95f) return {12.0f, 11.0f, 9.0f};
+    if (direction.y < -0.3f) return {0.1f, 0.08f, 0.06f};                      // the floor
+    return {0.3f, 0.3f, 0.3f};
+});
+```
+
+What a surface is made of is in `material_t::surface`; both loaders fill it in from the file, and it can be changed or set
+before `mesh_build()`:
+
+```cpp
+openrast::material_t &gold = library.materials[0];
+gold.diffuse = {1.0f, 0.89f, 0.61f}; // the color of a metal is the color it mirrors
+gold.surface.metallic = 1.0f;        // 0: plastic, wood, stone, ...
+gold.surface.roughness = 0.2f;       // 0: polished, 1: dull
+```
+
+Textures for it go into the library like a normal map: `surface_t::surface_map` is an image whose green channel is multiplied
+with the roughness, its blue one with how metallic it is, and its red one says how much light from all around gets there;
+`surface_map_build()` puts one together from separate images. `surface_t::emissive_map` is a color, times `emissive`. In the
+built mesh the surfaces are in `mesh_t::surfaces`, and can still be changed between frames.
+
+## Soft shadows and bounced light
+
+An environment lights every place as if nothing else was there. `soft_shadows_t` knows how much of that light gets to the
+places of a scene, and how much the surfaces there give each other instead. It is computed for a list of meshes with their
+matrices, and then holds for every camera, until a mesh or the light moves:
+
+```cpp
+const openrast::placed_mesh_t scene[] = {{&mesh, model_matrix}, {&floor, floor_matrix}};
+openrast::soft_shadows_t soft; // the settings point to it: it has to live as long as frames are drawn with it
+if (openrast::soft_shadows_aim(&soft, scene, 2, -0.6f, settings)) { // the ground is at y = -0.6
+    renderer.render_soft_shadows(&soft);
+    settings.soft_shadows = &soft;
+}
+renderer.render_mesh(fb, db, &mesh, &model_matrix, &camera, &settings, &background);
+renderer.render_mesh(fb, db, &floor, &floor_matrix, &camera, &settings, nullptr);
+```
+
+The settings say where the light comes from: `environment`, `environment_brightness`, `environment_turn` and `lighting`
+have to be there already, and `shadows` with its map drawn, since light that is blocked can't go on to other surfaces.
+What lights that follow the camera shine on gives nothing to others. The ground is the one `render_background()` draws, or a
+floor among the meshes; without one it is `-INFINITY`. Two more arguments say from how many directions the scene is looked
+at (256), and how often light goes on from surface to surface (4, 0 for soft shadows alone).
+
+It takes a fraction of a second. A window can do a part of it per frame instead, `render_soft_shadows(&soft, 8)` for
+example, until that returns true; before that they don't show. To keep the old ones in the meantime, aim another
+`soft_shadows_t` and swap the two when it is done. Only `SHADE_PBR` and `render_background()` use them.
+
+## Sky and background
+
+`sky_build()` computes a clear sky with the ground below it as a panorama, and the sun as a light that goes with it. The
+panorama is needed twice: the environment is made from it, and `render_background()` shows it behind the meshes, on whose
+ground the model can stand:
+
+```cpp
+const openrast::sky_t sky = openrast::sky_build({0.6f, 0.4f, 0.7f}); // toward the sun, y is up
+const openrast::environment_t environment = openrast::environment_from_panorama(sky.panorama, 256);
+
+openrast::render_settings_t settings;
+settings.shade = openrast::SHADE_PBR;
+settings.environment = &environment;
+settings.lighting.count = 1;
+settings.lighting.lights[0] = sky.sun;
+openrast::shadow_map_t shadow_map;
+if (openrast::shadow_map_aim(&shadow_map, settings.lighting, 0, camera, {0.0f, 0.0f, 0.0f}, 1.0f, 1024)) {
+    renderer.render_shadow_map(&shadow_map, &mesh, &model_matrix);
+    settings.shadows = &shadow_map;
+}
+renderer.render_mesh(fb, db, &mesh, &model_matrix, &camera, &settings, &background);
+
+openrast::ground_t ground;
+ground.height = -0.6f; // where the lowest point of the model is
+renderer.render_background(fb, db, &sky.panorama, &camera, &settings, &ground); // after the last mesh
+```
+
+Without a ground (`nullptr`) the panorama is just far away. It works behind meshes with any shading. A photo is a panorama
+too when it shows everything around, 360° wide and 180° high, and is stored as a Radiance `.hdr` file. `panorama_take_sun()`
+gets the sun out of it, if there is one, so that it casts shadows:
+
+```cpp
+openrast::hdr_image_t photo;
+if (!openrast::hdr_load("photo.hdr", &photo, &error)) return false;
+openrast::hdr_image_t surroundings = photo; // the photo keeps its sun, the light from all around must not have it twice
+openrast::directional_light_t sun;
+if (openrast::panorama_take_sun(&surroundings, &sun)) {
+    sun.disc = 0.0f; // the photo shows it already
+    settings.lighting.lights[0] = sun;
+}
+const openrast::environment_t environment = openrast::environment_from_panorama(surroundings);
+ground.eye = 3.0f; // how far above the ground it was taken, compared to the size of the model
+```
+
+`render_settings_t::environment_turn` turns the panorama with its light around the model. A light in `lighting` doesn't
+turn with it, turn its direction the same way with `mat4f_rotate_y()`. `panorama_blur()` makes a panorama look out of focus,
+`panorama_add_disc()` puts the sun of a computed sky into it first, and `panorama_build()` makes one from any function, as
+`environment_build()` does for the light alone.
 
 ## Normal maps
 
 Bump and normal maps come with the materials: `materials_load()` reads `norm`, `map_Bump` and `bump` and turns them
 into the tangent space normal maps the shaders read (`material_t::normal_image`), and `mesh_build()` gives the mesh its
-tangents. Smooth shading uses them unless `render_settings_t::normal_maps` is false. To add one to a material yourself,
+tangents. Smooth and pbr shading use them unless `render_settings_t::normal_maps` is false. To add one to a material yourself,
 put the image into the library and point the material at it before `mesh_build()`:
 
 ```cpp
@@ -126,6 +266,48 @@ openrast::mesh_build(&model, &library, openrast::MESH_DEFAULT_CREASE_ANGLE, &mes
 
 A normal map image (`normal_map_from_normals()`) has to follow OpenGL's convention: green points up in the image,
 toward where v of the OBJ file grows. Maps made for DirectX have green the other way.
+
+## Cutouts
+
+A cutout material has holes where the alpha of its texture is below `material_t::alpha_cutoff`, from 0 to 1 (0, the
+default, ignores the alpha). `materials_load()` makes one of every material with `map_d`, and the glTF loader of every
+material with `alphaMode` `MASK`, both with the cutoff 0.5 unless the file says otherwise. For a library of your own,
+put the alpha into the texture's image and set the cutoff before `mesh_build()`:
+
+```cpp
+openrast::image_t leaves; // a png with an alpha channel
+std::string error;
+if (openrast::image_load("leaves.png", &leaves, &error)) {
+    library.images.push_back(leaves);
+    library.image_paths.push_back("leaves.png");
+    library.materials[0].image = static_cast<int>(library.images.size()) - 1;
+    library.materials[0].alpha_cutoff = 0.5f;
+}
+openrast::mesh_build(&model, &library, openrast::MESH_DEFAULT_CREASE_ANGLE, &mesh);
+```
+
+The cutoff goes into the mesh's texture (`texture_t::alpha_cutoff`); an image that materials use with different
+cutoffs gets a texture for each, and `texture_keep_coverage()` makes its smaller mip levels as solid as the full size
+one, so thin things don't vanish in the distance (call it yourself for a `texture_t` you build and give a cutoff). The renderer leaves out a pixel where the texture, filtered like its color, is more
+see-through than the cutoff, before it writes the depth, so the order of the triangles doesn't matter.
+`render_shadow_map()` cuts the same holes into the shadow map, and the normals view shows them too. Without MSAA a pixel
+is in or out as a whole. With it each of the 4 samples is, which smooths the edges of the holes like those of the
+triangles (except with `FILTER_NEAREST`, whose texels have hard edges). Nothing else is blended.
+
+## Hidden sides
+
+`render_mesh()` leaves out what can't be seen anyway: `mesh_build()` finds out which connected pieces of a mesh are closed,
+and as long as the camera is outside of them their back faces are behind a front face. That is `CULLING_AUTO`, the default
+of `render_settings_t::culling`, and the picture is the same as without it but for single pixels at outlines. It also leaves
+out the backs of one-sided materials (`material_t::one_sided`), which glTF files have unless they say `doubleSided`.
+`CULLING_OFF` draws both sides of everything, `CULLING_ON` leaves out every back face, whether something is in front of it
+or not.
+
+A mesh you put together without `mesh_build()` counts as open and is drawn with both sides, until you set `mesh_t::closed`.
+Whoever cuts a hole into a mesh after `mesh_build()` should set `closed` to false and clear `triangle_sides`.
+
+The matrix of a mesh may mirror it, by a negative scale for example. Its fronts stay fronts, in the light, with normal maps
+and in shadows too.
 
 ## Conventions
 

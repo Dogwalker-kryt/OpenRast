@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <new>
 
 namespace openrast {
@@ -268,25 +269,39 @@ bool image_decode(const uint8_t *data, const size_t size, const char *name, imag
     return fail(error, "unknown image format, supported are png, jpeg, tga and pnm");
 }
 
-bool image_load(const char *path, image_t *out, std::string *error) try {
-    FILE *file = std::fopen(path, "rb");
+namespace {
+
+bool read_all(const char *path, std::vector<uint8_t> *bytes, std::string *error) {
+    // closed also when memory runs out
+    struct closer_t {
+        void operator()(FILE *file) const { std::fclose(file); }
+    };
+    std::unique_ptr<FILE, closer_t> file(std::fopen(path, "rb"));
     if (!file) {
         if (error) *error = std::strerror(errno);
         return false;
     }
 
-    std::vector<uint8_t> bytes;
     uint8_t buffer[1 << 16];
     size_t n;
-    while ((n = std::fread(buffer, 1, sizeof(buffer), file)) > 0) bytes.insert(bytes.end(), buffer, buffer + n);
-    const bool read_error = std::ferror(file);
-    std::fclose(file);
-    if (read_error) return fail(error, "read error");
+    while ((n = std::fread(buffer, 1, sizeof(buffer), file.get())) > 0) bytes->insert(bytes->end(), buffer, buffer + n);
+    return std::ferror(file.get()) ? fail(error, "read error") : true;
+}
 
-    return image_decode(bytes.data(), bytes.size(), path, out, error);
+} // namespace
 
+bool image_load(const char *path, image_t *out, std::string *error) try {
+    std::vector<uint8_t> bytes;
+    return read_all(path, &bytes, error) && image_decode(bytes.data(), bytes.size(), path, out, error);
 } catch (const std::bad_alloc &) {
     return fail(error, "out of memory while reading the image");
+}
+
+bool hdr_load(const char *path, hdr_image_t *out, std::string *error) try {
+    std::vector<uint8_t> bytes;
+    return read_all(path, &bytes, error) && hdr_decode(bytes.data(), bytes.size(), out, error);
+} catch (const std::bad_alloc &) {
+    return fail(error, "out of memory while reading the picture");
 }
 
 } // namespace openrast

@@ -34,7 +34,7 @@ typedef struct obj_list_idx {
  * @brief polygon with count corners (count >= 3), not triangulated
  */
 typedef struct obj_face {
-    obj_list_idx *indexes;
+    obj_list_idx *indexes;   // its corners, a part of obj_model.corners
     size_t count;
     uint32_t material; // index into obj_model.material_names, OBJ_IDX_NONE before the first usemtl
 
@@ -53,6 +53,9 @@ typedef struct obj_model {
     obj_face *faces;
     size_t face_count;
 
+    obj_list_idx *corners;   // the corners of all faces one after another, in one block instead of one per face
+    size_t corner_count;
+
     char **material_libs;    // mtllib arguments as written, relative to the obj file
     size_t material_lib_count;
 
@@ -67,7 +70,8 @@ typedef struct obj_model {
  * @param file opened obj file
  * @param model gets zeroed and filled, must be freed with obj_free() even on failure
  * @return false on malformed input or out of memory, model->error then says which (nothing gets printed)
- * @warning uses strtof, so the LC_NUMERIC locale must be "C" (gtk changes it, so parse before starting gtk)
+ * @note numbers are read with a '.' as the decimal point whatever the locale, also after gtk or qt switched to the
+ *       system one (POSIX systems, where uselocale() exists)
  */
 bool obj_parse_file(FILE *file, obj_model *model);
 

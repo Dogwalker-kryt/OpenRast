@@ -25,8 +25,11 @@ jobs:
             cxx: clang++
     steps:
       - uses: actions/checkout@v4
+      # a locale with a decimal comma, for the test that numbers in obj and mtl files read the same with it
       - name: dependencies
-        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build pkg-config libgtk-4-dev
+        run: |
+          sudo apt-get update && sudo apt-get install -y cmake ninja-build pkg-config libgtk-4-dev locales
+          sudo locale-gen de_DE.UTF-8
       - name: build
         env:
           CC: ${{ matrix.cc }}
@@ -39,7 +42,7 @@ jobs:
       - name: render a model to ppm
         run: |
           python3 scripts/gen_test_models.py models/textured_torus.obj
-          ./build/openrast -obj models/textured_torus.obj -z -ppm torus.ppm
+          ./build/openrast -model models/textured_torus.obj -z -ppm torus.ppm
 
   library:
     name: install and use as a library
@@ -92,7 +95,9 @@ jobs:
       - uses: actions/checkout@v4
       # no gtk on purpose: this also checks that everything but the window builds without it
       - name: dependencies
-        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build
+        run: |
+          sudo apt-get update && sudo apt-get install -y cmake ninja-build locales
+          sudo locale-gen de_DE.UTF-8
       - name: build
         run: make asan
       - name: test
@@ -142,6 +147,8 @@ jobs:
         run: make fuzz FUZZER=image FUZZ_TIME=60
       - name: model parsing and rendering
         run: make fuzz FUZZER=model FUZZ_TIME=60 ARGS="-close_fd_mask=1"
+      - name: glTF parsing and rendering
+        run: make fuzz FUZZER=gltf FUZZ_TIME=60
       - name: keep the inputs that crashed
         if: failure()
         uses: actions/upload-artifact@v4

@@ -4,14 +4,16 @@
  * @file
  * @brief the inside of renderer_t: vertex stage, rejecting and clipping, binning into tiles, drawing the tiles on all
  *        threads, the shade mode policies. not part of the library's interface: renderer.cpp includes it, and so do
- *        the files that compile the textured draws, so the three build in parallel (renderer_textured*.cpp)
+ *        the files that compile the textured and the pbr draws, so they all build in parallel (renderer_*.cpp)
  */
 
 #include "renderer.hpp"
+#include "pbr.hpp"
 #include "shading.hpp"
 #include "../rasterizer/simd/triangle_shaded_avx2.hpp"
 #include "thread_pool.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <type_traits>
@@ -27,10 +29,10 @@ using openrast::simd::raster_triangle_t;
  */
 struct render_scratch_t {
     std::vector<vec4f_t> screen;    // x and y in pixels, NDC depth, 1 / w. only set when in front of the near plane
-    std::vector<vec3f_t> normals;   // view space, only set when the shade mode needs them
+    std::vector<vec3f_t> normals;   // view space (that of the environment for SHADE_PBR), only set when the shade mode needs them
     std::vector<uint16_t> outcodes; // clip planes the vertex is outside of
     std::vector<vec3f_t> shadow;    // shadow map texel x, y and NDC depth, only set with shadows
-    std::vector<vec3f_t> tangents;  // view space, only set with normal maps
+    std::vector<vec3f_t> tangents;  // in the space of the normals, only set with normal maps
 };
 
 enum outcode_bits : uint16_t {
@@ -108,6 +110,33 @@ constexpr float SHADOW_NORMAL_OFFSET = 1.5f;
 constexpr float SHADOW_DEPTH_BIAS = 1.0f;
 
 /**
+ * @return whether something can be looked up in map
+ */
+inline bool shadow_map_ready(const shadow_map_t *map) {
+    return map && map->light >= 0 && !map->empty && map->size > 0 && map->depth.size() == static_cast<size_t>(map->size) * map->size;
+}
+
+inline shadow8_t shadow_lookup(const shadow_map_t &map) {
+    return {map.depth.data(), _mm256_set1_epi32(static_cast<int>(map.size)), _mm256_set1_ps(SHADOW_DEPTH_BIAS * map.texel / map.radius)};
+}
+
+/**
+ * @brief turns v the other way round than the rotation m
+ */
+inline vec3f_t turn_back(const mat4f_t &m, const vec3f_t v) {
+    return {m.m[0][0] * v.x + m.m[1][0] * v.y + m.m[2][0] * v.z,
+            m.m[0][1] * v.x + m.m[1][1] * v.y + m.m[2][1] * v.z,
+            m.m[0][2] * v.x + m.m[1][2] * v.y + m.m[2][2] * v.z};
+}
+
+/**
+ * @brief the environment of SHADE_PBR
+ */
+inline const environment_t &environment_of(const render_settings_t &settings) {
+    return settings.environment && !settings.environment->empty() ? *settings.environment : environment_studio();
+}
+
+/**
  * @brief everything the triangle stage needs for one frame
  */
 struct frame_t {
@@ -117,14 +146,20 @@ struct frame_t {
     int samples;                            // per pixel, 1 or openrast::simd::MSAA_SAMPLES
     float sample_reach;                     // 0, or openrast::simd::MSAA_REACH with msaa
     const mesh_t *mesh;
+    const uint32_t *indexes; // those of the mesh, or as many others
     const render_scratch_t *scratch;
     mat4f_t mvp;
-    mat3f_t normal_matrix; // model space -> view space, without the scale
+    mat3f_t normal_matrix; // model space -> view space (that of the environment for SHADE_PBR), without the scale
     frame_lights_t lights;
     float half_width;
     float half_height;
-    bool cull_backfaces;
-    bool tangents; // smooth shading with normal maps: transform_vertices() fills scratch->tangents
+    bool mirrored; // see is_mirrored()
+    bool tangents; // shading with normal maps: transform_vertices() fills scratch->tangents
+
+    // a triangle is left out when one of the bits of hidden[whether its back is seen] is set in its sides (triangle_side_t)
+    const uint8_t *sides; // mesh_t::triangle_sides, null = common_sides for all
+    uint8_t common_sides;
+    uint8_t hidden[2];
 
     // shadows: transform_vertices() fills scratch->shadow and the policies with Shadow read it
     bool shadows;
@@ -133,6 +168,51 @@ struct frame_t {
     vec3f_t light_in_model;    // towards the shadowed light in model space, says which side of a surface faces it
     shadow8_t shadow;
 };
+
+/**
+ * @return whether a model matrix makes the mirror image of a mesh. its front faces go around the other way then
+ */
+inline bool is_mirrored(const mat4f_t &model_matrix) {
+    const auto &m = model_matrix.m;
+    const float determinant = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
+                              m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+    return determinant < 0.0f;
+}
+
+/**
+ * @brief sets frame.sides and common_sides from what mesh_build() found out
+ */
+inline void find_sides(frame_t &frame) {
+    const mesh_t &mesh = *frame.mesh;
+    frame.sides = mesh.triangle_sides.empty() ? nullptr : mesh.triangle_sides.data();
+    frame.common_sides = mesh.closed && !mesh.has_cutouts() ? SIDE_BACK_HIDDEN : 0;
+}
+
+/**
+ * @brief decides which triangles of frame.mesh the camera gets to see
+ * @param cut some of the mesh is nearer than the near plane or behind the camera: the camera can be inside of it then, or see
+ *        its inside through the cut
+ */
+inline void hide_sides(frame_t &frame, const culling_t culling, const bool cut) {
+    if (culling == CULLING_AUTO) {
+        find_sides(frame);
+        frame.hidden[0] = SIDE_NO_FRONT;
+        frame.hidden[1] = cut ? SIDE_NO_BACK : SIDE_NO_BACK | SIDE_BACK_HIDDEN;
+    } else {
+        frame.sides = nullptr;
+        frame.common_sides = culling == CULLING_ON ? SIDE_NO_BACK : 0;
+        frame.hidden[0] = 0;
+        frame.hidden[1] = SIDE_NO_BACK;
+    }
+}
+
+/**
+ * @param back whether the triangle is seen from the back
+ */
+__always_inline bool is_hidden(const frame_t &frame, const size_t triangle, const bool back) {
+    const uint8_t sides = frame.sides ? frame.sides[triangle] : frame.common_sides;
+    return (sides & frame.hidden[back]) != 0;
+}
 
 /**
  * @return x and y in pixels snapped to the subpixel grid, NDC depth, 1 / w
@@ -147,7 +227,10 @@ __always_inline vec4f_t project_to_screen(const vec4f_t c, const float half_widt
     };
 }
 
-inline void transform_vertices(const frame_t &frame, const bool need_normals, render_scratch_t *scratch, const size_t first, const size_t last) {
+/**
+ * @return the outcodes of all these vertices together
+ */
+inline uint16_t transform_vertices(const frame_t &frame, const bool need_normals, render_scratch_t *scratch, const size_t first, const size_t last) {
     // local copies, the stores below could alias frame as far as the compiler knows and it would reload them every vertex
     const mat4f_t mvp = frame.mvp;
     const mat3f_t normal_matrix = frame.normal_matrix;
@@ -158,6 +241,7 @@ inline void transform_vertices(const frame_t &frame, const bool need_normals, re
     vec4f_t *screen = scratch->screen.data();
     vec3f_t *view_normals = scratch->normals.data();
     uint16_t *outcodes = scratch->outcodes.data();
+    uint32_t all_codes = 0;
 
     for (size_t i = first; i < last; ++i) {
         const vec3f_t p = positions[i];
@@ -165,6 +249,7 @@ inline void transform_vertices(const frame_t &frame, const bool need_normals, re
         const uint16_t code = compute_outcode(c);
 
         outcodes[i] = code;
+        all_codes |= code;
         if (!(code & OUT_NEAR)) screen[i] = project_to_screen(c, half_width, half_height);
         if (need_normals) view_normals[i] = mat3f_mul_vec3f(normal_matrix, normals[i]);
     }
@@ -176,7 +261,7 @@ inline void transform_vertices(const frame_t &frame, const bool need_normals, re
         for (size_t i = first; i < last; ++i) view_tangents[i] = mat3f_mul_vec3f(normal_matrix, {tangents[i].x, tangents[i].y, tangents[i].z});
     }
 
-    if (!frame.shadows) return;
+    if (!frame.shadows) return static_cast<uint16_t>(all_codes);
     const mat4f_t to_shadow = frame.model_to_shadow;
     const mat3f_t offset = frame.normal_to_shadow;
     const vec3f_t light = frame.light_in_model;
@@ -190,6 +275,31 @@ inline void transform_vertices(const frame_t &frame, const bool need_normals, re
         const float side = n.x * light.x + n.y * light.y + n.z * light.z >= 0.0f ? 1.0f : -1.0f;
         shadow[i] = {s.x + o.x * side, s.y + o.y * side, s.z + o.z * side};
     }
+    return static_cast<uint16_t>(all_codes);
+}
+
+/**
+ * @brief the frame of a mesh of which only the depth gets drawn, as a light sees it
+ * @param depth size * size
+ */
+inline frame_t make_depth_frame(const mesh_t &mesh, const mat4f_t &view_projection, const mat4f_t &model_matrix, float *depth, const uint32_t size,
+                                const render_scratch_t *scratch) {
+    frame_t frame{};
+    frame.target = {nullptr, depth, size, static_cast<size_t>(size) * size};
+    frame.samples = 1;
+    frame.sample_reach = 0.0f;
+    frame.mesh = &mesh;
+    frame.indexes = mesh.indexes.data();
+    frame.scratch = scratch;
+    frame.mvp = mat4f_mul(view_projection, model_matrix);
+    frame.half_width = static_cast<float>(size) * 0.5f;
+    frame.half_height = frame.half_width;
+    // the first the light meets of a closed surface is always a front face. all others cast with both sides, those with
+    // cutout textures too (the light comes in through their holes), and one-sided materials
+    frame.mirrored = is_mirrored(model_matrix);
+    find_sides(frame);
+    frame.hidden[1] = SIDE_BACK_HIDDEN;
+    return frame;
 }
 
 // a policy says which varyings a shade mode needs and builds its shader
@@ -310,6 +420,8 @@ struct textured_flat_policy_t {
 
         shader_t s;
         s.texture = &frame.mesh->textures[frame.mesh->triangle_textures[triangle]];
+        s.cutout = s.texture->alpha_cutoff > 0.0f;
+        s.cutoff = _mm256_set1_ps(s.texture->alpha_cutoff * 255.0f);
         s.light = nullptr;
         s.lit[0] = _mm256_set1_ps(lit.x);
         s.lit[1] = _mm256_set1_ps(lit.y);
@@ -335,55 +447,83 @@ struct textured_flat_policy_t {
 };
 
 /**
+ * @brief the varyings of the shaders that light textured meshes per pixel: the normal, the tangent with NormalMap, u v
+ *        when Textured, rgb when VertexColor and the shadow map coordinates when Shadow. Shader says where they go
+ */
+template <typename Shader, bool Textured, bool NormalMap, bool VertexColor, bool Shadow>
+__always_inline void load_lit_varyings(const frame_t &frame, const uint32_t vertex, const float facing, float *out) {
+    const vec3f_t n = frame.scratch->normals[vertex];
+    out[0] = n.x * facing;
+    out[1] = n.y * facing;
+    out[2] = n.z * facing;
+    if constexpr (NormalMap) {
+        const vec3f_t t = frame.scratch->tangents[vertex];
+        out[Shader::TANGENT] = t.x * facing;
+        out[Shader::TANGENT + 1] = t.y * facing;
+        out[Shader::TANGENT + 2] = t.z * facing;
+    }
+    if constexpr (Textured) {
+        const vec2f_t uv = frame.mesh->uvs[vertex];
+        out[Shader::UV] = uv.x;
+        out[Shader::UV + 1] = uv.y;
+    }
+    if constexpr (VertexColor) {
+        const vec3f_t c = frame.mesh->colors[vertex];
+        out[Shader::COLOR] = c.x;
+        out[Shader::COLOR + 1] = c.y;
+        out[Shader::COLOR + 2] = c.z;
+    }
+    if constexpr (Shadow) load_shadow(frame, vertex, out + Shader::SHADOW);
+}
+
+/**
+ * @brief copies those varyings, the normal and with NormalMap the tangent turn with the facing
+ */
+template <typename Shader, bool NormalMap>
+__always_inline void copy_lit_varyings(const float *var, const float facing, float *out) {
+    constexpr int TURNED = NormalMap ? 6 : 3;
+    for (int i = 0; i < TURNED; ++i) out[i] = var[i] * facing;
+    for (int i = TURNED; i < Shader::VARYINGS; ++i) out[i] = var[i];
+}
+
+/**
+ * @return the handedness of the tangents of a triangle on the screen, times its facing. its corners all have the same one,
+ *         mesh_build() doesn't share vertices across it
+ */
+__always_inline float bitangent_sign(const frame_t &frame, const size_t triangle, const float facing) {
+    const float sign = frame.mesh->tangents[frame.mesh->indexes[triangle * 3]].w * facing;
+    return frame.mirrored ? -sign : sign;
+}
+
+/**
  * @brief texture times color, lit per pixel like smooth_policy_t
  */
 template <bool VertexColor, bool Shadow, bool NormalMap = false>
 struct textured_smooth_policy_t {
     using shader_t = textured_shader_t<true, VertexColor, Shadow, NormalMap>;
     static constexpr int N = shader_t::VARYINGS;
-    // the normal, and with normal maps the tangent, turn with the facing
-    static constexpr int TURNED = NormalMap ? 6 : 3;
     texture_filter_t filter;
     __m256 base_r, base_g, base_b;
     const light8_t *light;
 
     __always_inline void load(const frame_t &frame, const uint32_t vertex, const float facing, float *out) const {
-        const vec3f_t n = frame.scratch->normals[vertex];
-        const vec2f_t uv = frame.mesh->uvs[vertex];
-        out[0] = n.x * facing;
-        out[1] = n.y * facing;
-        out[2] = n.z * facing;
-        if constexpr (NormalMap) {
-            const vec3f_t t = frame.scratch->tangents[vertex];
-            out[shader_t::TANGENT] = t.x * facing;
-            out[shader_t::TANGENT + 1] = t.y * facing;
-            out[shader_t::TANGENT + 2] = t.z * facing;
-        }
-        out[shader_t::UV] = uv.x;
-        out[shader_t::UV + 1] = uv.y;
-        if constexpr (VertexColor) {
-            const vec3f_t c = frame.mesh->colors[vertex];
-            out[shader_t::COLOR] = c.x;
-            out[shader_t::COLOR + 1] = c.y;
-            out[shader_t::COLOR + 2] = c.z;
-        }
-        if constexpr (Shadow) load_shadow(frame, vertex, out + shader_t::SHADOW);
+        load_lit_varyings<shader_t, true, NormalMap, VertexColor, Shadow>(frame, vertex, facing, out);
     }
 
     __always_inline void copy(const float *var, const float facing, float *out) const {
-        for (int i = 0; i < TURNED; ++i) out[i] = var[i] * facing;
-        for (int i = TURNED; i < N; ++i) out[i] = var[i];
+        copy_lit_varyings<shader_t, NormalMap>(var, facing, out);
     }
 
     __always_inline shader_t shader(const frame_t &frame, const size_t triangle, [[maybe_unused]] const float facing) const {
         shader_t s;
         s.texture = &frame.mesh->textures[frame.mesh->triangle_textures[triangle]];
+        s.cutout = s.texture->alpha_cutoff > 0.0f;
+        s.cutoff = _mm256_set1_ps(s.texture->alpha_cutoff * 255.0f);
         s.normal_map = nullptr;
         s.bitangent_sign = _mm256_setzero_ps();
         if constexpr (NormalMap) {
-            // the corners of a triangle all have its handedness, mesh_build() doesn't share vertices across it
             s.normal_map = &frame.mesh->textures[frame.mesh->triangle_normal_maps[triangle]];
-            s.bitangent_sign = _mm256_set1_ps(frame.mesh->tangents[frame.mesh->indexes[triangle * 3]].w * facing);
+            s.bitangent_sign = _mm256_set1_ps(bitangent_sign(frame, triangle, facing));
         }
         s.light = light;
         for (int i = 0; i < 3; ++i) s.lit[i] = s.shine[i] = s.shadow_lit[i] = s.shadow_shine[i] = _mm256_setzero_ps();
@@ -395,6 +535,80 @@ struct textured_smooth_policy_t {
         return s;
     }
 };
+
+/**
+ * @brief physically based shading, see pbr.hpp
+ */
+template <bool Textured, bool NormalMap, bool VertexColor, bool Shadow>
+struct pbr_policy_t {
+    using shader_t = pbr_shader_t<Textured, NormalMap, VertexColor, Shadow>;
+    static constexpr int N = shader_t::VARYINGS;
+    using collector_t = pbr_collector_t<typename shader_t::layout_t>;
+    const pbr_frame_t *pbr;
+    const pbr_surface_t *surfaces; // those of the mesh
+    const uint32_t *triangle_surfaces; // null = all triangles have the first one
+    collector_t *collector = nullptr;  // see with_collector()
+
+    __always_inline void load(const frame_t &frame, const uint32_t vertex, const float facing, float *out) const {
+        load_lit_varyings<shader_t, Textured, NormalMap, VertexColor, Shadow>(frame, vertex, facing, out);
+    }
+
+    __always_inline void copy(const float *var, const float facing, float *out) const {
+        copy_lit_varyings<shader_t, NormalMap>(var, facing, out);
+    }
+
+    __always_inline shader_t shader(const frame_t &frame, const size_t triangle, [[maybe_unused]] const float facing) const {
+        shader_t s;
+        s.frame = pbr;
+        s.collector = collector;
+        s.material = {triangle_surfaces ? &surfaces[triangle_surfaces[triangle]] : surfaces, nullptr, nullptr};
+        s.bitangent_sign = 0.0f;
+        s.cutout = false;
+        s.cutoff = _mm256_setzero_ps();
+        if constexpr (Textured) {
+            // textures[0] is plain white, there is nothing to look up
+            const uint32_t index = frame.mesh->triangle_textures[triangle];
+            if (index != 0) {
+                const texture_t &texture = frame.mesh->textures[index];
+                s.material.texture = &texture;
+                s.cutout = texture.alpha_cutoff > 0.0f;
+                s.cutoff = _mm256_set1_ps(texture.alpha_cutoff * 255.0f);
+            }
+        }
+        if constexpr (NormalMap) {
+            s.material.normal_map = &frame.mesh->textures[frame.mesh->triangle_normal_maps[triangle]];
+            s.bitangent_sign = bitangent_sign(frame, triangle, facing);
+        }
+        return s;
+    }
+};
+
+template <typename Policy, typename = void>
+struct policy_collects {
+    static constexpr bool value = false;
+};
+
+template <typename Policy>
+struct policy_collects<Policy, std::void_t<typename Policy::collector_t>> {
+    static constexpr bool value = true;
+};
+
+/**
+ * @brief calls draw(policy), where a policy whose shader collects pixels has got something to collect them in. afterwards all
+ *        of them are drawn
+ */
+template <typename Policy, typename Draw>
+__always_inline void with_collector(const frame_t &frame, const Policy &policy, const Draw &draw) {
+    if constexpr (policy_collects<Policy>::value) {
+        typename Policy::collector_t collector(*policy.pbr, frame.target);
+        Policy collecting = policy;
+        collecting.collector = &collector;
+        draw(collecting);
+        collector.flush();
+    } else {
+        draw(policy);
+    }
+}
 
 /**
  * @brief only the depth, for shadow maps
@@ -411,6 +625,47 @@ struct depth_policy_t {
     __always_inline void load(const frame_t &, uint32_t, float, float *) const {}
     __always_inline void copy(const float *, float, float *) const {}
     __always_inline depth_only_shader_t shader(const frame_t &, size_t, float) const { return {}; }
+};
+
+/**
+ * @brief only the depth, for shadow maps of a mesh with cutout textures: the holes in them let the light through
+ */
+struct depth_cutout_shader_t {
+    static constexpr bool DEPTH_ONLY = true;
+    static constexpr bool CUTOUT = true;
+    static constexpr int VARYINGS = 2; // u v
+    static constexpr int DERIVATIVE_FIRST = 0;
+    static constexpr int DERIVATIVES = 2;
+
+    const texture_t *texture;
+    bool cutout;
+    __m256 cutoff;
+
+    __always_inline __m256i cover(const __m256 *var, const __m256 *ddx, const __m256 *ddy) const {
+        return alpha_cover(*texture, var[0], var[1], ddx, ddy, FILTER_TRILINEAR, cutoff);
+    }
+    __always_inline cover_slope8_t cover_slope(const __m256 *var, const __m256 *ddx, const __m256 *ddy) const {
+        return alpha_cover_slope(*texture, var[0], var[1], ddx, ddy, FILTER_TRILINEAR, cutoff);
+    }
+    __always_inline __m256i shade(const __m256 *, const __m256 *, const __m256 *) const { return _mm256_setzero_si256(); }
+};
+
+struct depth_cutout_policy_t {
+    static constexpr int N = depth_cutout_shader_t::VARYINGS;
+
+    __always_inline void load(const frame_t &frame, const uint32_t vertex, float, float *out) const {
+        const vec2f_t uv = frame.mesh->uvs[vertex];
+        out[0] = uv.x;
+        out[1] = uv.y;
+    }
+    __always_inline void copy(const float *var, float, float *out) const {
+        out[0] = var[0];
+        out[1] = var[1];
+    }
+    __always_inline depth_cutout_shader_t shader(const frame_t &frame, const size_t triangle, float) const {
+        const texture_t &texture = frame.mesh->textures[frame.mesh->triangle_textures[triangle]];
+        return {&texture, texture.alpha_cutoff > 0.0f, _mm256_set1_ps(texture.alpha_cutoff * 255.0f)};
+    }
 };
 
 struct normals_policy_t {
@@ -431,6 +686,57 @@ struct normals_policy_t {
     }
 
     __always_inline const normal_shader_t &shader(const frame_t &, size_t, float) const { return normal_shader; }
+};
+
+/**
+ * @brief the normals of a mesh with cutout textures: their holes stay holes
+ */
+struct normal_cutout_shader_t {
+    static constexpr bool CUTOUT = true;
+    static constexpr int VARYINGS = 5; // normal xyz, u v
+    static constexpr int DERIVATIVE_FIRST = 3;
+    static constexpr int DERIVATIVES = 2;
+
+    const texture_t *texture;
+    bool cutout;
+    __m256 cutoff;
+    texture_filter_t filter;
+
+    __always_inline __m256i cover(const __m256 *var, const __m256 *ddx, const __m256 *ddy) const {
+        return alpha_cover(*texture, var[3], var[4], ddx, ddy, filter, cutoff);
+    }
+    __always_inline cover_slope8_t cover_slope(const __m256 *var, const __m256 *ddx, const __m256 *ddy) const {
+        return alpha_cover_slope(*texture, var[3], var[4], ddx, ddy, filter, cutoff);
+    }
+    __always_inline __m256i shade(const __m256 *var, const __m256 *, const __m256 *) const { return normal_shader_t{}.shade(var); }
+};
+
+struct normals_cutout_policy_t {
+    static constexpr int N = normal_cutout_shader_t::VARYINGS;
+    texture_filter_t filter;
+
+    __always_inline void load(const frame_t &frame, const uint32_t vertex, const float facing, float *out) const {
+        const vec3f_t n = frame.scratch->normals[vertex];
+        const vec2f_t uv = frame.mesh->uvs[vertex];
+        out[0] = n.x * facing;
+        out[1] = n.y * facing;
+        out[2] = n.z * facing;
+        out[3] = uv.x;
+        out[4] = uv.y;
+    }
+
+    __always_inline void copy(const float *var, const float facing, float *out) const {
+        out[0] = var[0] * facing;
+        out[1] = var[1] * facing;
+        out[2] = var[2] * facing;
+        out[3] = var[3];
+        out[4] = var[4];
+    }
+
+    __always_inline normal_cutout_shader_t shader(const frame_t &frame, const size_t triangle, float) const {
+        const texture_t &texture = frame.mesh->textures[frame.mesh->triangle_textures[triangle]];
+        return {&texture, texture.alpha_cutoff > 0.0f, _mm256_set1_ps(texture.alpha_cutoff * 255.0f), filter};
+    }
 };
 
 template <int N>
@@ -486,12 +792,6 @@ __always_inline void set_raster_vertex(raster_triangle_t<N> &tri, const int k, c
     tri.inv_w[k] = screen.w;
 }
 
-
-/**
- * @brief decides culling and facing for a screen space triangle, then fills it
- * @param var_source called as var_source(k, facing, float *out) to fill the varyings of corner k,
- *        facing is -1 when the back side is visible and normals have to be flipped, else 1
- */
 /**
  * @brief grows rect so it also covers add
  */
@@ -505,6 +805,9 @@ __always_inline void grow_rect(pixel_rect_t &rect, const pixel_rect_t &add) {
 constexpr pixel_rect_t EMPTY_RECT = {INT32_MAX, INT32_MAX, INT32_MIN, INT32_MIN};
 
 /**
+ * @brief decides culling and facing for a screen space triangle, then fills it
+ * @param var_source called as var_source(k, facing, float *out) to fill the varyings of corner k,
+ *        facing is -1 when the back side is visible and normals have to be flipped, else 1
  * @param drawn when not null, grows to cover the pixels the triangle could have drawn
  */
 template <typename Policy, typename VarSource>
@@ -516,8 +819,8 @@ __always_inline void shade_and_fill(const frame_t &frame, const Policy &policy, 
     if (!(std::fabs(area) > 0.0)) return; // degenerate, or nan from a broken vertex
 
     // counter clockwise in NDC is the front, the y flip to screen space makes the front side negative
-    const bool back = area > 0.0;
-    if (back && frame.cull_backfaces) return;
+    const bool back = (area > 0.0) != frame.mirrored;
+    if (is_hidden(frame, triangle, back)) return;
 
     pixel_rect_t bounds;
     if (!openrast::simd::triangle_pixel_bounds(s0.x, s0.y, s1.x, s1.y, s2.x, s2.y, rect, &bounds, frame.sample_reach)) return;
@@ -548,11 +851,11 @@ __always_inline void shade_and_fill(const frame_t &frame, const Policy &policy, 
  * @brief area, culling and pixel bounds of a screen space triangle, without drawing it
  * @return false when it has no area, gets culled or covers no pixel center inside rect
  */
-__always_inline bool visible_bounds(const frame_t &frame, const vec4f_t s0, const vec4f_t s1, const vec4f_t s2,
+__always_inline bool visible_bounds(const frame_t &frame, const size_t triangle, const vec4f_t s0, const vec4f_t s1, const vec4f_t s2,
                                     const pixel_rect_t &rect, pixel_rect_t *bounds) {
     const double area = openrast::simd::triangle_area_exact(s0.x, s0.y, s1.x, s1.y, s2.x, s2.y);
     if (!(std::fabs(area) > 0.0)) return false;
-    if (area > 0.0 && frame.cull_backfaces) return false;
+    if (is_hidden(frame, triangle, (area > 0.0) != frame.mirrored)) return false;
     return openrast::simd::triangle_pixel_bounds(s0.x, s0.y, s1.x, s1.y, s2.x, s2.y, rect, bounds, frame.sample_reach);
 }
 
@@ -620,7 +923,7 @@ __attribute__((noinline, cold)) void clip_triangle(const frame_t &frame, const P
  */
 template <typename Policy, typename Sink>
 void walk_triangles(const frame_t &frame, const Policy &policy, const size_t first, const size_t last, Sink &sink) {
-    const uint32_t *indexes = frame.mesh->indexes.data();
+    const uint32_t *indexes = frame.indexes;
     const uint16_t *outcodes = frame.scratch->outcodes.data();
 
     for (size_t t = first; t < last; ++t) {
@@ -757,13 +1060,13 @@ struct bin_sink_t {
 
     __always_inline void mesh_triangle(const size_t triangle, const uint32_t *corner) {
         pixel_rect_t bounds;
-        if (!visible_bounds(frame, screen[corner[0]], screen[corner[1]], screen[corner[2]], grid.screen, &bounds)) return;
+        if (!visible_bounds(frame, triangle, screen[corner[0]], screen[corner[1]], screen[corner[2]], grid.screen, &bounds)) return;
         add(static_cast<uint32_t>(triangle), bounds);
     }
 
     void clipped_triangle(const size_t triangle, const vec4f_t s0, const vec4f_t s1, const vec4f_t s2, const float *const *var) {
         pixel_rect_t bounds;
-        if (!visible_bounds(frame, s0, s1, s2, grid.screen, &bounds)) return;
+        if (!visible_bounds(frame, triangle, s0, s1, s2, grid.screen, &bounds)) return;
 
         clipped_triangle_t &out = chunk.clipped.emplace_back();
         out.screen[0] = s0;
@@ -868,6 +1171,22 @@ inline void materialize_samples(const frame_t &frame, const pixel_rect_t &rect, 
 }
 
 /**
+ * @brief the average of 4 colors for 8 pixels, every channel rounded to nearest
+ */
+__always_inline __m256i average_samples(const __m256i a, const __m256i b, const __m256i c, const __m256i d) {
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i two = _mm256_set1_epi16(2);
+    // every channel to 16 bits, unpack and pack work on the same 128 bit halves, so the pixels stay in order
+    __m256i low = _mm256_add_epi16(_mm256_add_epi16(_mm256_unpacklo_epi8(a, zero), _mm256_unpacklo_epi8(b, zero)),
+                                   _mm256_add_epi16(_mm256_unpacklo_epi8(c, zero), _mm256_unpacklo_epi8(d, zero)));
+    __m256i high = _mm256_add_epi16(_mm256_add_epi16(_mm256_unpackhi_epi8(a, zero), _mm256_unpackhi_epi8(b, zero)),
+                                    _mm256_add_epi16(_mm256_unpackhi_epi8(c, zero), _mm256_unpackhi_epi8(d, zero)));
+    low = _mm256_srli_epi16(_mm256_add_epi16(low, two), 2);
+    high = _mm256_srli_epi16(_mm256_add_epi16(high, two), 2);
+    return _mm256_packus_epi16(low, high);
+}
+
+/**
  * @brief fb gets the average of the 4 sample colors (every channel rounded to nearest), db the closest sample depth
  * @note 4 equal samples resolve to exactly that color and depth, so a pixel no triangle reached keeps its value
  */
@@ -883,8 +1202,6 @@ inline void resolve_samples(const frame_t &frame, const pixel_rect_t &rect) {
     const float *d2 = t.depth + 2 * t.plane;
     const float *d3 = t.depth + 3 * t.plane;
 
-    const __m256i zero = _mm256_setzero_si256();
-    const __m256i two = _mm256_set1_epi16(2);
     const auto load = [](const uint32_t *p) { return _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p)); };
 
     for (int32_t y = rect.min_y; y <= rect.max_y; ++y) {
@@ -893,18 +1210,8 @@ inline void resolve_samples(const frame_t &frame, const pixel_rect_t &rect) {
         const size_t end = row + static_cast<size_t>(rect.max_x) + 1;
 
         for (; i + 8 <= end; i += 8) {
-            const __m256i a = load(c0 + i);
-            const __m256i b = load(c1 + i);
-            const __m256i c = load(c2 + i);
-            const __m256i d = load(c3 + i);
-            // every channel to 16 bits, unpack and pack work on the same 128 bit halves, so the pixels stay in order
-            __m256i low = _mm256_add_epi16(_mm256_add_epi16(_mm256_unpacklo_epi8(a, zero), _mm256_unpacklo_epi8(b, zero)),
-                                           _mm256_add_epi16(_mm256_unpacklo_epi8(c, zero), _mm256_unpacklo_epi8(d, zero)));
-            __m256i high = _mm256_add_epi16(_mm256_add_epi16(_mm256_unpackhi_epi8(a, zero), _mm256_unpackhi_epi8(b, zero)),
-                                            _mm256_add_epi16(_mm256_unpackhi_epi8(c, zero), _mm256_unpackhi_epi8(d, zero)));
-            low = _mm256_srli_epi16(_mm256_add_epi16(low, two), 2);
-            high = _mm256_srli_epi16(_mm256_add_epi16(high, two), 2);
-            _mm256_storeu_si256(reinterpret_cast<__m256i *>(frame.fb->buffer + i), _mm256_packus_epi16(low, high));
+            const __m256i color = average_samples(load(c0 + i), load(c1 + i), load(c2 + i), load(c3 + i));
+            _mm256_storeu_si256(reinterpret_cast<__m256i *>(frame.fb->buffer + i), color);
 
             const __m256 depth = _mm256_min_ps(_mm256_min_ps(_mm256_loadu_ps(d0 + i), _mm256_loadu_ps(d1 + i)),
                                                _mm256_min_ps(_mm256_loadu_ps(d2 + i), _mm256_loadu_ps(d3 + i)));
@@ -952,20 +1259,22 @@ void draw_tile(const frame_t &frame, const Policy &policy, const std::vector<bin
     pixel_rect_t drawn = EMPTY_RECT;
     pixel_rect_t *track = msaa ? &drawn : nullptr;
 
-    const uint32_t *indexes = frame.mesh->indexes.data();
+    const uint32_t *indexes = frame.indexes;
     const vec4f_t *screen = frame.scratch->screen.data();
-    for (size_t c = 0; c < chunk_count; ++c) {
-        const bin_chunk_t &chunk = chunks[c];
-        for (const uint32_t entry : chunk.tiles[tile]) {
-            if (entry & CLIPPED_BIT) {
-                const clipped_triangle_t &clipped = chunk.clipped[entry & ~CLIPPED_BIT];
-                const float *var[3] = {clipped.var[0], clipped.var[1], clipped.var[2]};
-                draw_clipped_triangle(frame, policy, rect, clipped.triangle, clipped.screen[0], clipped.screen[1], clipped.screen[2], var, track);
-            } else {
-                draw_mesh_triangle(frame, policy, rect, screen, entry, &indexes[static_cast<size_t>(entry) * 3], track);
+    with_collector(frame, policy, [&](const Policy &p) {
+        for (size_t c = 0; c < chunk_count; ++c) {
+            const bin_chunk_t &chunk = chunks[c];
+            for (const uint32_t entry : chunk.tiles[tile]) {
+                if (entry & CLIPPED_BIT) {
+                    const clipped_triangle_t &clipped = chunk.clipped[entry & ~CLIPPED_BIT];
+                    const float *var[3] = {clipped.var[0], clipped.var[1], clipped.var[2]};
+                    draw_clipped_triangle(frame, p, rect, clipped.triangle, clipped.screen[0], clipped.screen[1], clipped.screen[2], var, track);
+                } else {
+                    draw_mesh_triangle(frame, p, rect, screen, entry, &indexes[static_cast<size_t>(entry) * 3], track);
+                }
             }
         }
-    }
+    });
 
     if (msaa) {
         // with a clear the rest of the tile still has to show it, fb wasn't cleared
@@ -987,14 +1296,16 @@ struct render_state_t {
     std::vector<bin_chunk_t> chunks;
     std::vector<tile_work_t> tile_order;
     std::vector<uint32_t> tile_entries;
+    std::vector<pbr_surface_t> surfaces; // those of the mesh, for SHADE_PBR
     msaa_buffers_t msaa;
 
     explicit render_state_t(const unsigned threads) : pool(threads) {}
 
     /**
      * @brief transforms the vertices of frame.mesh into scratch, on all threads
+     * @return whether some of the mesh is nearer than the near plane or behind the camera
      */
-    void transform(const frame_t &frame, const bool need_normals) {
+    bool transform(const frame_t &frame, const bool need_normals) {
         const size_t vertex_count = frame.mesh->vertex_count();
         scratch.screen.resize(vertex_count);
         scratch.outcodes.resize(vertex_count);
@@ -1004,13 +1315,15 @@ struct render_state_t {
 
         if (pool.size() > 1) {
             const size_t blocks = (vertex_count + VERTEX_BLOCK - 1) / VERTEX_BLOCK;
+            std::atomic<bool> cut{false};
             pool.parallel_for(blocks, [&](const size_t block, unsigned) {
                 const size_t first = block * VERTEX_BLOCK;
-                transform_vertices(frame, need_normals, &scratch, first, std::min(first + VERTEX_BLOCK, vertex_count));
+                const uint16_t codes = transform_vertices(frame, need_normals, &scratch, first, std::min(first + VERTEX_BLOCK, vertex_count));
+                if (codes & OUT_NEAR) cut.store(true, std::memory_order_relaxed);
             });
-        } else {
-            transform_vertices(frame, need_normals, &scratch, 0, vertex_count);
+            return cut.load(std::memory_order_relaxed);
         }
+        return (transform_vertices(frame, need_normals, &scratch, 0, vertex_count) & OUT_NEAR) != 0;
     }
 
     /**
@@ -1024,8 +1337,10 @@ struct render_state_t {
               msaa_buffers_t *samples) {
         const size_t triangle_count = frame.mesh->triangle_count();
         if (!tiled) {
-            direct_sink_t<Policy> sink{frame, policy, grid.screen, scratch.screen.data()};
-            walk_triangles(frame, policy, 0, triangle_count, sink);
+            with_collector(frame, policy, [&](const Policy &p) {
+                direct_sink_t<Policy> sink{frame, p, grid.screen, scratch.screen.data()};
+                walk_triangles(frame, p, 0, triangle_count, sink);
+            });
             return;
         }
 
@@ -1132,5 +1447,23 @@ void draw_textured(const textured_draw_t &d) {
 
 extern template void draw_textured<false>(const textured_draw_t &d);
 extern template void draw_textured<true>(const textured_draw_t &d);
+
+/**
+ * @brief what render_mesh() hands over to draw a mesh with SHADE_PBR
+ */
+struct pbr_draw_t {
+    render_state_t *state;
+    const frame_t *frame;
+    const tile_grid_t *grid;
+    bool tiled;               // see render_state_t::draw()
+    const color_t *clear_color;
+    msaa_buffers_t *samples;
+    const pbr_frame_t *pbr;   // its surfaces are in state->surfaces
+};
+
+/**
+ * @brief draws a mesh with SHADE_PBR. compiled in renderer_pbr.cpp, like the textured draws in files of their own
+ */
+void draw_pbr(const pbr_draw_t &d);
 
 } // namespace openrast::render_detail

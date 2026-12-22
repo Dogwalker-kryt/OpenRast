@@ -1,16 +1,21 @@
 /**
  * Tests for textures and materials: the pixel derivatives the fill loop gives textured shaders, mip levels,
  * the samplers and level selection, mtl and usemtl parsing, loading materials from disk, the mesh build with
- * materials and which way up a texture ends up on screen.
+ * materials, which way up a texture ends up on screen, and cutouts: the holes they leave in the image and in
+ * shadow maps.
  */
 
 #include "../src/render/material.hpp"
 #include "../src/render/mesh.hpp"
 #include "../src/render/renderer.hpp"
+#include "../src/render/shadow_map.hpp"
 #include "../src/render/texture_sample.hpp"
 #include "test_common.hpp"
+#include <unistd.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <string>
@@ -385,6 +390,129 @@ void test_samplers() {
 }
 
 /**
+ * @brief trilinear filtering of one channel in double, the lod clamped like the sampler does it
+ */
+double reference_trilinear(const texture_t &t, double lod, const double u, const double v, const int c) {
+    lod = std::min(std::max(lod, 0.0), static_cast<double>(t.levels - 1));
+    const int level0 = static_cast<int>(lod);
+    const int level1 = std::min(level0 + 1, t.levels - 1);
+    const double near = reference_bilinear(t, level0, u, v, c);
+    return near + (reference_bilinear(t, level1, u, v, c) - near) * (lod - level0);
+}
+
+/**
+ * @brief anisotropic filtering: how many samples, from which level and along which axis, for footprints of known
+ *        shape; the samples against trilinear ones in double; one sample is exactly trilinear; and derivatives that
+ *        are 0, nan or infinite get one sample and a color that makes sense
+ */
+void test_anisotropic() {
+    const texture_t t = texture_build(random_image(64, 64, 7));
+    std::mt19937 rng(5);
+    std::uniform_real_distribution<double> angle_dist(0.0, 6.283185307179586);
+    std::uniform_real_distribution<float> coord(-2.0f, 3.0f);
+    // long axis / short axis, away from whole numbers so that rounding errors can't change the count
+    const double ratios[] = {1.3, 1.9, 3.3, 3.9, 7.2, 7.8, 15.4, 40.0};
+
+    int wrong_counts = 0;
+    int wrong_axes = 0;
+    double worst_lod = 0.0;
+    double worst_color = 0.0;
+    for (int round = 0; round < 400; ++round) {
+        alignas(32) float us[8], vs[8], dudx[8], dvdx[8], dudy[8], dvdy[8];
+        int expected_count[8];
+        double expected_lod[8];
+        bool x_is_major[8];
+        for (int i = 0; i < 8; ++i) {
+            const double ratio = ratios[(round + i) % 8];
+            const double length = std::ldexp(0.75, static_cast<int>(rng() % 7)); // the long axis, 0.75 to 48 texels
+            const double angle = angle_dist(rng);
+            // the long axis at angle, the short one across it, as steps of u and v of the 64 x 64 texture
+            const float long_u = static_cast<float>(length * std::cos(angle) / 64.0);
+            const float long_v = static_cast<float>(length * std::sin(angle) / 64.0);
+            const float short_u = static_cast<float>(-length / ratio * std::sin(angle) / 64.0);
+            const float short_v = static_cast<float>(length / ratio * std::cos(angle) / 64.0);
+            x_is_major[i] = rng() % 2 == 0;
+            dudx[i] = x_is_major[i] ? long_u : short_u;
+            dvdx[i] = x_is_major[i] ? long_v : short_v;
+            dudy[i] = x_is_major[i] ? short_u : long_u;
+            dvdy[i] = x_is_major[i] ? short_v : long_v;
+            expected_count[i] = std::min(static_cast<int>(std::ceil(ratio)), TEXTURE_MAX_ANISOTROPY);
+            expected_lod[i] = std::log2(std::max(length / expected_count[i], length / ratio));
+            us[i] = coord(rng);
+            vs[i] = coord(rng);
+        }
+        const __m256 u = texture_wrap(_mm256_load_ps(us));
+        const __m256 v = texture_wrap(_mm256_load_ps(vs));
+        const anisotropy8_t a = texture_anisotropy(t, _mm256_load_ps(dudx), _mm256_load_ps(dvdx), _mm256_load_ps(dudy), _mm256_load_ps(dvdy));
+        const texel8_t s = texture_sample_anisotropic(t, u, v, _mm256_load_ps(dudx), _mm256_load_ps(dvdx), _mm256_load_ps(dudy), _mm256_load_ps(dvdy));
+
+        for (int i = 0; i < 8; ++i) {
+            const int count = static_cast<int>(lane(a.count, i));
+            wrong_counts += count != expected_count[i];
+            wrong_axes += lane(a.axis_u, i) != (x_is_major[i] ? dudx[i] : dudy[i]) || lane(a.axis_v, i) != (x_is_major[i] ? dvdx[i] : dvdy[i]);
+            worst_lod = std::max(worst_lod, std::fabs(lane(a.lod, i) - expected_lod[i]));
+            // the samples it should have taken with that count, level and axis, in double
+            for (int c = 0; c < 3; ++c) {
+                double sum = 0.0;
+                for (int k = 0; k < count; ++k) {
+                    const double offset = (k + 0.5) / count - 0.5;
+                    double su = lane(u, i) + offset * lane(a.axis_u, i);
+                    double sv = lane(v, i) + offset * lane(a.axis_v, i);
+                    su -= std::floor(su);
+                    sv -= std::floor(sv);
+                    sum += reference_trilinear(t, lane(a.lod, i), su, sv, c);
+                }
+                worst_color = std::max(worst_color, std::fabs(texel_channel(s, i, c) - sum / count));
+            }
+        }
+    }
+    CHECK(wrong_counts == 0, "anisotropic: %d footprints got the wrong number of samples", wrong_counts);
+    CHECK(wrong_axes == 0, "anisotropic: %d footprints got the wrong axis", wrong_axes);
+    CHECK(worst_lod < 0.002, "anisotropic: lod off by %g", worst_lod);
+    CHECK(worst_color < 0.02, "anisotropic: samples off by %g", worst_color);
+
+    // a round footprint, both axes the same length: one sample, bit for bit what trilinear gives
+    int different = 0;
+    for (int round = 0; round < 200; ++round) {
+        alignas(32) float us[8], vs[8], steps[8];
+        for (int i = 0; i < 8; ++i) {
+            steps[i] = std::ldexp(1.0f + static_cast<float>(rng() % 1000) / 1000.0f, static_cast<int>(rng() % 10) - 10);
+            us[i] = coord(rng);
+            vs[i] = coord(rng);
+        }
+        const __m256 u = texture_wrap(_mm256_load_ps(us));
+        const __m256 v = texture_wrap(_mm256_load_ps(vs));
+        const __m256 step = _mm256_load_ps(steps);
+        const __m256 zero = _mm256_setzero_ps();
+        const texel8_t aniso = texture_sample_anisotropic(t, u, v, step, zero, zero, step);
+        const texel8_t tri = texture_sample_trilinear(t, u, v, texture_lod(t, step, zero, zero, step));
+        for (int i = 0; i < 8; ++i) {
+            for (int c = 0; c < 3; ++c) different += texel_channel(aniso, i, c) != texel_channel(tri, i, c);
+        }
+    }
+    CHECK(different == 0, "anisotropic: %d channels of round footprints differ from trilinear", different);
+
+    // nothing, nan, infinite, too big to square, too small to square: one sample. only u changing: a line, as many
+    // samples as there can be
+    alignas(32) const float odd_dudx[8] = {0.0f, NAN, INFINITY, -INFINITY, 1e30f, -1e-30f, 0.0f, 3.0f};
+    alignas(32) const float odd_dvdy[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, NAN, 0.0f};
+    const __m256 zero = _mm256_setzero_ps();
+    const __m256 u = _mm256_set1_ps(0.3f);
+    const __m256 v = _mm256_set1_ps(0.7f);
+    const anisotropy8_t a = texture_anisotropy(t, _mm256_load_ps(odd_dudx), zero, zero, _mm256_load_ps(odd_dvdy));
+    const texel8_t s = texture_sample_anisotropic(t, u, v, _mm256_load_ps(odd_dudx), zero, zero, _mm256_load_ps(odd_dvdy));
+    for (int i = 0; i < 8; ++i) {
+        const float expected = i == 7 ? static_cast<float>(TEXTURE_MAX_ANISOTROPY) : 1.0f;
+        CHECK(lane(a.count, i) == expected, "anisotropic: du/dx %g, dv/dy %g gives %g samples, expected %g", odd_dudx[i], odd_dvdy[i],
+              lane(a.count, i), expected);
+        for (int c = 0; c < 3; ++c) {
+            const double value = texel_channel(s, i, c);
+            CHECK(value >= 0.0 && value <= 255.0, "anisotropic: du/dx %g, dv/dy %g gives channel %d = %g", odd_dudx[i], odd_dvdy[i], c, value);
+        }
+    }
+}
+
+/**
  * @brief every level a different gray, so the result tells which levels got used and how much of each.
  *        10 levels, the ones past 7 come from the second half of the level tables
  */
@@ -441,12 +569,12 @@ void test_mtl_parse() {
     if (m.size() != 3) return;
     CHECK(m[0].name == "Red Paint", "mtl: name '%s'", m[0].name.c_str());
     CHECK(m[0].diffuse.x == 0.8f && m[0].diffuse.y == 0.1f && m[0].diffuse.z == 0.05f, "mtl: Kd %g %g %g", m[0].diffuse.x, m[0].diffuse.y, m[0].diffuse.z);
-    CHECK(m[0].diffuse_map == "textures/Red Wood.png", "mtl: map '%s'", m[0].diffuse_map.c_str());
-    CHECK(m[0].uv_scale.x == 2.0f && m[0].uv_scale.y == 3.0f, "mtl: -s %g %g", m[0].uv_scale.x, m[0].uv_scale.y);
-    CHECK(m[0].uv_offset.x == 0.5f && m[0].uv_offset.y == -0.25f, "mtl: -o %g %g", m[0].uv_offset.x, m[0].uv_offset.y);
-    CHECK(m[1].name == "plain" && m[1].diffuse.y == 0.5f && m[1].diffuse_map.empty(), "mtl: plain is '%s' map '%s'", m[1].name.c_str(), m[1].diffuse_map.c_str());
-    CHECK(m[2].name == "empty" && m[2].diffuse.x == 1.0f && m[2].diffuse_map.empty() && m[2].uv_scale.x == 1.0f,
-          "mtl: empty got Kd %g map '%s'", m[2].diffuse.x, m[2].diffuse_map.c_str());
+    CHECK(m[0].diffuse_map.file == "textures/Red Wood.png", "mtl: map '%s'", m[0].diffuse_map.file.c_str());
+    CHECK(m[0].diffuse_map.uv_scale.x == 2.0f && m[0].diffuse_map.uv_scale.y == 3.0f, "mtl: -s %g %g", m[0].diffuse_map.uv_scale.x, m[0].diffuse_map.uv_scale.y);
+    CHECK(m[0].diffuse_map.uv_offset.x == 0.5f && m[0].diffuse_map.uv_offset.y == -0.25f, "mtl: -o %g %g", m[0].diffuse_map.uv_offset.x, m[0].diffuse_map.uv_offset.y);
+    CHECK(m[1].name == "plain" && m[1].diffuse.y == 0.5f && m[1].diffuse_map.file.empty(), "mtl: plain is '%s' map '%s'", m[1].name.c_str(), m[1].diffuse_map.file.c_str());
+    CHECK(m[2].name == "empty" && m[2].diffuse.x == 1.0f && m[2].diffuse_map.file.empty() && m[2].diffuse_map.uv_scale.x == 1.0f,
+          "mtl: empty got Kd %g map '%s'", m[2].diffuse.x, m[2].diffuse_map.file.c_str());
 }
 
 void test_obj_materials() {
@@ -513,8 +641,11 @@ void test_materials_load() {
 
     mesh_t mesh;
     CHECK(mesh_build(&model, &library, CREASE, &mesh), "materials: mesh build failed");
-    const std::vector<uint32_t> expected = {1, 1, 0, 0, 0, 0};
-    CHECK(mesh.textured() && mesh.textures.size() == 2 && mesh.triangle_textures == expected, "materials: textures of the triangles are wrong");
+    const std::vector<uint32_t> expected = {1, 2, 0, 0, 0, 0}; // the same image, but wood has -clamp on
+    CHECK(mesh.textured() && mesh.textures.size() == 3 && mesh.triangle_textures == expected, "materials: textures of the triangles are wrong");
+    if (mesh.textures.size() == 3) {
+        CHECK(mesh.textures[1].sampler.wrap_u == WRAP_CLAMP && mesh.textures[1].sampler.wrap_v == WRAP_CLAMP && mesh.textures[2].sampler.is_plain(), "materials: -clamp");
+    }
     obj_free(&model);
 
     CHECK(find_file("").empty(), "find_file: empty path");
@@ -883,6 +1014,707 @@ void test_vertex_color_scale() {
     }
 }
 
+// ---- cutouts ----
+
+/**
+ * @brief how fast the alpha changes along u and v, per whole texture
+ */
+struct slope_t {
+    double du = 0.0, dv = 0.0;
+};
+
+/**
+ * @brief the slope of bilinear filtering: between the texel centers around u and v the blend is linear along each
+ * @return false right at a texel center, where the slope jumps and rounding decides which one counts
+ */
+bool reference_bilinear_slope(const texture_t &t, const int level, const double u, const double v, slope_t *slope) {
+    const double w = t.level_width[level], h = t.level_height[level];
+    const double x = std::floor(u * w - 0.5), y = std::floor(v * h - 0.5);
+    slope->du = (reference_bilinear(t, level, (x + 1.5) / w, v, 3) - reference_bilinear(t, level, (x + 0.5) / w, v, 3)) * w;
+    slope->dv = (reference_bilinear(t, level, u, (y + 1.5) / h, 3) - reference_bilinear(t, level, u, (y + 0.5) / h, 3)) * h;
+    const double fx = u * w - 0.5 - x, fy = v * h - 0.5 - y;
+    return std::min(fx, fy) > 1e-3 && std::max(fx, fy) < 1.0 - 1e-3;
+}
+
+bool reference_trilinear_slope(const texture_t &t, double lod, const double u, const double v, slope_t *slope) {
+    lod = std::min(std::max(lod, 0.0), static_cast<double>(t.levels - 1));
+    const int level0 = static_cast<int>(lod);
+    slope_t near, far;
+    const bool near_smooth = reference_bilinear_slope(t, level0, u, v, &near);
+    const bool far_smooth = reference_bilinear_slope(t, std::min(level0 + 1, t.levels - 1), u, v, &far);
+    slope->du = near.du + (far.du - near.du) * (lod - level0);
+    slope->dv = near.dv + (far.dv - near.dv) * (lod - level0);
+    return near_smooth && far_smooth;
+}
+
+/**
+ * @brief the alpha from the samplers is filtered just like the color: a texture whose alpha is its red gives the
+ *        same numbers for both, to the bit, with every filter. and bilinear, and the slope of the alpha with every
+ *        filter, against references in double
+ */
+void test_alpha_samplers() {
+    image_t image = random_image(37, 23, 5);
+    for (uint32_t &p : image.pixels) p = (p & 0x00FFFFFFu) | (((p >> 16) & 0xFF) << 24);
+    const texture_t t = texture_build(image);
+    std::mt19937 rng(21);
+    std::uniform_real_distribution<float> coord(-3.0f, 4.0f);
+    std::uniform_real_distribution<float> lod_dist(-1.0f, static_cast<float>(t.levels) + 0.5f);
+    std::uniform_real_distribution<float> step(-0.25f, 0.25f);
+
+    int differ = 0;
+    double worst = 0.0;
+    for (int round = 0; round < 1000; ++round) {
+        alignas(32) float us[8], vs[8], lods[8], d[4][8];
+        alignas(32) int32_t levels[8];
+        for (int i = 0; i < 8; ++i) {
+            us[i] = coord(rng);
+            vs[i] = coord(rng);
+            lods[i] = lod_dist(rng);
+            levels[i] = static_cast<int32_t>(rng() % static_cast<uint32_t>(t.levels));
+            // footprints from a quarter of the texture down to less than a texel, round and long
+            const float scale = std::ldexp(1.0f, -static_cast<int>(rng() % 8));
+            for (float(&k)[8] : d) k[i] = step(rng) * scale;
+        }
+        const __m256 u = texture_wrap(_mm256_load_ps(us));
+        const __m256 v = texture_wrap(_mm256_load_ps(vs));
+        const __m256i level = _mm256_load_si256(reinterpret_cast<const __m256i *>(levels));
+        const __m256 lod = _mm256_load_ps(lods);
+        const __m256 dudx = _mm256_load_ps(d[0]), dvdx = _mm256_load_ps(d[1]), dudy = _mm256_load_ps(d[2]), dvdy = _mm256_load_ps(d[3]);
+
+        const texel8_t color[4] = {texture_sample_nearest(t, u, v), texture_sample_bilinear(t, u, v, level), texture_sample_trilinear(t, u, v, lod),
+                                   texture_sample_anisotropic(t, u, v, dudx, dvdx, dudy, dvdy)};
+        const alpha8_t alpha[4] = {texture_sample_nearest<alpha8_t>(t, u, v), texture_sample_bilinear<alpha8_t>(t, u, v, level),
+                                   texture_sample_trilinear<alpha8_t>(t, u, v, lod), texture_sample_anisotropic<alpha8_t>(t, u, v, dudx, dvdx, dudy, dvdy)};
+        for (int f = 0; f < 4; ++f) {
+            for (int i = 0; i < 8; ++i) differ += lane(color[f].r, i) != lane(alpha[f].a, i);
+        }
+        for (int i = 0; i < 8; ++i) worst = std::max(worst, std::fabs(lane(alpha[1].a, i) - reference_bilinear(t, levels[i], lane(u, i), lane(v, i), 3)));
+    }
+    CHECK(differ == 0, "alpha samplers: %d lanes differ from the red of the same texels", differ);
+    CHECK(worst < 0.01, "alpha samplers: bilinear off by %g", worst);
+
+    // with its slope: the same alpha, no slope for nearest and the exact slope of what the other filters blend
+    int alpha_differs = 0, nearest_sloped = 0, not_finite = 0;
+    int compared[3] = {};
+    double worst_slope[3] = {};
+    for (int round = 0; round < 1000; ++round) {
+        alignas(32) float us[8], vs[8], lods[8], d[4][8];
+        alignas(32) int32_t levels[8];
+        for (int i = 0; i < 8; ++i) {
+            us[i] = coord(rng);
+            vs[i] = coord(rng);
+            lods[i] = lod_dist(rng);
+            levels[i] = static_cast<int32_t>(rng() % static_cast<uint32_t>(t.levels));
+            const float scale = std::ldexp(1.0f, -static_cast<int>(rng() % 8));
+            for (float(&k)[8] : d) k[i] = step(rng) * scale;
+        }
+        const __m256 u = texture_wrap(_mm256_load_ps(us));
+        const __m256 v = texture_wrap(_mm256_load_ps(vs));
+        const __m256i level = _mm256_load_si256(reinterpret_cast<const __m256i *>(levels));
+        const __m256 lod = _mm256_load_ps(lods);
+        const __m256 dudx = _mm256_load_ps(d[0]), dvdx = _mm256_load_ps(d[1]), dudy = _mm256_load_ps(d[2]), dvdy = _mm256_load_ps(d[3]);
+
+        const alpha8_t alpha[4] = {texture_sample_nearest<alpha8_t>(t, u, v), texture_sample_bilinear<alpha8_t>(t, u, v, level),
+                                   texture_sample_trilinear<alpha8_t>(t, u, v, lod), texture_sample_anisotropic<alpha8_t>(t, u, v, dudx, dvdx, dudy, dvdy)};
+        const alpha_slope8_t sloped[4] = {texture_sample_nearest<alpha_slope8_t>(t, u, v), texture_sample_bilinear<alpha_slope8_t>(t, u, v, level),
+                                          texture_sample_trilinear<alpha_slope8_t>(t, u, v, lod),
+                                          texture_sample_anisotropic<alpha_slope8_t>(t, u, v, dudx, dvdx, dudy, dvdy)};
+        const anisotropy8_t footprint = texture_anisotropy(t, dudx, dvdx, dudy, dvdy);
+        for (int i = 0; i < 8; ++i) {
+            for (int f = 0; f < 4; ++f) {
+                alpha_differs += lane(alpha[f].a, i) != lane(sloped[f].a, i);
+                not_finite += !std::isfinite(lane(sloped[f].da_du, i)) || !std::isfinite(lane(sloped[f].da_dv, i));
+            }
+            nearest_sloped += lane(sloped[0].da_du, i) != 0.0f || lane(sloped[0].da_dv, i) != 0.0f;
+
+            // the slopes in double, compared per texel of level 0
+            const double u0 = lane(u, i), v0 = lane(v, i);
+            slope_t expected[3];
+            bool smooth[3];
+            smooth[0] = reference_bilinear_slope(t, levels[i], u0, v0, &expected[0]);
+            smooth[1] = reference_trilinear_slope(t, lods[i], u0, v0, &expected[1]);
+            smooth[2] = true;
+            const int count = static_cast<int>(lane(footprint.count, i));
+            for (int k = 0; k < count; ++k) {
+                const double offset = (k + 0.5) / count - 0.5;
+                slope_t one;
+                smooth[2] = reference_trilinear_slope(t, lane(footprint.lod, i), u0 + offset * lane(footprint.axis_u, i),
+                                                      v0 + offset * lane(footprint.axis_v, i), &one) && smooth[2];
+                expected[2].du += one.du / count;
+                expected[2].dv += one.dv / count;
+            }
+            for (int f = 0; f < 3; ++f) {
+                if (!smooth[f]) continue;
+                worst_slope[f] = std::max({worst_slope[f], std::fabs(lane(sloped[f + 1].da_du, i) - expected[f].du) / t.level_width[0],
+                                           std::fabs(lane(sloped[f + 1].da_dv, i) - expected[f].dv) / t.level_height[0]});
+                ++compared[f];
+            }
+        }
+    }
+    CHECK(alpha_differs == 0 && nearest_sloped == 0 && not_finite == 0,
+          "alpha slope samplers: %d alphas differ from alpha8_t, %d nearest ones have a slope, %d slopes not finite", alpha_differs,
+          nearest_sloped, not_finite);
+    const char *names[3] = {"bilinear", "trilinear", "anisotropic"};
+    for (int f = 0; f < 3; ++f) {
+        CHECK(compared[f] > 6500 && worst_slope[f] < 0.01, "alpha slope samplers: %s slope off by %g per texel (%d of 8000 compared)", names[f],
+              worst_slope[f], compared[f]);
+    }
+}
+
+/**
+ * @brief the share of the texels of a level that are solid, alpha at least cutoff * 255
+ */
+double level_coverage(const texture_t &t, const int level, const float cutoff) {
+    const uint32_t *texels = &t.texels[static_cast<size_t>(t.level_offset[level])];
+    const size_t n = static_cast<size_t>(t.level_width[level]) * static_cast<size_t>(t.level_height[level]);
+    size_t solid = 0;
+    for (size_t i = 0; i < n; ++i) solid += static_cast<float>(texels[i] >> 24) >= cutoff * 255.0f;
+    return static_cast<double>(solid) / static_cast<double>(n);
+}
+
+/**
+ * @brief the mip levels of a cutout keep about as much of it solid as level 0, while plain averaging thins thin
+ *        things out. level 0 and the colors stay as they are, and a texture that needs nothing gets nothing
+ */
+void test_keep_coverage() {
+    // thin random strokes with soft edges, like leaves and grass: solid a texel wide, see-through 1.25 texels from
+    // their middle
+    image_t image = random_image(256, 256, 9);
+    std::vector<float> alpha(256 * 256, 0.0f);
+    std::mt19937 rng(17);
+    std::uniform_real_distribution<float> where(0.0f, 256.0f);
+    std::uniform_real_distribution<float> angle(0.0f, 6.2831853f);
+    for (int stroke = 0; stroke < 150; ++stroke) {
+        const float x0 = where(rng), y0 = where(rng), a = angle(rng);
+        for (int step = 0; step < 120; ++step) {
+            const float x = x0 + std::cos(a) * static_cast<float>(step) * 0.5f, y = y0 + std::sin(a) * static_cast<float>(step) * 0.5f;
+            for (int dy = -2; dy <= 2; ++dy) {
+                for (int dx = -2; dx <= 2; ++dx) {
+                    const int px = static_cast<int>(std::floor(x)) + dx, py = static_cast<int>(std::floor(y)) + dy;
+                    if (px < 0 || py < 0 || px >= 256 || py >= 256) continue;
+                    const float cx = static_cast<float>(px) + 0.5f - x, cy = static_cast<float>(py) + 0.5f - y;
+                    float &out = alpha[static_cast<size_t>(py) * 256 + px];
+                    out = std::max(out, std::min(std::max((1.25f - std::sqrt(cx * cx + cy * cy)) / 0.75f, 0.0f), 1.0f));
+                }
+            }
+        }
+    }
+    for (size_t i = 0; i < alpha.size(); ++i) {
+        image.pixels[i] = (image.pixels[i] & 0x00FFFFFFu) | (static_cast<uint32_t>(alpha[i] * 255.0f + 0.5f) << 24);
+    }
+
+    const texture_t plain = texture_build(image);
+    for (const float cutoff : {0.5f, 0.25f, 0.8f}) {
+        texture_t t = plain;
+        t.alpha_cutoff = cutoff;
+        texture_keep_coverage(&t);
+        const double wanted = level_coverage(t, 0, cutoff);
+        CHECK(wanted > 0.1 && wanted < 0.5, "keep coverage: level 0 is %.3f solid", wanted);
+
+        int colors_changed = 0;
+        for (size_t i = 0; i < t.texels.size(); ++i) colors_changed += (t.texels[i] & 0x00FFFFFFu) != (plain.texels[i] & 0x00FFFFFFu);
+        CHECK(colors_changed == 0 && std::equal(plain.texels.begin(), plain.texels.begin() + 256 * 256, t.texels.begin()),
+              "keep coverage: cutoff %g changed %d colors or level 0", cutoff, colors_changed);
+
+        // down to 16 x 16 the levels are as solid as level 0, give or take a texel and 2 %
+        for (int level = 1; level <= 4; ++level) {
+            const double got = level_coverage(t, level, cutoff);
+            const double n = static_cast<double>(t.level_width[level]) * static_cast<double>(t.level_height[level]);
+            CHECK(std::fabs(got - wanted) <= 0.02 + 1.0 / n, "keep coverage: cutoff %g, level %d is %.3f solid, level 0 %.3f", cutoff, level, got, wanted);
+        }
+        // the plain levels lose most of the thin strokes
+        if (cutoff == 0.5f) {
+            const double lost = level_coverage(plain, 3, cutoff);
+            CHECK(lost < wanted * 0.5, "keep coverage: plain level 3 is %.3f solid, level 0 %.3f, the test proves nothing", lost, wanted);
+        }
+    }
+
+    // no cutoff, a cutoff past 1, or levels as solid as level 0 already: nothing changes
+    texture_t t = plain;
+    texture_keep_coverage(&t);
+    CHECK(t.texels == plain.texels, "keep coverage: changed a texture without a cutoff");
+    t.alpha_cutoff = 1.5f;
+    texture_keep_coverage(&t);
+    CHECK(t.texels == plain.texels, "keep coverage: changed a texture that has no solid texel");
+    image_t halves = random_image(64, 64, 10);
+    for (uint32_t i = 0; i < 64 * 64; ++i) halves.pixels[i] = (halves.pixels[i] & 0x00FFFFFFu) | (i % 64 < 32 ? 0u : 0xFF000000u);
+    const texture_t even = texture_build(halves);
+    t = even;
+    t.alpha_cutoff = 0.5f;
+    texture_keep_coverage(&t);
+    CHECK(t.texels == even.texels, "keep coverage: changed levels that were as solid as level 0");
+
+    // everything see-through or everything solid stays that way on every level
+    for (const uint32_t alpha : {0u, 255u}) {
+        image_t flat = random_image(32, 32, 11);
+        for (uint32_t &p : flat.pixels) p = (p & 0x00FFFFFFu) | (alpha << 24);
+        t = texture_build(flat);
+        t.alpha_cutoff = 0.5f;
+        texture_keep_coverage(&t);
+        for (int level = 0; level < t.levels; ++level) {
+            CHECK(level_coverage(t, level, 0.5f) == (alpha ? 1.0 : 0.0), "keep coverage: alpha %u, level %d", alpha, level);
+        }
+    }
+}
+
+/**
+ * @brief the texture of the cutout tests: red, and on its left half (u < 0.5) see-through and green, so that drawing
+ *        a pixel there would show
+ */
+image_t half_cutout_image() {
+    image_t image;
+    image.width = 8;
+    image.height = 8;
+    for (uint32_t i = 0; i < 64; ++i) image.pixels.push_back(i % 8 < 4 ? 0x0000FF00u : 0xFFFF0000u);
+    return image;
+}
+
+image_t solid_image(const uint32_t color) {
+    image_t image;
+    image.width = 2;
+    image.height = 2;
+    image.pixels.assign(4, color);
+    return image;
+}
+
+/**
+ * @brief obj text with materials front (image 0, the cutout) and back (image 1, solid), and a mesh of it
+ */
+mesh_t cutout_mesh(const std::string &text, const float cutoff) {
+    obj_model model{};
+    CHECK(load_obj_text(text.c_str(), &model) && model.material_name_count == 2, "cutout: parse failed");
+    material_library_t library;
+    library.materials.resize(2);
+    library.materials[0].image = 0;
+    library.materials[0].alpha_cutoff = cutoff;
+    library.materials[1].image = 1;
+    library.images = {half_cutout_image(), solid_image(0xFF0000FFu)};
+    mesh_t mesh;
+    CHECK(mesh_build(&model, &library, CREASE, &mesh), "cutout: build failed");
+    obj_free(&model);
+    return mesh;
+}
+
+/**
+ * @brief a square at z = 0.25 that shows the whole cutout texture, and a bigger blue one at z = -0.25 behind it.
+ *        front false leaves out the faces of the front one, its material stays
+ */
+mesh_t cutout_scene(const bool front, const float cutoff) {
+    std::string text = "v -1 -1 0.25\nv 1 -1 0.25\nv 1 1 0.25\nv -1 1 0.25\nv -1.5 -1.5 -0.25\nv 1.5 -1.5 -0.25\nv 1.5 1.5 -0.25\nv -1.5 1.5 -0.25\n"
+                       "vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nvn 0 0 1\nusemtl front\n";
+    if (front) text += "f 1/1/1 2/2/1 3/3/1 4/4/1\n";
+    return cutout_mesh(text + "usemtl back\nf 5/1/1 6/2/1 7/3/1 8/4/1\n", cutoff);
+}
+
+/**
+ * @brief a cutout square in front of a solid one, and first in the mesh: where its texture is see-through the one
+ *        behind shows, color and depth exactly as if the front one weren't there; where it is solid it looks exactly
+ *        like a square that isn't a cutout. every shading (the normals view too), filter, msaa and thread count
+ */
+void test_cutout_render() {
+    const mesh_t scene = cutout_scene(true, 0.5f);
+    const mesh_t back_only = cutout_scene(false, 0.5f);
+    const mesh_t solid = cutout_scene(true, 0.0f);
+    CHECK(scene.textures.size() == 3 && scene.textures[1].alpha_cutoff == 0.5f && scene.textures[2].alpha_cutoff == 0.0f &&
+              solid.textures[1].alpha_cutoff == 0.0f,
+          "cutout render: the cutoffs of the textures");
+
+    constexpr uint32_t S = 64;
+    buffers_t a(S, S), b(S, S), c(S, S);
+    const mat4f_t identity = mat4f_identity();
+    const color_t background = 0xFF202020u;
+    camera_t camera;
+    camera.distance = 3.0f;
+    camera.yaw = 0.0f;
+    camera.pitch = 0.0f;
+
+    for (const unsigned threads : {1u, 3u}) {
+        renderer_t renderer(threads);
+        for (const shade_mode_t shade : {SHADE_FLAT, SHADE_SMOOTH, SHADE_NORMALS}) {
+            for (int filter = 0; filter < FILTER_COUNT; ++filter) {
+                for (const uint8_t msaa : {uint8_t{1}, uint8_t{4}}) {
+                    render_settings_t settings;
+                    settings.shade = shade;
+                    settings.filter = static_cast<texture_filter_t>(filter);
+                    settings.msaa = msaa;
+                    // the normals view shows both squares in the same color
+                    const bool colored = shade != SHADE_NORMALS;
+                    renderer.render_mesh(a.fb, a.db, &scene, &identity, &camera, &settings, &background);
+                    renderer.render_mesh(b.fb, b.db, &back_only, &identity, &camera, &settings, &background);
+                    renderer.render_mesh(c.fb, c.db, &solid, &identity, &camera, &settings, &background);
+
+                    // the front square covers x and y from about 11 to 53, see-through from 14 to 29 (the texture
+                    // repeats, at its very edges the filters blend in the other side) and solid from 35 to 50
+                    int hole_wrong = 0, hole_blue = 0, hole_differs = 0;
+                    int solid_wrong = 0, solid_red = 0;
+                    for (uint32_t y = 16; y < 48; ++y) {
+                        for (uint32_t x = 16; x < 28; ++x) {
+                            const uint32_t p = y * S + x;
+                            const uint32_t color = a.fb->buffer[p];
+                            hole_wrong += color != b.fb->buffer[p] || a.db->buffer[p] != b.db->buffer[p];
+                            hole_differs += (color != c.fb->buffer[p] || !colored) && a.db->buffer[p] > c.db->buffer[p];
+                            hole_blue += channel(color, 0) > channel(color, 2) + 80 || !colored;
+                        }
+                        for (uint32_t x = 36; x < 48; ++x) {
+                            const uint32_t p = y * S + x;
+                            const uint32_t color = a.fb->buffer[p];
+                            solid_wrong += color != c.fb->buffer[p] || a.db->buffer[p] != c.db->buffer[p];
+                            solid_red += channel(color, 2) > channel(color, 0) + 80 || !colored;
+                        }
+                    }
+                    constexpr int AREA = 32 * 12;
+                    CHECK(hole_wrong == 0 && hole_blue == AREA && hole_differs == AREA,
+                          "cutout render: %s, %s, msaa %d, %u threads: %d pixels of the hole wrong, %d blue, %d behind the solid square",
+                          shade_mode_name(shade), texture_filter_name(settings.filter), msaa, threads, hole_wrong, hole_blue, hole_differs);
+                    CHECK(solid_wrong == 0 && solid_red == AREA, "cutout render: %s, %s, msaa %d, %u threads: %d solid pixels wrong, %d red",
+                          shade_mode_name(shade), texture_filter_name(settings.filter), msaa, threads, solid_wrong, solid_red);
+                }
+            }
+        }
+    }
+}
+
+/**
+ * @brief msaa smooths the edge of a hole like the edge of a triangle: every sample is see-through or solid by where it
+ *        lies itself. the border between the halves of the cutout square runs slightly slanted across the screen, so
+ *        the pixels along it have 0 to 4 solid samples and have to show exactly that share of the square and of the
+ *        one behind it. nearest filtering has no slope to follow, there the whole pixel is what its center is, like
+ *        without msaa
+ * @param per_x, per_y a point x right of and y below the middle of the screen is solid where per_x * x + per_y * y > 0
+ */
+void test_cutout_msaa_edges(const int per_x, const int per_y) {
+    // the camera sees the front square as exactly 40 x 40 pixels. its texture is solid where u > 0.5
+    std::string squares = "v -1.25 -1.25 1\nv 1.25 -1.25 1\nv 1.25 1.25 1\nv -1.25 1.25 1\nv -2 -2 -1\nv 2 -2 -1\nv 2 2 -1\nv -2 2 -1\n"
+                          "vn 0 0 1\nvn 0.6 0 0.8\n";
+    for (const int corner : {0, 1, 2, 3}) {
+        const int right = corner == 1 || corner == 2 ? 1 : -1, down = corner < 2 ? 1 : -1;
+        squares += "vt " + std::to_string(0.5 + 0.01 * (per_x * right + per_y * down)) + " 0\n";
+    }
+    const std::string front = "usemtl front\nf 1/1/2 2/2/2 3/3/2 4/4/2\n";
+    const std::string back = "usemtl back\nf 5/1/1 6/2/1 7/3/1 8/4/1\n";
+    const mesh_t scene = cutout_mesh(squares + front + back, 0.5f);
+    const mesh_t back_only = cutout_mesh(squares + "usemtl front\n" + back, 0.5f);
+    const mesh_t solid = cutout_mesh(squares + front + back, 0.0f);
+
+    constexpr int S = 64;
+    buffers_t a(S, S), b(S, S), c(S, S);
+    const mat4f_t identity = mat4f_identity();
+    const color_t background = 0xFF202020u;
+    camera_t camera;
+    camera.fov_y = 1.5707963f;
+    camera.distance = 3.0f;
+    camera.yaw = 0.0f;
+    camera.pitch = 0.0f;
+    renderer_t renderer(1);
+
+    for (const shade_mode_t shade : {SHADE_FLAT, SHADE_SMOOTH, SHADE_NORMALS}) {
+        for (int filter = 0; filter < FILTER_COUNT; ++filter) {
+            for (const uint8_t msaa : {uint8_t{1}, uint8_t{4}}) {
+                render_settings_t settings;
+                settings.shade = shade;
+                settings.filter = static_cast<texture_filter_t>(filter);
+                settings.msaa = msaa;
+                renderer.render_mesh(a.fb, a.db, &scene, &identity, &camera, &settings, &background);
+                renderer.render_mesh(b.fb, b.db, &back_only, &identity, &camera, &settings, &background);
+                renderer.render_mesh(c.fb, c.db, &solid, &identity, &camera, &settings, &background);
+
+                const bool smooth = msaa == 4 && filter != FILTER_NEAREST;
+                int pixels[5] = {}; // with 0 to 4 solid samples
+                int wrong = 0, wrong_depth = 0;
+                for (int y = 13; y < 51; ++y) {
+                    for (int x = 13; x < 51; ++x) {
+                        uint32_t share = 0;
+                        bool on_border = false;
+                        for (int s = 0; s < 4; ++s) {
+                            // in 1/16 pixel, all exact
+                            const float sample_x = smooth ? openrast::simd::MSAA_SAMPLE_X[s] : 0.0f;
+                            const float sample_y = smooth ? openrast::simd::MSAA_SAMPLE_Y[s] : 0.0f;
+                            const int side = per_x * static_cast<int>(16.0f * (static_cast<float>(x - S / 2) + 0.5f + sample_x)) +
+                                             per_y * static_cast<int>(16.0f * (static_cast<float>(y - S / 2) + 0.5f + sample_y));
+                            share += side > 0;
+                            on_border = on_border || std::abs(side) < 4; // about 1/100 pixel, rounding decides
+                        }
+                        if (on_border) continue;
+                        ++pixels[share];
+
+                        const size_t p = static_cast<size_t>(y) * S + static_cast<size_t>(x);
+                        for (int k = 0; k < 3; ++k) {
+                            const uint32_t mix = share * channel(c.fb->buffer[p], k) + (4 - share) * channel(b.fb->buffer[p], k);
+                            wrong += channel(a.fb->buffer[p], k) != (mix + 2) / 4;
+                        }
+                        wrong_depth += a.db->buffer[p] != (share > 0 ? c.db : b.db)->buffer[p];
+                    }
+                }
+                CHECK(wrong == 0 && wrong_depth == 0, "cutout msaa edges: %s, %s, msaa %d: %d channels and %d depths wrong", shade_mode_name(shade),
+                      texture_filter_name(settings.filter), msaa, wrong, wrong_depth);
+                const int fewest = std::min({pixels[1], pixels[2], pixels[3]}), most = std::max({pixels[1], pixels[2], pixels[3]});
+                CHECK(pixels[0] > 600 && pixels[4] > 600 && (smooth ? fewest >= 5 : most == 0),
+                      "cutout msaa edges: %s, %s, msaa %d: %d %d %d %d %d pixels with 0 to 4 solid samples", shade_mode_name(shade),
+                      texture_filter_name(settings.filter), msaa, pixels[0], pixels[1], pixels[2], pixels[3], pixels[4]);
+            }
+        }
+    }
+}
+
+/**
+ * @brief the texel of the shadow map world point p falls into
+ */
+float shadow_depth_at(const shadow_map_t &map, const vec3f_t p) {
+    const mat4f_t &m = map.world_to_texel;
+    const float x = m.m[0][0] * p.x + m.m[0][1] * p.y + m.m[0][2] * p.z + m.m[0][3];
+    const float y = m.m[1][0] * p.x + m.m[1][1] * p.y + m.m[1][2] * p.z + m.m[1][3];
+    const int i = static_cast<int>(std::floor(x));
+    const int j = static_cast<int>(std::floor(y));
+    if (i < 0 || j < 0 || i >= static_cast<int>(map.size) || j >= static_cast<int>(map.size)) return NAN;
+    return map.depth[static_cast<size_t>(j) * map.size + i];
+}
+
+/**
+ * @brief the light comes through the holes of a cutout: its shadow map is empty there and the same as without the
+ *        cutout everywhere else. and a closed box with a cutout lid casts with its back faces too: through the hole
+ *        the light falls on the inside of its floor
+ */
+void test_cutout_shadows() {
+    lighting_t lighting;
+    lighting.lights[0].direction = {0.0f, 1.0f, 0.0f};
+    lighting.lights[0].follow_camera = false;
+    camera_t camera;
+    const mat4f_t identity = mat4f_identity();
+
+    // a square at y = 0.25 facing up, u along x: the hole is where x < 0
+    const std::string square = "v -0.5 0.25 0.5\nv 0.5 0.25 0.5\nv 0.5 0.25 -0.5\nv -0.5 0.25 -0.5\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nvn 0 1 0\n"
+                               "usemtl front\nf 1/1/1 2/2/1 3/3/1 4/4/1\nusemtl back\n";
+    // a box with sides of 1, the lid at y = 0.5 is the cutout, u along x again
+    const std::string box = "v -0.5 -0.5 -0.5\nv 0.5 -0.5 -0.5\nv 0.5 0.5 -0.5\nv -0.5 0.5 -0.5\n"
+                            "v -0.5 -0.5 0.5\nv 0.5 -0.5 0.5\nv 0.5 0.5 0.5\nv -0.5 0.5 0.5\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\n"
+                            "usemtl front\nf 4/1 8/4 7/3 3/2\n"
+                            "usemtl back\nf 5/1 6/2 7/3 8/4\nf 2/1 1/2 4/3 3/4\nf 2/1 3/2 7/3 6/4\nf 1/1 5/2 8/3 4/4\nf 1/1 2/2 6/3 5/4\n";
+
+    for (const unsigned threads : {1u, 3u}) {
+        renderer_t renderer(threads);
+        for (const uint32_t size : {256u, 1024u}) {
+            const mesh_t cutout = cutout_mesh(square, 0.5f);
+            const mesh_t plain = cutout_mesh(square, 0.0f);
+            shadow_map_t with_hole, without;
+            CHECK(shadow_map_aim(&with_hole, lighting, 0, camera, {0.0f, 0.25f, 0.0f}, 0.8f, size), "cutout shadows: aim failed");
+            renderer.render_shadow_map(&with_hole, &cutout, &identity);
+            shadow_map_aim(&without, lighting, 0, camera, {0.0f, 0.25f, 0.0f}, 0.8f, size);
+            renderer.render_shadow_map(&without, &plain, &identity);
+
+            int holes = 0, wrong_holes = 0, wrong_solid = 0;
+            for (const float z : {-0.3f, 0.0f, 0.3f}) {
+                for (const float x : {-0.4f, -0.3f, -0.2f, -0.1f}) wrong_holes += shadow_depth_at(with_hole, {x, 0.25f, z}) != INFINITY;
+                for (const float x : {0.1f, 0.2f, 0.3f, 0.4f}) wrong_solid += !(shadow_depth_at(with_hole, {x, 0.25f, z}) < INFINITY);
+            }
+            int drawn = 0, changed = 0;
+            for (size_t k = 0; k < with_hole.depth.size(); ++k) {
+                drawn += without.depth[k] != INFINITY;
+                holes += without.depth[k] != INFINITY && with_hole.depth[k] == INFINITY;
+                changed += with_hole.depth[k] != INFINITY && with_hole.depth[k] != without.depth[k];
+            }
+            CHECK(wrong_holes == 0 && wrong_solid == 0, "cutout shadows: %u texels, %u threads: %d holes drawn, %d solid points empty", size, threads,
+                  wrong_holes, wrong_solid);
+            CHECK(changed == 0 && holes > drawn * 3 / 10 && holes < drawn * 6 / 10, "cutout shadows: %u texels, %u threads: %d of %d texels empty, %d changed",
+                  size, threads, holes, drawn, changed);
+
+            const mesh_t cage = cutout_mesh(box, 0.5f);
+            CHECK(cage.closed, "cutout shadows: the box isn't closed");
+            shadow_map_t map;
+            shadow_map_aim(&map, lighting, 0, camera, {0.0f, 0.0f, 0.0f}, 0.9f, size);
+            renderer.render_shadow_map(&map, &cage, &identity);
+            int floor_wrong = 0, lid_wrong = 0;
+            float lid = INFINITY;
+            for (const float z : {-0.25f, 0.0f, 0.25f}) lid = std::min(lid, shadow_depth_at(map, {0.25f, 0.5f, z}));
+            for (const float z : {-0.25f, 0.0f, 0.25f}) {
+                const float through = shadow_depth_at(map, {-0.25f, 0.5f, z});
+                floor_wrong += !(through < INFINITY && through > lid);
+                lid_wrong += !(std::fabs(shadow_depth_at(map, {0.25f, 0.5f, z}) - lid) < 1e-4f);
+            }
+            CHECK(lid < INFINITY && floor_wrong == 0 && lid_wrong == 0, "cutout shadows: %u texels, %u threads: the floor of the box gets no light "
+                  "through the lid at %d points, lid depth %g", size, threads, floor_wrong, lid);
+        }
+    }
+}
+
+/**
+ * @brief the alpha cutoff of a material goes into its texture. an image used with several cutoffs gets a texture for
+ *        each, nan counts as 0, and an image that is also a normal map keeps 0 for that
+ */
+void test_cutout_textures() {
+    obj_model model{};
+    CHECK(load_obj_text("v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nvn 0 0 1\n"
+                        "usemtl a\nf 1/1/1 2/2/1 3/3/1\nusemtl b\nf 1/1/1 2/2/1 3/3/1\nusemtl a\nf 1/1/1 2/2/1 3/3/1\n"
+                        "usemtl c\nf 1/1/1 2/2/1 3/3/1\nusemtl d\nf 1/1/1 2/2/1 3/3/1\nusemtl e\nf 1/1/1 2/2/1 3/3/1\n",
+                        &model),
+          "cutout textures: parse failed");
+    material_library_t library;
+    library.materials.resize(5);
+    for (material_t &m : library.materials) m.image = 0;
+    library.materials[0].alpha_cutoff = 0.5f;
+    library.materials[2].alpha_cutoff = 0.25f;
+    library.materials[3].alpha_cutoff = NAN;
+    library.materials[4].image = 1; // with image 0 as its normal map
+    library.materials[4].normal_image = 0;
+    library.images = {random_image(4, 4, 1), random_image(2, 2, 2)};
+
+    mesh_t mesh;
+    CHECK(mesh_build(&model, &library, CREASE, &mesh), "cutout textures: build failed");
+    // white, images 0 and 1, image 0 with 0.5 and with 0.25, the flat normal map
+    const std::vector<uint32_t> expected = {3, 1, 3, 4, 1, 2};
+    CHECK(mesh.textures.size() == 6 && mesh.triangle_textures == expected && mesh.triangle_normal_maps.size() == 6 && mesh.triangle_normal_maps[5] == 1,
+          "cutout textures: %zu textures", mesh.textures.size());
+    if (mesh.textures.size() == 6) {
+        CHECK(mesh.textures[1].alpha_cutoff == 0.0f && mesh.textures[2].alpha_cutoff == 0.0f && mesh.textures[3].alpha_cutoff == 0.5f &&
+                  mesh.textures[4].alpha_cutoff == 0.25f && mesh.textures[5].alpha_cutoff == 0.0f,
+              "cutout textures: the cutoffs");
+        CHECK(std::equal(mesh.textures[1].texels.begin(), mesh.textures[1].texels.begin() + 16, mesh.textures[3].texels.begin()) &&
+                  mesh.textures[4].width == 4,
+              "cutout textures: the copies");
+    }
+
+    // the first triangle with an image sets the cutoff of its texture, a copy only for the others
+    library.materials[4] = library.materials[1];
+    CHECK(mesh_build(&model, &library, CREASE, &mesh), "cutout textures: second build failed");
+    const std::vector<uint32_t> second = {1, 3, 1, 4, 3, 3};
+    CHECK(mesh.textures.size() == 5 && mesh.triangle_textures == second && mesh.textures[1].alpha_cutoff == 0.5f && mesh.textures[3].alpha_cutoff == 0.0f,
+          "cutout textures: %zu textures the second time", mesh.textures.size());
+    obj_free(&model);
+}
+
+bool write_bytes(const std::string &path, const void *data, const size_t size) {
+    FILE *file = std::fopen(path.c_str(), "wb");
+    if (!file) return false;
+    const bool ok = std::fwrite(data, 1, size, file) == size;
+    return std::fclose(file) == 0 && ok;
+}
+
+/**
+ * @brief a 32 bit tga, rows from the top: an image file with an alpha channel the tests can write
+ */
+std::vector<uint8_t> tga_of(const std::vector<uint32_t> &pixels, const uint32_t width, const uint32_t height) {
+    std::vector<uint8_t> out(18, 0);
+    out[2] = 2;
+    out[12] = static_cast<uint8_t>(width);
+    out[13] = static_cast<uint8_t>(width >> 8);
+    out[14] = static_cast<uint8_t>(height);
+    out[15] = static_cast<uint8_t>(height >> 8);
+    out[16] = 32;
+    out[17] = 0x28; // 8 bits of alpha, the first row at the top
+    for (const uint32_t p : pixels) {
+        const uint8_t bgra[4] = {static_cast<uint8_t>(p), static_cast<uint8_t>(p >> 8), static_cast<uint8_t>(p >> 16), static_cast<uint8_t>(p >> 24)};
+        out.insert(out.end(), bgra, bgra + 4);
+    }
+    return out;
+}
+
+uint32_t brightness(const uint32_t p) { return (channel(p, 2) * 299 + channel(p, 1) * 587 + channel(p, 0) * 114 + 500) / 1000; }
+
+/**
+ * @brief map_d makes a cutout: the alpha of the texture of map_Kd comes from its image, from the channel -imfchan
+ *        names, else the alpha of an image that has one and the brightness of one that hasn't
+ */
+void test_alpha_maps() {
+    const std::vector<mtl_material_t> parsed = mtl_parse("newmtl a\nmap_d -imfchan r -s 2 3 1 -o 0.5 0.25 0 -clamp on leaf\\mask one.png\n"
+                                                         "newmtl b\nmap_d -imfchan rg x.png\nnewmtl c\nmap_Kd y.png\n");
+    CHECK(parsed.size() == 3, "alpha maps: %zu materials parsed", parsed.size());
+    if (parsed.size() == 3) {
+        const mtl_material_t &a = parsed[0];
+        CHECK(a.alpha_map.file == "leaf/mask one.png" && a.alpha_map.channel == 'r' && a.alpha_map.uv_scale.x == 2.0f && a.alpha_map.uv_scale.y == 3.0f &&
+                  a.alpha_map.uv_offset.x == 0.5f && a.alpha_map.uv_offset.y == 0.25f && a.diffuse_map.file.empty() && a.diffuse_map.uv_scale.x == 1.0f,
+              "alpha maps: map_d of a is '%s', channel %d", a.alpha_map.file.c_str(), a.alpha_map.channel);
+        CHECK(parsed[1].alpha_map.file == "x.png" && parsed[1].alpha_map.channel == 0, "alpha maps: -imfchan rg gives channel %d", parsed[1].alpha_map.channel);
+        CHECK(parsed[2].alpha_map.file.empty(), "alpha maps: c has an alpha map");
+    }
+
+    char dir_template[] = "/tmp/openrast_alpha_XXXXXX";
+    const char *dir = mkdtemp(dir_template);
+    CHECK(dir != nullptr, "alpha maps: mkdtemp");
+    if (!dir) return;
+    const std::string base = std::string(dir) + "/";
+
+    // a 2 x 2 color and a mask of the same size, a 4 x 4 color the mask gets stretched over, a tga with alpha
+    const std::vector<uint32_t> color = {0xFF102030u, 0xFF405060u, 0xFF708090u, 0xFFA0B0C0u};
+    const std::vector<uint32_t> mask = {0xFF000000u, 0xFFFFFFFFu, 0xFF808080u, 0xFF20C040u};
+    const std::vector<uint32_t> rgba = {0x00FF0000u, 0x8000FF00u, 0xFF0000FFu, 0x40FFFFFFu};
+    std::vector<uint32_t> big(16);
+    for (uint32_t i = 0; i < 16; ++i) big[i] = 0xFF000000u | (i * 0x0F0F0Fu);
+    std::string error;
+    const std::vector<uint8_t> tga = tga_of(rgba, 2, 2);
+    const uint8_t garbage[3] = {1, 2, 3};
+    const std::string mtl =
+        "newmtl leaf\nmap_Kd color.png\nmap_d mask.png\n"
+        "newmtl same\nmap_Kd color.png\nmap_d mask.png\n"
+        "newmtl green\nmap_Kd color.png\nmap_d -imfchan g mask.png\n"
+        "newmtl rgba\nmap_Kd rgba.tga\nmap_d rgba.tga\n"
+        "newmtl white\nKd 0.5 0.5 0.5\nmap_d -s 2 2 1 rgba.tga\n"
+        "newmtl big\nmap_Kd big.png\nmap_d mask.png\n"
+        "newmtl missing\nmap_Kd color.png\nmap_d nothere.png\n"
+        "newmtl broken\nmap_Kd color.png\nmap_d broken.png\n"
+        "newmtl moved\nmap_Kd -o 0.5 0 color.png\nmap_d mask.png\n";
+    const char *names[] = {"leaf", "same", "green", "rgba", "white", "big", "missing", "broken", "moved"};
+    std::string obj = "mtllib scene.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\n";
+    for (const char *name : names) obj += std::string("usemtl ") + name + "\nf 1/1 2/2 3/3\n";
+    const bool written = png_write((base + "color.png").c_str(), color.data(), 2, 2, &error) && png_write((base + "mask.png").c_str(), mask.data(), 2, 2, &error) &&
+                         png_write((base + "big.png").c_str(), big.data(), 4, 4, &error) && write_bytes(base + "rgba.tga", tga.data(), tga.size()) &&
+                         write_bytes(base + "broken.png", garbage, sizeof(garbage)) && write_bytes(base + "scene.mtl", mtl.data(), mtl.size()) &&
+                         write_bytes(base + "scene.obj", obj.data(), obj.size());
+    CHECK(written, "alpha maps: writing the files: %s", error.c_str());
+
+    obj_model model{};
+    material_library_t library;
+    std::vector<std::string> warnings;
+    CHECK(obj_load((base + "scene.obj").c_str(), &model) && materials_load((base + "scene.obj").c_str(), &model, &library, &warnings),
+          "alpha maps: loading failed");
+
+    // leaf (same and moved too), green, rgba, white, big, and color.png as it is for missing and broken
+    const int images[9] = {0, 0, 1, 2, 3, 4, 5, 5, 0};
+    const float cutoffs[9] = {0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.0f, 0.0f, 0.5f};
+    CHECK(library.materials.size() == 9 && library.images.size() == 6, "alpha maps: %zu materials, %zu images", library.materials.size(),
+          library.images.size());
+    if (library.materials.size() == 9 && library.images.size() == 6) {
+        for (int m = 0; m < 9; ++m) {
+            CHECK(library.materials[m].image == images[m] && library.materials[m].alpha_cutoff == cutoffs[m], "alpha maps: %s has image %d, cutoff %g",
+                  names[m], library.materials[m].image, library.materials[m].alpha_cutoff);
+        }
+        const auto with_alpha = [](const std::vector<uint32_t> &rgb, const std::vector<uint32_t> &alpha) {
+            std::vector<uint32_t> out(rgb.size());
+            for (size_t i = 0; i < rgb.size(); ++i) out[i] = (rgb[i] & 0x00FFFFFFu) | (alpha[i] << 24);
+            return out;
+        };
+        std::vector<uint32_t> light(4), green(4), stretched(16);
+        for (int i = 0; i < 4; ++i) {
+            light[i] = brightness(mask[i]);
+            green[i] = channel(mask[i], 1);
+        }
+        for (int i = 0; i < 16; ++i) stretched[i] = light[(i / 8) * 2 + (i % 4) / 2];
+        CHECK(light[2] == 128 && light[3] == 130, "alpha maps: brightness %u %u", light[2], light[3]);
+        CHECK(library.images[0].pixels == with_alpha(color, light), "alpha maps: the brightness of the mask");
+        CHECK(library.images[1].pixels == with_alpha(color, green), "alpha maps: -imfchan g");
+        CHECK(library.images[2].pixels == rgba, "alpha maps: the alpha of the image itself");
+        CHECK(library.images[3].pixels == with_alpha(std::vector<uint32_t>(4, 0xFFFFFFFFu), {0x00, 0x80, 0xFF, 0x40}), "alpha maps: white without map_Kd");
+        CHECK(library.images[4].width == 4 && library.images[4].pixels == with_alpha(big, stretched), "alpha maps: the mask stretched");
+        CHECK(library.images[5].pixels == color, "alpha maps: color.png as it is");
+        CHECK(library.materials[4].uv_scale.x == 2.0f && library.materials[4].diffuse.x == 0.5f, "alpha maps: white gets the -s of map_d");
+        CHECK(library.materials[8].uv_offset.x == 0.5f, "alpha maps: moved gets the -o of map_Kd");
+        CHECK(library.image_paths.size() == 6 && library.image_paths[3] == base + "rgba.tga", "alpha maps: image paths");
+    }
+    CHECK(warnings.size() == 3, "alpha maps: %zu warnings", warnings.size());
+    CHECK(contains(warnings, "alpha map nothere.png of material missing not found"), "alpha maps: no warning for the missing alpha map");
+    CHECK(contains(warnings, ("alpha map " + base + "broken.png: ").c_str()), "alpha maps: no warning for the broken alpha map");
+    CHECK(contains(warnings, "the alpha map of material moved has other -s or -o options than its map_Kd, it uses those of map_Kd"),
+          "alpha maps: no warning for the other -o");
+    for (const std::string &w : warnings) printf("    (expected) %s\n", w.c_str());
+
+    mesh_t mesh;
+    CHECK(mesh_build(&model, &library, CREASE, &mesh) && mesh.textures.size() == 7 && mesh.textures[1].alpha_cutoff == 0.5f &&
+              mesh.textures[6].alpha_cutoff == 0.0f,
+          "alpha maps: mesh textures");
+    obj_free(&model);
+
+    for (const char *name : {"color.png", "mask.png", "big.png", "rgba.tga", "broken.png", "scene.mtl", "scene.obj"}) std::remove((base + name).c_str());
+    rmdir(dir);
+}
+
 } // namespace
 
 void run_texture_tests() {
@@ -902,6 +1734,7 @@ void run_texture_tests() {
     test_mip_levels();
     test_wrap();
     test_samplers();
+    test_anisotropic();
     test_level_lookup();
     test_mtl_parse();
     test_obj_materials();
@@ -911,4 +1744,12 @@ void run_texture_tests() {
     test_filters_differ();
     test_clipped_varyings();
     test_vertex_color_scale();
+    test_alpha_samplers();
+    test_keep_coverage();
+    test_cutout_render();
+    test_cutout_msaa_edges(20, 3);
+    test_cutout_msaa_edges(-3, 20);
+    test_cutout_shadows();
+    test_cutout_textures();
+    test_alpha_maps();
 }

@@ -61,10 +61,11 @@ constexpr color_t COLOR(const uint32_t r, const uint32_t g, const uint32_t b) {
 #endif
 
 /**
- * @brief multiplies r, g and b by intensity (clamped to [0, 1]), alpha stays the same
+ * @brief multiplies r, g and b by intensity (clamped to [0, 1], nan counts as 0), alpha stays the same
  */
 static inline color_t color_scale(const color_t color, float intensity) {
-    intensity = intensity < 0.0f ? 0.0f : (intensity > 1.0f ? 1.0f : intensity);
+    // written so that nan fails the first test: converting nan to an integer is undefined
+    intensity = intensity > 0.0f ? (intensity < 1.0f ? intensity : 1.0f) : 0.0f;
 
     const uint32_t r = (uint32_t)((float)((color >> 16) & 0xFF) * intensity + 0.5f);
     const uint32_t g = (uint32_t)((float)((color >> 8) & 0xFF) * intensity + 0.5f);

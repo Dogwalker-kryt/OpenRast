@@ -11,7 +11,9 @@
 #include "../src/render/normal_map.hpp"
 #include "../src/render/renderer.hpp"
 #include "../src/render/shadow_map.hpp"
+#include <array>
 #include <cstdlib>
+#include <random>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -31,6 +33,17 @@ image_t solid(const uint32_t w, const uint32_t h, const uint32_t color) {
     image.width = w;
     image.height = h;
     image.pixels.assign(static_cast<size_t>(w) * h, color);
+    return image;
+}
+
+/**
+ * @brief an image with one row
+ */
+image_t make_colors(const std::vector<uint32_t> &colors) {
+    image_t image;
+    image.width = static_cast<uint32_t>(colors.size());
+    image.height = 1;
+    image.pixels = colors;
     return image;
 }
 
@@ -115,18 +128,18 @@ void test_bump_statements() {
     CHECK(m.size() == 6, "bump statements: %zu materials, expected 6", m.size());
     if (m.size() != 6) return;
 
-    CHECK(m[0].bump_map == "h.png" && m[0].bump_multiplier == 0.5f && !m[0].bump_is_normal_map && m[0].diffuse_map == "a.png",
-          "bump statements: a has '%s' -bm %g", m[0].bump_map.c_str(), m[0].bump_multiplier);
-    CHECK(m[1].bump_map == "sub/n.png" && m[1].bump_uv_scale.x == 2.0f && m[1].bump_uv_scale.y == 3.0f && m[1].bump_uv_offset.x == 0.5f &&
-              m[1].bump_uv_offset.y == 0.25f && m[1].uv_scale.x == 1.0f && m[1].bump_multiplier == 1.0f,
-          "bump statements: b has '%s', -s %g %g, -o %g %g", m[1].bump_map.c_str(), m[1].bump_uv_scale.x, m[1].bump_uv_scale.y,
-          m[1].bump_uv_offset.x, m[1].bump_uv_offset.y);
-    CHECK(m[2].bump_map == "n2.png" && m[2].bump_is_normal_map && m[2].bump_multiplier == 2.0f,
-          "bump statements: norm has to win over a later bump, c has '%s'", m[2].bump_map.c_str());
-    CHECK(m[3].bump_map == "n3.png" && m[3].bump_is_normal_map && m[3].bump_multiplier == 1.0f,
-          "bump statements: norm has to replace an earlier bump, d has '%s' -bm %g", m[3].bump_map.c_str(), m[3].bump_multiplier);
-    CHECK(m[4].bump_map == "x y.png" && !m[4].bump_is_normal_map, "bump statements: e has '%s'", m[4].bump_map.c_str());
-    CHECK(m[5].bump_map.empty(), "bump statements: f has a bump map '%s'", m[5].bump_map.c_str());
+    CHECK(m[0].bump_map.file == "h.png" && m[0].bump_multiplier == 0.5f && !m[0].bump_is_normal_map && m[0].diffuse_map.file == "a.png",
+          "bump statements: a has '%s' -bm %g", m[0].bump_map.file.c_str(), m[0].bump_multiplier);
+    CHECK(m[1].bump_map.file == "sub/n.png" && m[1].bump_map.uv_scale.x == 2.0f && m[1].bump_map.uv_scale.y == 3.0f && m[1].bump_map.uv_offset.x == 0.5f &&
+              m[1].bump_map.uv_offset.y == 0.25f && m[1].diffuse_map.uv_scale.x == 1.0f && m[1].bump_multiplier == 1.0f,
+          "bump statements: b has '%s', -s %g %g, -o %g %g", m[1].bump_map.file.c_str(), m[1].bump_map.uv_scale.x, m[1].bump_map.uv_scale.y,
+          m[1].bump_map.uv_offset.x, m[1].bump_map.uv_offset.y);
+    CHECK(m[2].bump_map.file == "n2.png" && m[2].bump_is_normal_map && m[2].bump_multiplier == 2.0f,
+          "bump statements: norm has to win over a later bump, c has '%s'", m[2].bump_map.file.c_str());
+    CHECK(m[3].bump_map.file == "n3.png" && m[3].bump_is_normal_map && m[3].bump_multiplier == 1.0f,
+          "bump statements: norm has to replace an earlier bump, d has '%s' -bm %g", m[3].bump_map.file.c_str(), m[3].bump_multiplier);
+    CHECK(m[4].bump_map.file == "x y.png" && !m[4].bump_is_normal_map, "bump statements: e has '%s'", m[4].bump_map.file.c_str());
+    CHECK(m[5].bump_map.file.empty(), "bump statements: f has a bump map '%s'", m[5].bump_map.file.c_str());
 }
 
 /**
@@ -212,6 +225,64 @@ void test_normals_to_normals() {
     CHECK(flat.pixels[2] == 0xFF8080FFu, "normals: -bm 0 isn't flat, %08x", flat.pixels[2]);
     // all channels 0 points away from the surface: it still gets encoded, without nan
     CHECK((same.pixels[4] & 0xFF000000u) == 0xFF000000u && channel(same.pixels[4], 0) < 128, "normals: pointing inwards gives %08x", same.pixels[4]);
+}
+
+/**
+ * @brief whether a texel is the normal (x, y, z), give or take what the rounding of floats does right between two bytes
+ */
+bool is_normal(const uint32_t texel, const double x, const double y, const double z) {
+    const double length = std::sqrt(x * x + y * y + z * z);
+    if (length == 0.0) return texel == 0xFF8080FFu;
+    const auto fits = [length](const int got, const double v) { return std::fabs(got - (v / length * 127.0 + 128.0)) <= 0.501; };
+    return texel >> 24 == 0xFF && fits(channel(texel, 16), x) && fits(channel(texel, 8), y) && fits(channel(texel, 0), z);
+}
+
+/**
+ * @brief both kinds of maps against the definition in double, in sizes around the 8 texels that get computed at once
+ */
+void test_against_double() {
+    std::mt19937 rng(17);
+    size_t wrong_normals = 0, wrong_heights = 0, texels = 0;
+    for (int k = 0; k < 600; ++k) {
+        const float multiplier = std::array<float, 6>{1.0f, 0.0f, -1.5f, 0.3f, 12.0f, 40.0f}[k % 6];
+        const int w = 1 + static_cast<int>(rng() % 20), h = 1 + static_cast<int>(rng() % 6);
+        image_t image = solid(static_cast<uint32_t>(w), static_cast<uint32_t>(h), 0);
+        // every third one from few colors, so that many normals have no length
+        for (uint32_t &p : image.pixels) p = k % 3 ? static_cast<uint32_t>(rng()) : 0xFF7F7F7Fu + (rng() % 3) * 0x010101u;
+        texels += image.pixels.size();
+
+        const image_t normals = normal_map_from_normals(image, multiplier);
+        for (size_t i = 0; i < image.pixels.size(); ++i) {
+            const auto part = [&](const int shift) { return (channel(image.pixels[i], shift) - 128) / 127.0; };
+            wrong_normals += !is_normal(normals.pixels[i], part(16) * static_cast<double>(multiplier), part(8) * static_cast<double>(multiplier), part(0));
+        }
+
+        const image_t bumps = normal_map_from_heights(image, multiplier);
+        const double depth = static_cast<double>(BUMP_DEPTH_PER_1024_TEXELS) / 1024.0 * std::sqrt(w * h) * static_cast<double>(multiplier);
+        const auto height = [&](const int x, const int y) {
+            const uint32_t p = image.pixels[static_cast<size_t>((y + h) % h * w + (x + w) % w)];
+            return (channel(p, 16) + channel(p, 8) + channel(p, 0)) / 765.0 * depth;
+        };
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                wrong_heights += !is_normal(bumps.pixels[static_cast<size_t>(y * w + x)], (height(x - 1, y) - height(x + 1, y)) / 2.0, (height(x, y + 1) - height(x, y - 1)) / 2.0, 1.0);
+            }
+        }
+    }
+    CHECK(wrong_normals == 0, "normals: %zu of %zu texels are wrong", wrong_normals, texels);
+    CHECK(wrong_heights == 0, "heights: %zu of %zu texels are wrong", wrong_heights, texels);
+
+    // multipliers no float can hold the normals of
+    const image_t image = make_colors({0xFFFF8080u, 0xFF008080u, 0xFF8000FFu, 0xFFFFFFFFu, 0xFF123456u});
+    for (const float multiplier : {INFINITY, -INFINITY, NAN, 1e30f}) {
+        const image_t normals = normal_map_from_normals(image, multiplier), bumps = normal_map_from_heights(image, multiplier);
+        int flat = 0;
+        for (size_t i = 0; i < image.pixels.size(); ++i) flat += (normals.pixels[i] == 0xFF8080FFu) + (bumps.pixels[i] == 0xFF8080FFu);
+        CHECK(flat == 10, "multiplier %g: %d of 10 texels are flat", multiplier, flat);
+    }
+    // so small that their squares lose most of their digits: the direction stays, and no channel runs into the next one
+    const image_t tiny = normal_map_from_normals(image, 1e-22f);
+    CHECK(tiny.pixels[0] == 0xFFFF8080u && tiny.pixels[1] == 0xFF018080u, "multiplier 1e-22: %08x %08x", tiny.pixels[0], tiny.pixels[1]);
 }
 
 /**
@@ -540,11 +611,11 @@ void test_load_from_files() {
 } // namespace
 
 void run_normal_map_tests() {
-    printf("normal maps\n");
     test_bump_statements();
     test_gray_detection();
     test_heights_to_normals();
     test_normals_to_normals();
+    test_against_double();
     test_tangents();
     test_turned_normals();
     test_flat_normal_map();

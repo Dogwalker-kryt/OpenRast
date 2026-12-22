@@ -2,9 +2,9 @@
 // Both get the same mesh, matrices, light and shader math (OpenGL 3.3 core through EGL, no window needed),
 // the same buffers (8 bit color, 32 bit float depth) and the same textures with the same mip levels.
 //
-//   compare_llvmpipe bench <openrast|llvmpipe> <model.obj> <width> <height> [options]
+//   compare_llvmpipe bench <openrast|llvmpipe> <model> <width> <height> [options]
 //       renders the frames of one camera turn like -bench and prints one line of frame time stats
-//   compare_llvmpipe check <model.obj> <width> <height> [options]
+//   compare_llvmpipe check <model> <width> <height> [options]
 //       renders one frame with both and fails when the images differ more than rounding and edge pixels can explain
 //
 //   options: -frames <n> (100)  -threads <n> (0 = one per cpu core)  -shade <smooth|normals>  -zoom <f> (1, < 1 is closer)
@@ -46,6 +46,7 @@ struct options_t {
     uint32_t frames = 100;
     unsigned threads = 0;
     shade_mode_t shade = SHADE_SMOOTH;
+    culling_t culling = CULLING_OFF;
     float zoom = 1.0f;
     const char *ppm_prefix = nullptr;
 };
@@ -350,7 +351,7 @@ bool llvmpipe_setup(llvmpipe_t *gl, const application_t &state) {
     glViewport(0, 0, width, height);
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LESS);
-    if (state.settings.cull_backfaces) glEnable(GL_CULL_FACE);
+    if (state.settings.culling == CULLING_ON) glEnable(GL_CULL_FACE);
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     glClearDepth(1.0);
     glFinish();
@@ -546,10 +547,10 @@ int run_check(application_t *state, const options_t &options) {
 
 void usage() {
     fprintf(stderr,
-            "usage: compare_llvmpipe bench <openrast|llvmpipe> <model.obj> <width> <height> [options]\n"
-            "       compare_llvmpipe check <model.obj> <width> <height> [options]\n"
+            "usage: compare_llvmpipe bench <openrast|llvmpipe> <model> <width> <height> [options]\n"
+            "       compare_llvmpipe check <model> <width> <height> [options]\n"
             "options: -frames <n> (100)  -threads <n> (0 = one per cpu core)  -shade <smooth|normals>\n"
-            "         -zoom <f> (1, smaller is closer)  -ppm <prefix>\n");
+            "         -cull <off|on> (off)  -zoom <f> (1, smaller is closer)  -ppm <prefix>\n");
 }
 
 bool parse_options(const int argc, char **argv, int first, options_t *options) {
@@ -566,6 +567,9 @@ bool parse_options(const int argc, char **argv, int first, options_t *options) {
             if (strcmp(value, "smooth") == 0) options->shade = SHADE_SMOOTH;
             else if (strcmp(value, "normals") == 0) options->shade = SHADE_NORMALS;
             else return false; // flat needs per triangle data a plain OpenGL draw doesn't have
+        } else if (strcmp(name, "-cull") == 0) {
+            // not auto: OpenGL has nothing that knows which back faces can't be seen
+            if (!culling_parse(value, &options->culling) || options->culling == CULLING_AUTO) return false;
         } else if (strcmp(name, "-zoom") == 0) {
             options->zoom = strtof(value, nullptr);
             if (!(options->zoom > 0.0f)) return false;
@@ -597,7 +601,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    const int at = bench ? 3 : 2; // where <model.obj> is
+    const int at = bench ? 3 : 2; // where <model> is
     options_t options;
     options.model = argv[at];
     options.width = strtoull(argv[at + 1], nullptr, 10);
@@ -609,10 +613,11 @@ int main(int argc, char **argv) {
     }
 
     application_t state{};
-    state.obj_file_path = options.model;
+    state.model_path = options.model;
     state.width = options.width;
     state.height = options.height;
     state.settings.shade = options.shade;
+    state.settings.culling = options.culling;
     if (!load_model(&state)) return 1;
     state.camera.distance *= options.zoom;
 

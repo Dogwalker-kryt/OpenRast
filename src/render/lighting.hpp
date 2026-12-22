@@ -10,6 +10,7 @@
 namespace openrast {
 
 constexpr int MAX_LIGHTS = 4;
+constexpr float SUN_DISC = 0.0047f; // directional_light_t::disc of the real sun
 
 /**
  * @brief a light infinitely far away, like the sun: it comes from the same direction everywhere
@@ -23,6 +24,8 @@ struct directional_light_t {
     // true: direction is in view space (x right, y up, z towards the viewer) and the light moves with the camera.
     // false: world space, the light stays where it is when the camera moves
     bool follow_camera = true;
+    // the radius of its disc in the sky in radians, like SUN_DISC. renderer_t::render_background() shows it when it isn't 0
+    float disc = 0.0f;
 };
 
 /**
@@ -39,6 +42,7 @@ enum lighting_preset_t : uint8_t {
     LIGHTING_CAMERA, // the default: one light from the upper right that moves with the camera
     LIGHTING_SUN,    // one white light high up in the world, shadows fall down onto a floor
     LIGHTING_STUDIO, // a warm key light, a cool fill light from the other side and a rim light from behind
+    LIGHTING_NONE,   // no light at all, for SHADE_PBR: it has the light of the environment
     LIGHTING_PRESET_COUNT
 };
 
@@ -50,7 +54,7 @@ lighting_t lighting_preset(lighting_preset_t preset);
 const char *lighting_preset_name(lighting_preset_t preset);
 
 /**
- * @return false if name isn't one of "camera", "sun", "studio"
+ * @return false if name isn't one of "camera", "sun", "studio", "none"
  */
 bool lighting_preset_parse(const char *name, lighting_preset_t *preset);
 

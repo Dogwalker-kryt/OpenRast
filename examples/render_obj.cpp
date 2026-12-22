@@ -1,8 +1,8 @@
 /**
  * @file
- * @brief OpenRast used as a library: renders an OBJ model with its materials into a PPM image
+ * @brief OpenRast used as a library: renders a model with its materials into a PNG or PPM image
  *
- *     render_obj model.obj image.ppm [width height]
+ *     render_obj model.obj image.png [width height]       (or model.gltf, model.glb)
  *
  * built with the project (OPENRAST_BUILD_EXAMPLES, on by default) or against an installed OpenRast, see
  * examples/consumer/CMakeLists.txt and the README
@@ -25,11 +25,15 @@ uint32_t parse_size(const char *text) {
     return *end == '\0' && value >= 1 && value <= 16384 ? static_cast<uint32_t>(value) : 0;
 }
 
+bool ends_with(const std::string &text, const std::string &end) {
+    return text.size() >= end.size() && text.compare(text.size() - end.size(), end.size(), end) == 0;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
     if (argc != 3 && argc != 5) {
-        std::fprintf(stderr, "usage: %s model.obj image.ppm [width height]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s model.obj|.gltf|.glb image.png [width height]\n", argv[0]);
         return 2;
     }
     const uint32_t width = argc == 5 ? parse_size(argv[3]) : 960;
@@ -39,11 +43,11 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    // the model, its materials and textures
+    // the model, its materials and textures: obj, or glTF for names ending in .gltf or .glb
     openrast::mesh_t mesh;
     std::vector<std::string> warnings;
     std::string error;
-    if (!openrast::mesh_load_obj(argv[1], &mesh, &warnings, &error)) {
+    if (!openrast::mesh_load(argv[1], &mesh, &warnings, &error)) {
         std::fprintf(stderr, "%s\n", error.c_str());
         return 1;
     }
@@ -63,11 +67,14 @@ int main(int argc, char **argv) {
     const color_t background = 0xFF202830;
     renderer.render_mesh(fb, db, &mesh, &model_matrix, &camera, &settings, &background);
 
-    const bool written = openrast::write_ppm_FB2(fb, argv[2]);
+    // a .ppm name gets a ppm, anything else a png
+    const bool written = ends_with(argv[2], ".ppm") ? openrast::write_ppm_FB2(fb, argv[2])
+                                                    : openrast::png_write(argv[2], fb->buffer, fb->width, fb->height, &error);
     openrast::destroy_DB(db);
     openrast::destroy_FB2(fb);
     if (!written) {
-        std::fprintf(stderr, "could not write %s\n", argv[2]);
+        if (error.empty()) error = std::string("could not write ") + argv[2]; // write_ppm_FB2 gives no reason
+        std::fprintf(stderr, "%s\n", error.c_str());
         return 1;
     }
     std::printf("OpenRast %s: %zu triangles, %u x %u, wrote %s\n", OPENRAST_VERSION_STRING, mesh.triangle_count(), width, height, argv[2]);
