@@ -1156,6 +1156,7 @@ struct reader_t {
         // what the glTF specification says a material without any numbers is like
         library->default_surface.metallic = 1.0f;
         library->default_surface.roughness = 1.0f;
+        library->default_one_sided = true;
 
         const json_t &materials = doc["materials"];
         std::vector<description_t> descriptions;
@@ -1228,6 +1229,9 @@ struct reader_t {
             if (emissive >= 0) material.surface.emissive_map = add_plain_image(emissive, &jobs);
             // a map that is missing only had some places shine, not everything
             if (emissive >= 0 || !d.emissive->is_object()) material.surface.emissive = d.emitted;
+
+            const json_t &both_sides = json["doubleSided"];
+            material.one_sided = !(both_sides.kind == json_t::BOOLEAN && both_sides.boolean);
 
             // a cutout: solid where the alpha of the factor times the texture is at least alphaCutoff. the
             // factor moves into the cutoff the texture's alpha gets, without a texture it decides alone

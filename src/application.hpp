@@ -580,7 +580,7 @@ inline void run_benchmark(application_t *state) {
               ANSI_GRAY " · " ANSI_RESET ANSI_BOLD "%u" ANSI_RESET ANSI_GRAY " threads · " ANSI_RESET
               ANSI_BOLD "%zu" ANSI_RESET ANSI_GRAY " triangles per frame" ANSI_RESET,
               frames, warmup_frames, state->width, state->height,
-              shade_mode_name(state->settings.shade), state->settings.cull_backfaces ? "on" : "off",
+              shade_mode_name(state->settings.shade), culling_name(state->settings.culling),
               state->settings.msaa == 4 ? "4x" : "off", current_lights_name(state).c_str(), state->shadows ? "on" : "off",
               soft_shadows_visible(state) ? ANSI_GRAY " · soft shadows" ANSI_RESET : "",
               state->show_floor ? ANSI_GRAY " · floor" ANSI_RESET : "", background_visible(state) ? ANSI_GRAY " · background" ANSI_RESET : "",

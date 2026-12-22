@@ -16,6 +16,15 @@
 namespace openrast {
 
 /**
+ * @brief what is known about the sides of a triangle, the bits of mesh_t::triangle_sides
+ */
+enum triangle_side_t : uint8_t {
+    SIDE_NO_BACK = 1,     // it can't be seen from the back, its material is one-sided (material_t::one_sided)
+    SIDE_NO_FRONT = 2,    // the same, but mesh_build() turned it around, so it is its front that can't be seen
+    SIDE_BACK_HIDDEN = 4, // it is part of a closed surface without holes: seen from outside there is a front face before its back
+};
+
+/**
  * @brief indexed triangle mesh ready for rendering, built once from an obj_model
  * @note every render vertex is a unique (position, normal, uv, material) combination, so vertices on hard edges,
  *       texture seams and material borders get split. with normal maps also where the texture is mirrored
@@ -53,9 +62,14 @@ struct mesh_t {
 
     bool uniform_color = true;          // every vertex has the same color, shaders can skip interpolating it
     vec3f_t uniform_rgb = {1.0f, 1.0f, 1.0f};
-    // every edge is shared by exactly two triangles running along it in opposite directions, the front faces
-    // point out. light can only reach the inside through a front face then, so shadow maps skip the back faces
+    // every edge is shared by exactly two triangles running along it in opposite directions, and the front faces of every
+    // connected piece point out. light can only reach the inside through a front face then, and so can the view from outside:
+    // shadow maps and CULLING_AUTO skip the back faces. when you cut a hole into a mesh, or when a part of it is turned
+    // inside out and reaches out of the rest, set it to false and clear triangle_sides
     bool closed = false;
+    // per triangle the bits of triangle_side_t, when not all of them are alike: some materials are one-sided, or only some
+    // pieces are closed. empty: closed holds for all triangles
+    std::vector<uint8_t> triangle_sides;
 
     size_t file_normal_corners = 0;     // corners that use a vn from the file
     size_t computed_normal_corners = 0; // corners whose normal got computed from the faces around them

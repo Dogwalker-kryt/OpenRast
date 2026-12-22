@@ -30,6 +30,25 @@ bool shade_mode_parse(const char *name, shade_mode_t *mode) {
     return false;
 }
 
+const char *culling_name(const culling_t culling) {
+    switch (culling) {
+        case CULLING_AUTO: return "auto";
+        case CULLING_OFF: return "off";
+        case CULLING_ON: return "on";
+        default: return "?";
+    }
+}
+
+bool culling_parse(const char *name, culling_t *culling) {
+    for (int i = 0; i < CULLING_COUNT; ++i) {
+        if (std::strcmp(name, culling_name(static_cast<culling_t>(i))) == 0) {
+            *culling = static_cast<culling_t>(i);
+            return true;
+        }
+    }
+    return false;
+}
+
 const char *texture_filter_name(const texture_filter_t filter) {
     switch (filter) {
         case FILTER_NEAREST: return "nearest";
@@ -276,7 +295,7 @@ void renderer_t::render_shadow_map(shadow_map_t *map, const mesh_t *mesh, const 
     const pixel_rect_t screen = {0, 0, last, last};
     const tile_grid_t grid = tile_grid_t::make(screen);
 
-    const frame_t frame = make_depth_frame(*mesh, mat4f_mul(map->view_projection, *model_matrix), map->depth.data(), map->size, &state_->scratch);
+    frame_t frame = make_depth_frame(*mesh, map->view_projection, *model_matrix, map->depth.data(), map->size, &state_->scratch);
 
     // the first mesh after shadow_map_aim() clears the map, every thread its own tiles
     const color_t unused = 0;
@@ -288,7 +307,8 @@ void renderer_t::render_shadow_map(shadow_map_t *map, const mesh_t *mesh, const 
         return;
     }
 
-    state_->transform(frame, false);
+    // what reaches out of the map towards the light is cut off, its back throws the shadow then
+    if (state_->transform(frame, false)) frame.hidden[1] = 0;
     const bool threaded = state_->pool.size() > 1;
     if (!threaded && clear) std::fill(map->depth.begin(), map->depth.end(), INFINITY);
     if (mesh->has_cutouts()) {
@@ -414,12 +434,12 @@ void renderer_t::render_mesh(openrast::FB2 *fb, openrast::DB *db, const mesh_t *
     const mat4f_t model_view = mat4f_mul(camera_view(camera), *model_matrix);
     const mat4f_t projection = camera_projection(camera, aspect);
     frame.mvp = mat4f_mul(projection, model_view);
+    frame.mirrored = is_mirrored(*model_matrix);
     frame.mesh = mesh;
     frame.indexes = mesh->indexes.data();
     frame.scratch = &state_->scratch;
     frame.half_width = static_cast<float>(fb->width) * 0.5f;
     frame.half_height = static_cast<float>(fb->height) * 0.5f;
-    frame.cull_backfaces = settings->cull_backfaces;
     const bool pbr = settings->shade == SHADE_PBR;
     frame.tangents = mesh->normal_mapped() && settings->normal_maps && (settings->shade == SHADE_SMOOTH || pbr);
 
@@ -453,7 +473,8 @@ void renderer_t::render_mesh(openrast::FB2 *fb, openrast::DB *db, const mesh_t *
         frame.shadow = shadow_lookup(*map);
     }
 
-    state_->transform(frame, settings->shade != SHADE_FLAT);
+    const bool cut = state_->transform(frame, settings->shade != SHADE_FLAT);
+    hide_sides(frame, settings->culling, cut);
 
     msaa_buffers_t *samples = use_msaa ? &msaa : nullptr;
     if (pbr) {

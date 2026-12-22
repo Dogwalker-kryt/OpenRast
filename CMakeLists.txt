@@ -152,6 +152,7 @@ if(OPENRAST_BUILD_TESTS)
         tests/test_environment.cpp
         tests/test_pbr.cpp
         tests/test_background.cpp
+        tests/test_culling.cpp
         tests/test_soft_shadows.cpp
         tests/test_sky.cpp
         tests/test_materials.cpp

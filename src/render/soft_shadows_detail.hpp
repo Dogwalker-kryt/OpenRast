@@ -403,6 +403,7 @@ template <typename Visit>
 void soft_walk_surfaces(const soft_shadows_t &soft, const soft_part_t &part, const Visit &visit) {
     const placed_mesh_t &m = soft.work->meshes[part.mesh];
     const uint32_t *indexes = soft_indexes(*soft.work, part.mesh);
+    const float front = is_mirrored(m.model_matrix) ? -1.0f : 1.0f; // in a mirror image the corners go around the other way
     soft_piece_t piece;
     piece.mesh = part.mesh;
     for (size_t t = part.first; t < part.last; ++t) {
@@ -412,7 +413,7 @@ void soft_walk_surfaces(const soft_shadows_t &soft, const soft_part_t &part, con
         for (size_t i = 0; i < 3; ++i) n[i] = direction_of(m.model_matrix, m.mesh->normals[indexes[t * 3 + i]]);
         const float per_cut = 1.0f / static_cast<float>(triangle.cuts);
         piece.triangle = t;
-        piece.flat = vec3f_normalize(vec3f_cross(triangle.first, triangle.second));
+        piece.flat = scaled(vec3f_normalize(vec3f_cross(triangle.first, triangle.second)), front);
         piece.share = 1.0f / static_cast<float>(triangle.pieces());
         piece.area = triangle.area * piece.share;
         for (int a = 0; a < triangle.cuts; ++a) {

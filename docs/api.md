@@ -30,6 +30,7 @@ The C++ names are in namespace `openrast`, which the tables and the text here le
 | Something behind the meshes | `renderer_t::render_background()`, `ground_t` in `render/renderer.hpp` |
 | Metallic and roughness maps | `surface_t::surface_map`, `surface_map_build()`, `metallic_from_specular()` in `render/surface_map.hpp` |
 | Normal maps | `material_t::normal_image`, `normal_map_from_heights()`, `normal_map_from_normals()` in `render/normal_map.hpp`, `mesh_t::tangents`, `render_settings_t::normal_maps` |
+| Hidden sides | `render_settings_t::culling`, `culling_t`, `mesh_t::closed`, `mesh_t::triangle_sides`, `material_t::one_sided` |
 | Cutouts | `material_t::alpha_cutoff`, `texture_t::alpha_cutoff`, `texture_keep_coverage()`, `mesh_t::has_cutouts()`, `alpha8_t` from the samplers in `render/texture_sample.hpp` |
 | Shading | The shaders in `render/shading.hpp` |
 | Textures | `texture_t`, `texture_build()` in `render/texture.hpp`, the samplers in `render/texture_sample.hpp` |
@@ -59,7 +60,7 @@ bool render_to_png(const char *model_path, const char *png_path, std::string *er
     openrast::FB2 *fb = openrast::create_FB2(1920, 1080);
     openrast::DB *db = openrast::create_DB(1920, 1080);
     openrast::renderer_t renderer(0);     // one thread per physical core
-    openrast::render_settings_t settings; // smooth shading, trilinear filtering, no culling
+    openrast::render_settings_t settings; // smooth shading, trilinear filtering
     settings.msaa = 4;                    // smooth edges
     const color_t background = openrast::BLACK;
     renderer.render_mesh(fb, db, &mesh, &model_matrix, &camera, &settings, &background);
@@ -291,6 +292,21 @@ see-through than the cutoff, before it writes the depth, so the order of the tri
 `render_shadow_map()` cuts the same holes into the shadow map, and the normals view shows them too. Without MSAA a pixel
 is in or out as a whole. With it each of the 4 samples is, which smooths the edges of the holes like those of the
 triangles (except with `FILTER_NEAREST`, whose texels have hard edges). Nothing else is blended.
+
+## Hidden sides
+
+`render_mesh()` leaves out what can't be seen anyway: `mesh_build()` finds out which connected pieces of a mesh are closed,
+and as long as the camera is outside of them their back faces are behind a front face. That is `CULLING_AUTO`, the default
+of `render_settings_t::culling`, and the picture is the same as without it but for single pixels at outlines. It also leaves
+out the backs of one-sided materials (`material_t::one_sided`), which glTF files have unless they say `doubleSided`.
+`CULLING_OFF` draws both sides of everything, `CULLING_ON` leaves out every back face, whether something is in front of it
+or not.
+
+A mesh you put together without `mesh_build()` counts as open and is drawn with both sides, until you set `mesh_t::closed`.
+Whoever cuts a hole into a mesh after `mesh_build()` should set `closed` to false and clear `triangle_sides`.
+
+The matrix of a mesh may mirror it, by a negative scale for example. Its fronts stay fronts, in the light, with normal maps
+and in shadows too.
 
 ## Conventions
 

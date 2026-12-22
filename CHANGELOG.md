@@ -67,9 +67,17 @@ Each version's section is also the text of its GitHub release.
   mip levels of a cutout texture keep about as much of it solid as the full size one (`texture_keep_coverage()`), so
   grass, leaves and fences don't thin out and vanish in the distance. Triangles without a cutout run their own copy of
   the pixel loop and are as fast as before. glTF's `BLEND` is drawn solid, with a warning
+- Culling that only leaves out what can't be seen, now the default: `-cull auto`, `CULLING_AUTO` in the library. When a model
+  is loaded OpenRast finds out which of its connected parts are closed; as long as the camera is outside of them, their back
+  faces are hidden and don't get drawn. Frames of closed models are 1.3 to 1.8 times as fast, open ones look as before.
+  `-cull on` leaves out all back faces, as `-cull` did and still does, `-cull off` none
+- glTF materials only show their front unless they say `doubleSided`, as the specification wants it. In the library it is
+  `material_t::one_sided`
 
 ### Changed
 
+- `render_settings_t::culling` with `CULLING_AUTO`, `CULLING_OFF` and `CULLING_ON` takes the place of `cull_backfaces`, and `c`
+  in the viewer goes through the three
 - The images of a model are decoded, converted and get their mip levels on all cores, and the conversions go through 8
   texels at a time: DamagedHelmet of the glTF sample models, with textures of 2048 × 2048, loads in 130 instead of
   330 ms on 4 cores, Sponza with its 69 images in 0.5 instead of 2 s
@@ -94,6 +102,9 @@ Each version's section is also the text of its GitHub release.
 - Small folds in models that bring their own normals showed as dark dots: a triangle there can face away from the
   normals around it and was turned against its neighbours, so it was lit from the wrong side. Neighbours with matching
   normals now stay wound alike, and such a mesh counts as closed again, which makes its shadow map faster
+- Single pixels in the wrong color at the outlines of closed models, where the back of the model won against its front
+- A mesh drawn with a matrix that mirrors was lit from the wrong side, and with `-cull` its fronts were missing instead of
+  its backs
 - `image_load()` left its file open when memory ran out while reading it
 - Running out of memory (a huge `-w` and `-h`, a huge model) ends with a message instead of a crash, also when it
   happens on one of the worker threads

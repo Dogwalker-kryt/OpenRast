@@ -200,6 +200,12 @@ their own thread to the C locale while they run (`uselocale()`).
      together or not at all, as is better for most of their area: normals from a file are averages, and where a smooth
      surface has a small fold, a few triangles bend away from them. Turned around on their own they would be lit from
      the wrong side.
+   - It finds out which sides of the triangles can be seen at all (`triangle_side_t`). A connected piece is closed when every
+     edge belongs to two triangles that run along it in opposite directions and the volume inside is positive, so that the
+     front faces point out (`find_closed_pieces()`). When all of them are, the mesh is (`mesh_t::closed`). When only some
+     are, or when some materials are one-sided (those of glTF are, unless they say `doubleSided`), every triangle gets its
+     own bits in `mesh_t::triangle_sides`. What is the front of a one-sided triangle is what the file says, so the bit
+     changes sides with a triangle that was turned around.
    - Corners with the same position, normal, texture coordinate and material are merged into one render vertex.
      Vertices on hard edges, texture seams and material borders are split. With normal maps also where a texture is
      mirrored: there the two sides have tangent frames of opposite handedness, which can't be averaged.
@@ -237,7 +243,8 @@ Everything below is `renderer_t::render_mesh()` in `src/render/renderer.cpp`, wh
 turned into view space (`lights_in_view()`) and half the viewport size; with shadows also the matrices from model space
 into the shadow map. The model matrix only scales uniformly and the view only rotates and translates, so the normal
 matrix is the upper 3 × 3 of the model-view matrix with the scale divided out; normals stay unit length without a
-matrix inverse.
+matrix inverse. A model matrix can also mirror. Then front faces go around the other way on the screen, which
+`frame_t::mirrored` remembers, and so does the handedness of the tangents.
 
 ### Vertex stage
 
@@ -274,10 +281,19 @@ are drawn. The far plane is at 100 and the model fits in a unit sphere, so this 
 ### Facing and culling
 
 `shade_and_fill()` computes the triangle's area from the snapped corners in double (`triangle_area_exact()`). On the
-1/16 grid that is exact, so the facing is never wrong, even for slivers. Triangles without area are dropped, back
-faces too when culling is on. Otherwise `facing` is +1 or −1 and multiplies the normals, which gives two-sided
-lighting: an open model seen from inside is lit on the side you see. It is a multiplication and not a branch because
-the facing is random from one triangle to the next and a branch would mispredict.
+1/16 grid that is exact, so the facing is never wrong, even for slivers. Triangles without area are dropped, and so are
+those whose side is hidden (`is_hidden()`). Otherwise `facing` is +1 or −1 and multiplies the normals, which gives
+two-sided lighting: an open model seen from inside is lit on the side you see. It is a multiplication and not a branch
+because the facing is random from one triangle to the next and a branch would mispredict.
+
+Which sides are hidden is decided once per call (`hide_sides()`). With `CULLING_AUTO` these are the sides one-sided
+materials don't have, and the back faces of closed pieces without cutouts, as long as no vertex is in front of the near
+plane: then the camera is outside and nothing is cut open. That leaves out about half of the triangles of a closed model
+and never opens a pixel. A closed surface covers every pixel as often with front faces as with back faces, and since both
+use the same snapped corners and exact edge functions, that holds for every pixel center and every sample too. A few
+pixels at outlines do change: where a front and a back face meet, snapping moves the corners a little and their depths
+with them, so the back could win. Those single pixels in the wrong color are gone. With `CULLING_ON` every back face
+is dropped, whatever is known about it.
 
 `triangle_pixel_bounds()` then finds the pixels whose centers can be inside the triangle, clamped to the screen or the
 tile. Tiny triangles often cover no pixel center at all and end here. With MSAA it looks for pixels with any sample
@@ -515,11 +531,12 @@ A shadow map is the depth of the scene as one directional light sees it. `shadow
 casts shadows (the viewer uses the unit sphere the model is fitted into) and stores the matrix from world space to
 texels. `renderer_t::render_shadow_map()` draws meshes into it with the same vertex stage, clipping, binning, threads
 and rasterizer as a frame, but with a shader that has no color (`depth_only_shader_t`): the fill loop stops after
-the depth test and store. For closed meshes (`mesh_t::closed`: every edge is shared by two triangles that run along
-it in opposite directions, and the front faces point outward) it skips the back faces. That changes no shadow: a ray
-from the light enters a closed mesh through a front face before it can reach a back face, so the nearest depth
-always belongs to a front face. A mesh with cutouts is drawn with both sides, since the light can come in through a
-hole, and with `depth_cutout_policy_t`, which cuts the holes into the map (always trilinear).
+the depth test and store. It skips the back faces of closed pieces, unless the near plane of the map cuts through the
+mesh. That changes no shadow: a ray from the light enters a closed surface through a front face before it can reach a
+back face, so the nearest depth always belongs to a front face. Pieces with cutouts are drawn with both sides, since the
+light can come in through a hole, and with `depth_cutout_policy_t`, which cuts the holes into the map (always
+trilinear). One-sided materials cast shadows with both sides: what isn't drawn from behind is still in the way of the
+light.
 
 When `render_settings_t::shadows` is set, the vertex stage gives every vertex 3 more varyings, its texel x, y and
 depth in the map. They are affine in world space, so with perspective-correct interpolation they are exact at every
@@ -651,7 +668,7 @@ threads, or with MSAA:
 
 1. **Vertex stage** in blocks of 4096 vertices on all threads.
 2. **Binning**: the triangles are split into consecutive ranges, at least 1024 triangles and at most 4 per thread.
-   Each range is walked by one thread, which rejects, clips, culls and computes bounds as above and then appends the
+   Each range is walked by one thread, which rejects, clips, leaves out hidden sides and computes bounds as above and then appends the
    triangle's index to the list of every tile its bounds touch (`bin_sink_t`). Clipped triangles are stored with
    their corners and varyings. Tiles are 64 × 64 pixels, or 32 × 32 when the screen would get fewer than 256 tiles.
 3. **Sorting**: the tiles that got triangles (all tiles when the call clears) are ordered by how many they got,

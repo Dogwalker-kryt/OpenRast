@@ -81,7 +81,7 @@ In the window
   r             reset the camera            l        lights: camera, sun, studio (4: also none)
   p             save a screenshot (png)     s        shadows
   q, Esc        quit                        f        floor
-                                            c        back-face culling
+                                            c        culling: auto, off, on
 With 4, physically based shading, also
   e             environment: studio, sky    b        show it behind the model: off, sharp, blurred
   left right    turn it                     up down  the sun of the sky

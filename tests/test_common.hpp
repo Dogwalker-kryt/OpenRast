@@ -72,6 +72,7 @@ void run_gltf_tests();
 void run_environment_tests();
 void run_pbr_tests();
 void run_background_tests();
+void run_culling_tests();
 void run_soft_shadow_tests();
 void run_bounced_light_tests();
 void run_sky_tests();

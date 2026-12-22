@@ -158,47 +158,63 @@ bool runs_from_to(const corner_t *c, const uint32_t a, const uint32_t b) {
 }
 
 /**
- * @brief turns triangle t around: swaps its corners 1 and 2, which reverses its edges and swaps edges 0 and 2
+ * @brief the triangles of a model while it becomes a mesh
  */
-void turn_around(std::vector<corner_t> &corners, std::vector<uint32_t> &neighbours, const size_t t) {
-    std::swap(corners[t * 3 + 1], corners[t * 3 + 2]);
-    std::swap(neighbours[t * 3], neighbours[t * 3 + 2]);
-}
+struct triangles_t {
+    std::vector<corner_t> corners;    // 3 for each
+    std::vector<uint32_t> neighbours; // 3 for each, see find_neighbours()
+    std::vector<uint8_t> turned;      // 1 = it goes around the other way than in the file
+    std::vector<uint32_t> pieces;     // the number of the connected piece it belongs to, NONE for degenerate ones
+    uint32_t piece_count = 0;
+
+    size_t count() const { return corners.size() / 3; }
+    const corner_t *operator[](const size_t t) const { return &corners[t * 3]; }
+
+    /**
+     * @brief turns triangle t around: swaps its corners 1 and 2, which reverses its edges and swaps edges 0 and 2
+     */
+    void turn_around(const size_t t) {
+        std::swap(corners[t * 3 + 1], corners[t * 3 + 2]);
+        std::swap(neighbours[t * 3], neighbours[t * 3 + 2]);
+        turned[t] ^= 1;
+    }
+};
 
 /**
  * @brief flips triangles so that neighbours agree on which side is the front. every connected piece keeps the
  *        side that most of its area already had, so consistently wound meshes stay exactly as they are
+ * @note numbers the pieces
  * @return how many triangles got flipped
  */
-size_t orient_consistently(const obj_model *model, std::vector<corner_t> &corners, std::vector<uint32_t> &neighbours) {
-    const size_t triangle_count = corners.size() / 3;
-    std::vector<uint8_t> flip(triangle_count, 0);
-    std::vector<uint8_t> visited(triangle_count, 0);
+size_t orient_consistently(const obj_model *model, triangles_t &triangles) {
+    std::vector<uint8_t> flip(triangles.count(), 0);
     std::vector<uint32_t> piece;
     size_t flipped = 0;
 
-    for (size_t seed = 0; seed < triangle_count; ++seed) {
-        if (visited[seed] || is_degenerate(&corners[seed * 3])) continue;
+    triangles.pieces.assign(triangles.count(), NONE);
+    triangles.piece_count = 0;
+    for (size_t seed = 0; seed < triangles.count(); ++seed) {
+        if (triangles.pieces[seed] != NONE || is_degenerate(triangles[seed])) continue;
 
         // breadth first through shared edges, piece doubles as the queue
-        piece.clear();
-        piece.push_back(static_cast<uint32_t>(seed));
-        visited[seed] = 1;
+        const uint32_t number = triangles.piece_count++;
+        piece.assign(1, static_cast<uint32_t>(seed));
+        triangles.pieces[seed] = number;
         uint8_t any_flip = 0;
 
         for (size_t next = 0; next < piece.size(); ++next) {
-            const uint32_t t = piece[next];
-            const corner_t *c = &corners[static_cast<size_t>(t) * 3];
+            const size_t t = piece[next];
+            const corner_t *c = triangles[t];
 
             for (int e = 0; e < 3; ++e) {
-                const uint32_t u = neighbours[static_cast<size_t>(t) * 3 + e];
-                if (u == NONE || visited[u]) continue;
+                const uint32_t u = triangles.neighbours[t * 3 + e];
+                if (u == NONE || triangles.pieces[u] != NONE) continue;
 
                 // as wound in the file they agree when they run along the shared edge in opposite directions
-                const bool same_direction = runs_from_to(&corners[static_cast<size_t>(u) * 3], c[e].v, c[(e + 1) % 3].v);
+                const bool same_direction = runs_from_to(triangles[u], c[e].v, c[(e + 1) % 3].v);
                 flip[u] = flip[t] ^ static_cast<uint8_t>(same_direction);
                 any_flip |= flip[u];
-                visited[u] = 1;
+                triangles.pieces[u] = number;
                 piece.push_back(u);
             }
         }
@@ -209,7 +225,7 @@ size_t orient_consistently(const obj_model *model, std::vector<corner_t> &corner
         double kept_area = 0.0;
         double flipped_area = 0.0;
         for (const uint32_t t : piece) {
-            const corner_t *c = &corners[static_cast<size_t>(t) * 3];
+            const corner_t *c = triangles[t];
             const vec3f_t p0 = model_position(model, c[0].v);
             const vec3f_t n = cross(sub(model_position(model, c[1].v), p0), sub(model_position(model, c[2].v), p0));
             (flip[t] ? flipped_area : kept_area) += std::sqrt(dot(n, n));
@@ -218,7 +234,7 @@ size_t orient_consistently(const obj_model *model, std::vector<corner_t> &corner
         const uint8_t invert = flipped_area > kept_area;
         for (const uint32_t t : piece) {
             if (!(flip[t] ^ invert)) continue;
-            turn_around(corners, neighbours, t);
+            triangles.turn_around(t);
             ++flipped;
         }
     }
@@ -230,10 +246,10 @@ size_t orient_consistently(const obj_model *model, std::vector<corner_t> &corner
  * @brief whether the corners two neighbours have at the edge between them agree about where the surface points
  * @param e the edge of triangle t that u is across of
  */
-bool normals_agree(const std::vector<corner_t> &corners, const std::vector<vec3f_t> &corner_normals, const size_t t, const int e, const size_t u) {
+bool normals_agree(const triangles_t &triangles, const std::vector<vec3f_t> &corner_normals, const size_t t, const int e, const size_t u) {
     for (const size_t mine : {t * 3 + e, t * 3 + (e + 1) % 3}) {
         size_t theirs = u * 3;
-        while (corners[theirs].v != corners[mine].v) ++theirs;
+        while (triangles.corners[theirs].v != triangles.corners[mine].v) ++theirs;
         if (!(dot(corner_normals[mine], corner_normals[theirs]) > 0.0f)) return false;
     }
     return true;
@@ -244,12 +260,11 @@ bool normals_agree(const std::vector<corner_t> &corners, const std::vector<vec3f
  * @note not every triangle on its own: normals from a file are averages, and a small fold of a smooth surface can point away
  *       from them. turned around it would be lit from the wrong side, and be a hole when back faces are left out. so
  *       neighbours whose normals agree at the edge between them stay together, most of their area decides for all
- * @param area_normals per triangle, wound like corners, as long as twice its area
+ * @param area_normals per triangle, wound like triangles, as long as twice its area
  * @param face_normals per triangle, get turned around too
  */
-void turn_to_normals(std::vector<corner_t> &corners, std::vector<uint32_t> &neighbours, std::vector<vec3f_t> &corner_normals,
-                     const std::vector<vec3f_t> &area_normals, std::vector<vec3f_t> &face_normals) {
-    const size_t triangle_count = corners.size() / 3;
+void turn_to_normals(triangles_t &triangles, std::vector<vec3f_t> &corner_normals, const std::vector<vec3f_t> &area_normals,
+                     std::vector<vec3f_t> &face_normals) {
     // > 0 when the triangle faces where its normals point
     const auto agreement = [&](const size_t t) {
         return dot(area_normals[t], add(add(corner_normals[t * 3], corner_normals[t * 3 + 1]), corner_normals[t * 3 + 2]));
@@ -258,9 +273,9 @@ void turn_to_normals(std::vector<corner_t> &corners, std::vector<uint32_t> &neig
     std::vector<uint32_t> group;
 
     // only groups with a triangle that disagrees matter, most meshes have none
-    for (size_t seed = 0; seed < triangle_count; ++seed) {
+    for (size_t seed = 0; seed < triangles.count(); ++seed) {
         if (!(agreement(seed) < 0.0f)) continue;
-        if (visited.empty()) visited.assign(triangle_count, 0);
+        if (visited.empty()) visited.assign(triangles.count(), 0);
         if (visited[seed]) continue;
 
         group.assign(1, static_cast<uint32_t>(seed));
@@ -270,8 +285,8 @@ void turn_to_normals(std::vector<corner_t> &corners, std::vector<uint32_t> &neig
             const size_t t = group[next];
             sum += agreement(t);
             for (int e = 0; e < 3; ++e) {
-                const uint32_t u = neighbours[t * 3 + e];
-                if (u == NONE || visited[u] || !normals_agree(corners, corner_normals, t, e, u)) continue;
+                const uint32_t u = triangles.neighbours[t * 3 + e];
+                if (u == NONE || visited[u] || !normals_agree(triangles, corner_normals, t, e, u)) continue;
                 visited[u] = 1;
                 group.push_back(u);
             }
@@ -279,7 +294,7 @@ void turn_to_normals(std::vector<corner_t> &corners, std::vector<uint32_t> &neig
         if (!(sum < 0.0)) continue;
 
         for (const size_t t : group) {
-            turn_around(corners, neighbours, t);
+            triangles.turn_around(t);
             std::swap(corner_normals[t * 3 + 1], corner_normals[t * 3 + 2]);
             face_normals[t] = scale(face_normals[t], -1.0f);
         }
@@ -325,25 +340,61 @@ vec3f_t any_perpendicular(const vec3f_t n) {
 }
 
 /**
- * @return true when every edge is shared by exactly two triangles that run along it in opposite directions and
- *         the front faces point out (the enclosed volume is positive)
+ * @brief finds the closed surfaces: the pieces where every edge is shared by two triangles that run along it in opposite
+ *        directions, and whose front faces point out
+ * @return per piece, 1 = it is one
  */
-bool closed_and_outward(const obj_model *model, const std::vector<corner_t> &corners, const std::vector<uint32_t> &neighbours) {
-    const size_t triangle_count = corners.size() / 3;
-    double volume = 0.0;
-    for (size_t t = 0; t < triangle_count; ++t) {
-        const corner_t *c = &corners[t * 3];
-        if (is_degenerate(c)) continue;
+std::vector<uint8_t> find_closed_pieces(const obj_model *model, const triangles_t &triangles) {
+    struct piece_t {
+        double origin[3];    // a point of it, so that a small piece far away from (0, 0, 0) has an exact volume too
+        double volume = 0.0; // 6 times what it encloses, < 0 when its front faces point in
+        double area = 0.0;   // twice its area
+    };
+    std::vector<piece_t> pieces(triangles.piece_count);
+    std::vector<uint8_t> known(triangles.piece_count, 0), closed(triangles.piece_count, 1);
+
+    for (size_t t = 0; t < triangles.count(); ++t) {
+        const uint32_t number = triangles.pieces[t];
+        if (number == NONE || !closed[number]) continue;
+        const corner_t *c = triangles[t];
         for (int e = 0; e < 3; ++e) {
-            const uint32_t u = neighbours[t * 3 + e];
-            if (u == NONE || runs_from_to(&corners[static_cast<size_t>(u) * 3], c[e].v, c[(e + 1) % 3].v)) return false;
+            const uint32_t u = triangles.neighbours[t * 3 + e];
+            if (u == NONE || runs_from_to(triangles[u], c[e].v, c[(e + 1) % 3].v)) closed[number] = 0;
+        }
+
+        piece_t &piece = pieces[number];
+        double p[3][3];
+        for (int k = 0; k < 3; ++k) {
+            const vec3f_t position = model_position(model, c[k].v);
+            if (!known[number]) {
+                known[number] = 1;
+                piece.origin[0] = position.x;
+                piece.origin[1] = position.y;
+                piece.origin[2] = position.z;
+            }
+            p[k][0] = position.x - piece.origin[0];
+            p[k][1] = position.y - piece.origin[1];
+            p[k][2] = position.z - piece.origin[2];
         }
         // 6 times the signed volume of the tetrahedron from the origin to the triangle
-        const vec3f_t p0 = model_position(model, c[0].v);
-        const vec3f_t n = cross(model_position(model, c[1].v), model_position(model, c[2].v));
-        volume += static_cast<double>(p0.x) * n.x + static_cast<double>(p0.y) * n.y + static_cast<double>(p0.z) * n.z;
+        piece.volume += p[0][0] * (p[1][1] * p[2][2] - p[1][2] * p[2][1]) + p[0][1] * (p[1][2] * p[2][0] - p[1][0] * p[2][2]) +
+                        p[0][2] * (p[1][0] * p[2][1] - p[1][1] * p[2][0]);
+        double edge[2][3];
+        for (int axis = 0; axis < 3; ++axis) {
+            edge[0][axis] = p[1][axis] - p[0][axis];
+            edge[1][axis] = p[2][axis] - p[0][axis];
+        }
+        const double n[3] = {edge[0][1] * edge[1][2] - edge[0][2] * edge[1][1], edge[0][2] * edge[1][0] - edge[0][0] * edge[1][2],
+                             edge[0][0] * edge[1][1] - edge[0][1] * edge[1][0]};
+        piece.area += std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
     }
-    return triangle_count > 0 && volume > 0.0;
+
+    // two sheets back to back enclose nothing but rounding errors, no side of them is the outside
+    constexpr double FLATTEST = 1e-5;
+    for (size_t i = 0; i < pieces.size(); ++i) {
+        if (!(pieces[i].volume > FLATTEST * pieces[i].area * std::sqrt(pieces[i].area))) closed[i] = 0; // nan too
+    }
+    return closed;
 }
 
 } // namespace
@@ -357,7 +408,10 @@ bool mesh_build(const obj_model *model, const material_library_t *library, const
     for (size_t f = 0; f < model->face_count; ++f) {
         if (model->faces[f].count >= 3) triangle_count += model->faces[f].count - 2;
     }
-    std::vector<corner_t> corners(triangle_count * 3);
+    triangles_t triangles;
+    std::vector<corner_t> &corners = triangles.corners;
+    corners.resize(triangle_count * 3);
+    triangles.turned.assign(triangle_count, 0);
     std::vector<uint32_t> triangle_materials(triangle_count); // NONE = no material
     {
         const size_t material_count = library ? library->materials.size() : 0;
@@ -399,10 +453,10 @@ bool mesh_build(const obj_model *model, const material_library_t *library, const
     }
 
     const incidence_t inc = build_incidence(corners, position_count);
-    std::vector<uint32_t> neighbours = find_neighbours(corners, inc);
+    triangles.neighbours = find_neighbours(corners, inc);
 
     // some files mix up the winding, which would break computed normals and back face culling
-    mesh->reoriented_triangles = orient_consistently(model, corners, neighbours);
+    mesh->reoriented_triangles = orient_consistently(model, triangles);
 
     // the length of the cross product is twice the area, so summing these weights neighbours by size
     std::vector<vec3f_t> area_normals(triangle_count);
@@ -489,8 +543,37 @@ bool mesh_build(const obj_model *model, const material_library_t *library, const
         mesh->computed_normal_corners++;
     }
 
-    turn_to_normals(corners, neighbours, corner_normals, area_normals, mesh->face_normals);
-    mesh->closed = closed_and_outward(model, corners, neighbours);
+    turn_to_normals(triangles, corner_normals, area_normals, mesh->face_normals);
+
+    // which sides of the triangles can be seen
+    {
+        const std::vector<uint8_t> closed_pieces = find_closed_pieces(model, triangles);
+        mesh->closed = !closed_pieces.empty() && std::all_of(closed_pieces.begin(), closed_pieces.end(), [](const uint8_t c) { return c != 0; });
+
+        // through the holes of a cutout material the inside shows
+        std::vector<uint8_t> no_holes = closed_pieces;
+        const auto one_sided = [&](const uint32_t material) {
+            return material != NONE ? library->materials[material].one_sided : library && library->default_one_sided;
+        };
+        bool any_one_sided = false;
+        for (size_t t = 0; t < triangle_count; ++t) {
+            const uint32_t material = triangle_materials[t], piece = triangles.pieces[t];
+            any_one_sided |= one_sided(material);
+            if (piece != NONE && image_of(material) >= 0 && library->materials[material].alpha_cutoff > 0.0f) no_holes[piece] = 0;
+        }
+
+        const bool any = std::find(no_holes.begin(), no_holes.end(), 1) != no_holes.end();
+        const bool all = std::find(no_holes.begin(), no_holes.end(), 0) == no_holes.end();
+        if (any_one_sided || (any && !all)) {
+            mesh->triangle_sides.resize(triangle_count);
+            for (size_t t = 0; t < triangle_count; ++t) {
+                uint8_t sides = 0;
+                if (one_sided(triangle_materials[t])) sides |= triangles.turned[t] ? SIDE_NO_FRONT : SIDE_NO_BACK;
+                if (triangles.pieces[t] != NONE && no_holes[triangles.pieces[t]]) sides |= SIDE_BACK_HIDDEN;
+                mesh->triangle_sides[t] = sides;
+            }
+        }
+    }
 
     // obj has v going up, images are stored from the top row down
     std::vector<vec2f_t> corner_uvs(textured ? corners.size() : 0, vec2f_t{0.0f, 0.0f});

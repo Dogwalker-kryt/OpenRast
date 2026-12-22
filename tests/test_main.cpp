@@ -654,9 +654,9 @@ static int compare_threads(const mesh_t &mesh, const char *name, const std::vect
                     const bool same = std::memcmp(expected.fb->buffer, actual.fb->buffer, pixels * sizeof(uint32_t)) == 0 &&
                                       std::memcmp(expected.db->buffer, actual.db->buffer, pixels * sizeof(float)) == 0;
                     if (!same && mismatched++ < 5) {
-                        printf("    differs: %s, %ux%u, %u threads, view %d, %s, %s, cull %d, msaa %d\n", name, size[0], size[1], renderer->threads(),
+                        printf("    differs: %s, %ux%u, %u threads, view %d, %s, %s, culling %s, msaa %d\n", name, size[0], size[1], renderer->threads(),
                                static_cast<int>(&view - views), shade_mode_name(settings.shade), texture_filter_name(settings.filter),
-                               settings.cull_backfaces, settings.msaa);
+                               culling_name(settings.culling), settings.msaa);
                     }
                 }
             }
@@ -671,10 +671,10 @@ static void test_threads_match_single() {
 
     std::vector<render_settings_t> settings_list;
     for (int shade = 0; shade < SHADE_MODE_COUNT; ++shade) {
-        for (const bool cull : {false, true}) {
+        for (const culling_t culling : {CULLING_AUTO, CULLING_ON}) {
             render_settings_t settings;
             settings.shade = static_cast<shade_mode_t>(shade);
-            settings.cull_backfaces = cull;
+            settings.culling = culling;
             settings_list.push_back(settings);
         }
         render_settings_t settings;
@@ -723,11 +723,11 @@ static void test_threads_match_single_textured(const char *name, const bool norm
         if (normal_maps && shade == SHADE_FLAT) continue; // only per pixel lighting uses them
         for (int filter = 0; filter < FILTER_COUNT; ++filter) {
             if (shade == SHADE_PBR && filter != FILTER_TRILINEAR) continue; // it takes the same code for all of them
-            for (const bool cull : {false, true}) {
+            for (const culling_t culling : {CULLING_AUTO, CULLING_ON}) {
                 render_settings_t settings;
                 settings.shade = shade;
                 settings.filter = static_cast<texture_filter_t>(filter);
-                settings.cull_backfaces = cull;
+                settings.culling = culling;
                 settings_list.push_back(settings);
             }
         }
@@ -1284,6 +1284,7 @@ constexpr test_group_t GROUPS[] = {
     {"environment", run_environment_tests},
     {"pbr", run_pbr_tests},
     {"background", run_background_tests},
+    {"culling", run_culling_tests},
     {"sky", run_sky_tests},
     {"materials", run_material_tests},
     {"thread_pool", run_thread_pool_tests},

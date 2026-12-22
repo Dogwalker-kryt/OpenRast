@@ -92,6 +92,9 @@ struct material_t {
     // a cutout material, leaves and fences for example: where the alpha of its texture is less than this (from 0 to
     // 1) the surface is left out. 0 = the alpha doesn't matter. it takes a texture, without one the surface is solid
     float alpha_cutoff = 0.0f;
+    // it can only be seen from the front, the side its corners go around counterclockwise on. glTF materials are like that
+    // unless they are doubleSided, those of obj files never
+    bool one_sided = false;
 };
 
 /**
@@ -102,6 +105,7 @@ struct material_library_t {
     std::vector<image_t> images;           // every texture, normal map, ... once, even when several materials use it
     std::vector<std::string> image_paths;  // the file images[i] came from, the first when it was made from several
     surface_t default_surface;             // of the triangles without a material
+    bool default_one_sided = false;        // whether they can only be seen from the front, like material_t::one_sided
 };
 
 /**

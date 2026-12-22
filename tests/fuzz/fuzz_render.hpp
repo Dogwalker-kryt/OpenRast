@@ -26,7 +26,7 @@ inline void fuzz_render(const openrast::mesh_t &mesh, const uint8_t flags) {
     const mat4f_t matrix = fit_model_matrix(&mesh);
     render_settings_t settings;
     settings.shade = static_cast<shade_mode_t>(flags % SHADE_MODE_COUNT);
-    settings.cull_backfaces = (flags & 16) != 0;
+    settings.culling = static_cast<culling_t>((flags >> 4) % CULLING_COUNT);
     settings.filter = static_cast<texture_filter_t>((flags >> 2) % FILTER_COUNT);
     settings.msaa = ((flags >> 1) ^ (flags >> 5)) & 1 ? 4 : 1;
     settings.lighting = lighting_preset(static_cast<lighting_preset_t>((flags / 3) % LIGHTING_PRESET_COUNT));

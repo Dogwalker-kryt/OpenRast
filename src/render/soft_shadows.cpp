@@ -140,22 +140,24 @@ std::vector<soft_direction_t> pick_directions(const environment_t &environment, 
 
 /**
  * @brief draws the triangles of a mesh without cutouts into the depth map of a direction, 8 at a time
- * @param to_texel model space -> texel x and y, and depth
+ * @param to_texel world space -> texel x and y, and depth
  * @note most triangles are about as big as a texel here. those with up to SMALL x SMALL texel centers in the box around them
  *       get tested right away, only the others go through the rasterizer. nothing has to be clipped, the map shows all there is
  */
-void draw_opaque(const mesh_t &mesh, const uint32_t *indexes, const mat4f_t &to_texel, float *depth) {
+void draw_opaque(const mesh_t &mesh, const uint32_t *indexes, const mat4f_t &to_texel, const mat4f_t &model_matrix, float *depth) {
     constexpr float SMALL = 5.0f, SIZE = static_cast<float>(SOFT_MAP_SIZE);
     const size_t count = mesh.triangle_count();
     const vec3f_t *positions = mesh.positions.data();
     const __m128i three = _mm_setr_epi32(-1, -1, -1, 0);
     const __m256 zero = _mm256_setzero_ps(), one = _mm256_set1_ps(1.0f), half = _mm256_set1_ps(0.5f);
     const __m256 steps = _mm256_set1_ps(openrast::simd::SUBPIXEL_STEPS), per_step = _mm256_set1_ps(1.0f / openrast::simd::SUBPIXEL_STEPS);
+    const mat4f_t matrix = mat4f_mul(to_texel, model_matrix);
     __m256 m[3][4];
     for (int r = 0; r < 3; ++r) {
-        for (int c = 0; c < 4; ++c) m[r][c] = _mm256_set1_ps(to_texel.m[r][c]);
+        for (int c = 0; c < 4; ++c) m[r][c] = _mm256_set1_ps(matrix.m[r][c]);
     }
-    // the front side of a triangle has a negative area, see shade_and_fill()
+    // the front side of a triangle has a negative area, in a mirror image a positive one, see shade_and_fill()
+    const __m256 mirror = _mm256_set1_ps(is_mirrored(model_matrix) ? -0.0f : 0.0f);
     const __m256 sides = mesh.closed ? _mm256_setzero_ps() : _mm256_set1_ps(INFINITY);
 
     for (size_t t = 0; t < count; t += 8) {
@@ -192,7 +194,7 @@ void draw_opaque(const mesh_t &mesh, const uint32_t *indexes, const mat4f_t &to_
         box(y, &top, &bottom);
         const __m256 e1x = _mm256_sub_ps(x[1], x[0]), e1y = _mm256_sub_ps(y[1], y[0]), e2x = _mm256_sub_ps(x[2], x[0]), e2y = _mm256_sub_ps(y[2], y[0]);
         const __m256 area = _mm256_fmsub_ps(e1x, e2y, _mm256_mul_ps(e1y, e2x));
-        const __m256 seen = _mm256_and_ps(_mm256_and_ps(_mm256_cmp_ps(area, zero, _CMP_NEQ_OQ), _mm256_cmp_ps(area, sides, _CMP_LT_OQ)),
+        const __m256 seen = _mm256_and_ps(_mm256_and_ps(_mm256_cmp_ps(area, zero, _CMP_NEQ_OQ), _mm256_cmp_ps(_mm256_xor_ps(area, mirror), sides, _CMP_LT_OQ)),
                                           _mm256_and_ps(_mm256_cmp_ps(left, right, _CMP_LE_OQ), _mm256_cmp_ps(top, bottom, _CMP_LE_OQ)));
         const int any = _mm256_movemask_ps(seen);
         if (any == 0) continue;
@@ -835,13 +837,13 @@ void soft_look(const soft_shadows_work_t &work, const soft_view_t &view, soft_lo
         const mesh_t &mesh = *work.meshes[i].mesh;
         const uint32_t *indexes = soft_indexes(work, i);
         if (!mesh.has_cutouts()) {
-            draw_opaque(mesh, indexes, mat4f_mul(view.world_to_texel, work.meshes[i].model_matrix), looker->depth.data());
+            draw_opaque(mesh, indexes, view.world_to_texel, work.meshes[i].model_matrix, looker->depth.data());
             continue;
         }
         render_scratch_t &scratch = looker->scratch;
         scratch.screen.resize(mesh.vertex_count());
         scratch.outcodes.resize(mesh.vertex_count());
-        frame_t frame = make_depth_frame(mesh, mat4f_mul(view.view_projection, work.meshes[i].model_matrix), looker->depth.data(), SOFT_MAP_SIZE, &scratch);
+        frame_t frame = make_depth_frame(mesh, view.view_projection, work.meshes[i].model_matrix, looker->depth.data(), SOFT_MAP_SIZE, &scratch);
         frame.indexes = indexes;
         transform_vertices(frame, false, &scratch, 0, mesh.vertex_count());
         const depth_cutout_policy_t policy;

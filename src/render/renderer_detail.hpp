@@ -13,6 +13,7 @@
 #include "../rasterizer/simd/triangle_shaded_avx2.hpp"
 #include "thread_pool.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <type_traits>
@@ -152,8 +153,13 @@ struct frame_t {
     frame_lights_t lights;
     float half_width;
     float half_height;
-    bool cull_backfaces;
+    bool mirrored; // see is_mirrored()
     bool tangents; // shading with normal maps: transform_vertices() fills scratch->tangents
+
+    // a triangle is left out when one of the bits of hidden[whether its back is seen] is set in its sides (triangle_side_t)
+    const uint8_t *sides; // mesh_t::triangle_sides, null = common_sides for all
+    uint8_t common_sides;
+    uint8_t hidden[2];
 
     // shadows: transform_vertices() fills scratch->shadow and the policies with Shadow read it
     bool shadows;
@@ -162,6 +168,51 @@ struct frame_t {
     vec3f_t light_in_model;    // towards the shadowed light in model space, says which side of a surface faces it
     shadow8_t shadow;
 };
+
+/**
+ * @return whether a model matrix makes the mirror image of a mesh. its front faces go around the other way then
+ */
+inline bool is_mirrored(const mat4f_t &model_matrix) {
+    const auto &m = model_matrix.m;
+    const float determinant = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
+                              m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+    return determinant < 0.0f;
+}
+
+/**
+ * @brief sets frame.sides and common_sides from what mesh_build() found out
+ */
+inline void find_sides(frame_t &frame) {
+    const mesh_t &mesh = *frame.mesh;
+    frame.sides = mesh.triangle_sides.empty() ? nullptr : mesh.triangle_sides.data();
+    frame.common_sides = mesh.closed && !mesh.has_cutouts() ? SIDE_BACK_HIDDEN : 0;
+}
+
+/**
+ * @brief decides which triangles of frame.mesh the camera gets to see
+ * @param cut some of the mesh is nearer than the near plane or behind the camera: the camera can be inside of it then, or see
+ *        its inside through the cut
+ */
+inline void hide_sides(frame_t &frame, const culling_t culling, const bool cut) {
+    if (culling == CULLING_AUTO) {
+        find_sides(frame);
+        frame.hidden[0] = SIDE_NO_FRONT;
+        frame.hidden[1] = cut ? SIDE_NO_BACK : SIDE_NO_BACK | SIDE_BACK_HIDDEN;
+    } else {
+        frame.sides = nullptr;
+        frame.common_sides = culling == CULLING_ON ? SIDE_NO_BACK : 0;
+        frame.hidden[0] = 0;
+        frame.hidden[1] = SIDE_NO_BACK;
+    }
+}
+
+/**
+ * @param back whether the triangle is seen from the back
+ */
+__always_inline bool is_hidden(const frame_t &frame, const size_t triangle, const bool back) {
+    const uint8_t sides = frame.sides ? frame.sides[triangle] : frame.common_sides;
+    return (sides & frame.hidden[back]) != 0;
+}
 
 /**
  * @return x and y in pixels snapped to the subpixel grid, NDC depth, 1 / w
@@ -176,7 +227,10 @@ __always_inline vec4f_t project_to_screen(const vec4f_t c, const float half_widt
     };
 }
 
-inline void transform_vertices(const frame_t &frame, const bool need_normals, render_scratch_t *scratch, const size_t first, const size_t last) {
+/**
+ * @return the outcodes of all these vertices together
+ */
+inline uint16_t transform_vertices(const frame_t &frame, const bool need_normals, render_scratch_t *scratch, const size_t first, const size_t last) {
     // local copies, the stores below could alias frame as far as the compiler knows and it would reload them every vertex
     const mat4f_t mvp = frame.mvp;
     const mat3f_t normal_matrix = frame.normal_matrix;
@@ -187,6 +241,7 @@ inline void transform_vertices(const frame_t &frame, const bool need_normals, re
     vec4f_t *screen = scratch->screen.data();
     vec3f_t *view_normals = scratch->normals.data();
     uint16_t *outcodes = scratch->outcodes.data();
+    uint32_t all_codes = 0;
 
     for (size_t i = first; i < last; ++i) {
         const vec3f_t p = positions[i];
@@ -194,6 +249,7 @@ inline void transform_vertices(const frame_t &frame, const bool need_normals, re
         const uint16_t code = compute_outcode(c);
 
         outcodes[i] = code;
+        all_codes |= code;
         if (!(code & OUT_NEAR)) screen[i] = project_to_screen(c, half_width, half_height);
         if (need_normals) view_normals[i] = mat3f_mul_vec3f(normal_matrix, normals[i]);
     }
@@ -205,7 +261,7 @@ inline void transform_vertices(const frame_t &frame, const bool need_normals, re
         for (size_t i = first; i < last; ++i) view_tangents[i] = mat3f_mul_vec3f(normal_matrix, {tangents[i].x, tangents[i].y, tangents[i].z});
     }
 
-    if (!frame.shadows) return;
+    if (!frame.shadows) return static_cast<uint16_t>(all_codes);
     const mat4f_t to_shadow = frame.model_to_shadow;
     const mat3f_t offset = frame.normal_to_shadow;
     const vec3f_t light = frame.light_in_model;
@@ -219,13 +275,15 @@ inline void transform_vertices(const frame_t &frame, const bool need_normals, re
         const float side = n.x * light.x + n.y * light.y + n.z * light.z >= 0.0f ? 1.0f : -1.0f;
         shadow[i] = {s.x + o.x * side, s.y + o.y * side, s.z + o.z * side};
     }
+    return static_cast<uint16_t>(all_codes);
 }
 
 /**
  * @brief the frame of a mesh of which only the depth gets drawn, as a light sees it
  * @param depth size * size
  */
-inline frame_t make_depth_frame(const mesh_t &mesh, const mat4f_t &mvp, float *depth, const uint32_t size, const render_scratch_t *scratch) {
+inline frame_t make_depth_frame(const mesh_t &mesh, const mat4f_t &view_projection, const mat4f_t &model_matrix, float *depth, const uint32_t size,
+                                const render_scratch_t *scratch) {
     frame_t frame{};
     frame.target = {nullptr, depth, size, static_cast<size_t>(size) * size};
     frame.samples = 1;
@@ -233,12 +291,14 @@ inline frame_t make_depth_frame(const mesh_t &mesh, const mat4f_t &mvp, float *d
     frame.mesh = &mesh;
     frame.indexes = mesh.indexes.data();
     frame.scratch = scratch;
-    frame.mvp = mvp;
+    frame.mvp = mat4f_mul(view_projection, model_matrix);
     frame.half_width = static_cast<float>(size) * 0.5f;
     frame.half_height = frame.half_width;
-    // the first surface the light meets is always a front face of a closed mesh, an open one casts with both sides,
-    // and so does one with cutout textures: the light comes in through their holes
-    frame.cull_backfaces = mesh.closed && !mesh.has_cutouts();
+    // the first the light meets of a closed surface is always a front face. all others cast with both sides, those with
+    // cutout textures too (the light comes in through their holes), and one-sided materials
+    frame.mirrored = is_mirrored(model_matrix);
+    find_sides(frame);
+    frame.hidden[1] = SIDE_BACK_HIDDEN;
     return frame;
 }
 
@@ -427,11 +487,12 @@ __always_inline void copy_lit_varyings(const float *var, const float facing, flo
 }
 
 /**
- * @return the handedness of the tangents of a triangle times its facing. its corners all have the same one, mesh_build()
- *         doesn't share vertices across it
+ * @return the handedness of the tangents of a triangle on the screen, times its facing. its corners all have the same one,
+ *         mesh_build() doesn't share vertices across it
  */
-__always_inline float bitangent_sign(const mesh_t &mesh, const size_t triangle, const float facing) {
-    return mesh.tangents[mesh.indexes[triangle * 3]].w * facing;
+__always_inline float bitangent_sign(const frame_t &frame, const size_t triangle, const float facing) {
+    const float sign = frame.mesh->tangents[frame.mesh->indexes[triangle * 3]].w * facing;
+    return frame.mirrored ? -sign : sign;
 }
 
 /**
@@ -462,7 +523,7 @@ struct textured_smooth_policy_t {
         s.bitangent_sign = _mm256_setzero_ps();
         if constexpr (NormalMap) {
             s.normal_map = &frame.mesh->textures[frame.mesh->triangle_normal_maps[triangle]];
-            s.bitangent_sign = _mm256_set1_ps(bitangent_sign(*frame.mesh, triangle, facing));
+            s.bitangent_sign = _mm256_set1_ps(bitangent_sign(frame, triangle, facing));
         }
         s.light = light;
         for (int i = 0; i < 3; ++i) s.lit[i] = s.shine[i] = s.shadow_lit[i] = s.shadow_shine[i] = _mm256_setzero_ps();
@@ -516,7 +577,7 @@ struct pbr_policy_t {
         }
         if constexpr (NormalMap) {
             s.material.normal_map = &frame.mesh->textures[frame.mesh->triangle_normal_maps[triangle]];
-            s.bitangent_sign = bitangent_sign(*frame.mesh, triangle, facing);
+            s.bitangent_sign = bitangent_sign(frame, triangle, facing);
         }
         return s;
     }
@@ -758,8 +819,8 @@ __always_inline void shade_and_fill(const frame_t &frame, const Policy &policy, 
     if (!(std::fabs(area) > 0.0)) return; // degenerate, or nan from a broken vertex
 
     // counter clockwise in NDC is the front, the y flip to screen space makes the front side negative
-    const bool back = area > 0.0;
-    if (back && frame.cull_backfaces) return;
+    const bool back = (area > 0.0) != frame.mirrored;
+    if (is_hidden(frame, triangle, back)) return;
 
     pixel_rect_t bounds;
     if (!openrast::simd::triangle_pixel_bounds(s0.x, s0.y, s1.x, s1.y, s2.x, s2.y, rect, &bounds, frame.sample_reach)) return;
@@ -790,11 +851,11 @@ __always_inline void shade_and_fill(const frame_t &frame, const Policy &policy, 
  * @brief area, culling and pixel bounds of a screen space triangle, without drawing it
  * @return false when it has no area, gets culled or covers no pixel center inside rect
  */
-__always_inline bool visible_bounds(const frame_t &frame, const vec4f_t s0, const vec4f_t s1, const vec4f_t s2,
+__always_inline bool visible_bounds(const frame_t &frame, const size_t triangle, const vec4f_t s0, const vec4f_t s1, const vec4f_t s2,
                                     const pixel_rect_t &rect, pixel_rect_t *bounds) {
     const double area = openrast::simd::triangle_area_exact(s0.x, s0.y, s1.x, s1.y, s2.x, s2.y);
     if (!(std::fabs(area) > 0.0)) return false;
-    if (area > 0.0 && frame.cull_backfaces) return false;
+    if (is_hidden(frame, triangle, (area > 0.0) != frame.mirrored)) return false;
     return openrast::simd::triangle_pixel_bounds(s0.x, s0.y, s1.x, s1.y, s2.x, s2.y, rect, bounds, frame.sample_reach);
 }
 
@@ -999,13 +1060,13 @@ struct bin_sink_t {
 
     __always_inline void mesh_triangle(const size_t triangle, const uint32_t *corner) {
         pixel_rect_t bounds;
-        if (!visible_bounds(frame, screen[corner[0]], screen[corner[1]], screen[corner[2]], grid.screen, &bounds)) return;
+        if (!visible_bounds(frame, triangle, screen[corner[0]], screen[corner[1]], screen[corner[2]], grid.screen, &bounds)) return;
         add(static_cast<uint32_t>(triangle), bounds);
     }
 
     void clipped_triangle(const size_t triangle, const vec4f_t s0, const vec4f_t s1, const vec4f_t s2, const float *const *var) {
         pixel_rect_t bounds;
-        if (!visible_bounds(frame, s0, s1, s2, grid.screen, &bounds)) return;
+        if (!visible_bounds(frame, triangle, s0, s1, s2, grid.screen, &bounds)) return;
 
         clipped_triangle_t &out = chunk.clipped.emplace_back();
         out.screen[0] = s0;
@@ -1242,8 +1303,9 @@ struct render_state_t {
 
     /**
      * @brief transforms the vertices of frame.mesh into scratch, on all threads
+     * @return whether some of the mesh is nearer than the near plane or behind the camera
      */
-    void transform(const frame_t &frame, const bool need_normals) {
+    bool transform(const frame_t &frame, const bool need_normals) {
         const size_t vertex_count = frame.mesh->vertex_count();
         scratch.screen.resize(vertex_count);
         scratch.outcodes.resize(vertex_count);
@@ -1253,13 +1315,15 @@ struct render_state_t {
 
         if (pool.size() > 1) {
             const size_t blocks = (vertex_count + VERTEX_BLOCK - 1) / VERTEX_BLOCK;
+            std::atomic<bool> cut{false};
             pool.parallel_for(blocks, [&](const size_t block, unsigned) {
                 const size_t first = block * VERTEX_BLOCK;
-                transform_vertices(frame, need_normals, &scratch, first, std::min(first + VERTEX_BLOCK, vertex_count));
+                const uint16_t codes = transform_vertices(frame, need_normals, &scratch, first, std::min(first + VERTEX_BLOCK, vertex_count));
+                if (codes & OUT_NEAR) cut.store(true, std::memory_order_relaxed);
             });
-        } else {
-            transform_vertices(frame, need_normals, &scratch, 0, vertex_count);
+            return cut.load(std::memory_order_relaxed);
         }
+        return (transform_vertices(frame, need_normals, &scratch, 0, vertex_count) & OUT_NEAR) != 0;
     }
 
     /**

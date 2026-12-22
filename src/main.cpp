@@ -43,7 +43,8 @@ void print_usage() {
         "  -shade <mode>      flat, smooth, normals or pbr, the physically based one (default smooth)\n"
         "  -filter <mode>     texture filter: nearest, bilinear, trilinear or anisotropic (default trilinear)\n"
         "  -normalmaps <on|off>  the normal and bump maps of the materials, in smooth and pbr shading (default on)\n"
-        "  -cull              skip triangles that face away, faster but only right for closed models\n"
+        "  -cull [auto|on|off]  leave out triangles that face away: those nobody sees, which are the backs of closed models\n"
+        "                     and of one-sided glTF materials (auto, the default), all (on, holes in open models) or none\n"
         "  -msaa <1|4>        samples per pixel, 4 smooths the edges (default 1)\n"
         "  -lights <preset>   camera (one light moving with the camera), sun, studio (three colored lights) or none\n"
         "  -shadows           the first light casts shadows\n"
@@ -72,7 +73,7 @@ void print_usage() {
         "  left drag  orbit                 right drag  pan\n"
         "  scroll     zoom                  space       start / stop spinning\n"
         "  1 2 3 4    flat / smooth / normals / pbr    m   next shading mode\n"
-        "  c          back face culling                r   reset camera\n"
+        "  c          culling: auto, off, on           r   reset camera\n"
         "  t          next texture filter              a   msaa (smooth edges) on / off\n"
         "  l          next lights                      s   shadows on / off\n"
         "  f          floor on / off                   n   normal maps on / off\n"
@@ -151,7 +152,9 @@ bool parse_args(const int argc, char **argv, application_t *state, bool *show_he
         } else if (is("-z", "-depth")) {
             state->use_depth_buffer = true;
         } else if (is("-cull")) {
-            state->settings.cull_backfaces = true;
+            // on without a value
+            state->settings.culling = CULLING_ON;
+            if (value && culling_parse(value, &state->settings.culling)) ++i;
         } else if (is("-model", "-obj")) {
             if (!need_value("a file path")) return false;
             state->model_path = value;
@@ -405,7 +408,7 @@ int run(application_t *state, const int argc, char **argv) {
         state->renderer = std::make_unique<renderer_t>(state->threads);
         log_info("shading       " ANSI_BOLD "%s" ANSI_RESET ANSI_GRAY " · back face culling " ANSI_RESET "%s%s%s%s%s" ANSI_GRAY " · msaa " ANSI_RESET "%s"
                  ANSI_GRAY " · lights " ANSI_RESET "%s" ANSI_GRAY " · shadows " ANSI_RESET "%s%s%s%s%s%s",
-                 shade_mode_name(state->settings.shade), state->settings.cull_backfaces ? "on" : "off",
+                 shade_mode_name(state->settings.shade), culling_name(state->settings.culling),
                  state->mesh.textured() ? ANSI_GRAY " · texture filter " ANSI_RESET : "",
                  state->mesh.textured() ? texture_filter_name(state->settings.filter) : "",
                  state->mesh.normal_mapped() ? ANSI_GRAY " · normal maps " ANSI_RESET : "",

@@ -46,6 +46,7 @@ struct options_t {
     uint32_t frames = 100;
     unsigned threads = 0;
     shade_mode_t shade = SHADE_SMOOTH;
+    culling_t culling = CULLING_OFF;
     float zoom = 1.0f;
     const char *ppm_prefix = nullptr;
 };
@@ -350,7 +351,7 @@ bool llvmpipe_setup(llvmpipe_t *gl, const application_t &state) {
     glViewport(0, 0, width, height);
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LESS);
-    if (state.settings.cull_backfaces) glEnable(GL_CULL_FACE);
+    if (state.settings.culling == CULLING_ON) glEnable(GL_CULL_FACE);
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     glClearDepth(1.0);
     glFinish();
@@ -549,7 +550,7 @@ void usage() {
             "usage: compare_llvmpipe bench <openrast|llvmpipe> <model> <width> <height> [options]\n"
             "       compare_llvmpipe check <model> <width> <height> [options]\n"
             "options: -frames <n> (100)  -threads <n> (0 = one per cpu core)  -shade <smooth|normals>\n"
-            "         -zoom <f> (1, smaller is closer)  -ppm <prefix>\n");
+            "         -cull <off|on> (off)  -zoom <f> (1, smaller is closer)  -ppm <prefix>\n");
 }
 
 bool parse_options(const int argc, char **argv, int first, options_t *options) {
@@ -566,6 +567,9 @@ bool parse_options(const int argc, char **argv, int first, options_t *options) {
             if (strcmp(value, "smooth") == 0) options->shade = SHADE_SMOOTH;
             else if (strcmp(value, "normals") == 0) options->shade = SHADE_NORMALS;
             else return false; // flat needs per triangle data a plain OpenGL draw doesn't have
+        } else if (strcmp(name, "-cull") == 0) {
+            // not auto: OpenGL has nothing that knows which back faces can't be seen
+            if (!culling_parse(value, &options->culling) || options->culling == CULLING_AUTO) return false;
         } else if (strcmp(name, "-zoom") == 0) {
             options->zoom = strtof(value, nullptr);
             if (!(options->zoom > 0.0f)) return false;
@@ -613,6 +617,7 @@ int main(int argc, char **argv) {
     state.width = options.width;
     state.height = options.height;
     state.settings.shade = options.shade;
+    state.settings.culling = options.culling;
     if (!load_model(&state)) return 1;
     state.camera.distance *= options.zoom;
 

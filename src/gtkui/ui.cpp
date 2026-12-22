@@ -47,7 +47,7 @@ void set_title(application_t *state, const char *status) {
         if (state->settings.shade == SHADE_PBR) snprintf(environment, sizeof(environment), " (%s)", environment_name(state));
         const bool no_lights = current_lights(state) == LIGHTING_NONE && !sun_shines(state);
         snprintf(title, sizeof(title), "OpenRast  ·  %s%s%s  ·  culling %s  ·  msaa %s  ·  %s lights%s  ·  %s  ·  %zu tris",
-                 shade_mode_name(state->settings.shade), environment, filter, state->settings.cull_backfaces ? "on" : "off",
+                 shade_mode_name(state->settings.shade), environment, filter, culling_name(state->settings.culling),
                  state->settings.msaa == 4 ? "4x" : "off", no_lights ? "no" : current_lights_name(state).c_str(), state->shadows ? ", shadows" : "",
                  status, state->mesh.triangle_count());
     } else {
@@ -295,8 +295,8 @@ gboolean on_key(GtkEventControllerKey *, const guint keyval, guint, GdkModifierT
             break;
 
         case GDK_KEY_c:
-            state->settings.cull_backfaces = !state->settings.cull_backfaces;
-            log_gtk("back face culling " ANSI_BOLD "%s" ANSI_RESET, state->settings.cull_backfaces ? "on" : "off");
+            state->settings.culling = static_cast<culling_t>((state->settings.culling + 1) % CULLING_COUNT);
+            log_gtk("back face culling " ANSI_BOLD "%s" ANSI_RESET, culling_name(state->settings.culling));
             break;
 
         case GDK_KEY_r:

@@ -1087,6 +1087,28 @@ void test_surfaces() {
     CHECK(mesh.surfaces[mesh.triangle_surfaces[2]].emissive_map == static_cast<int>(mesh.triangle_textures[2]), "surfaces: the texture of the third triangle");
 }
 
+void test_double_sided() {
+    // materials are one-sided unless they say doubleSided, triangles without a material too. a node that mirrors doesn't
+    // change which side is the front
+    doc_t d;
+    const std::string positions = "\"POSITION\":" + text_of(d.floats({0, 0, 0, 1, 0, 0, 0, 1, 0}, "VEC3"));
+    d.materials = {"{}", "{\"doubleSided\":true}", "{\"doubleSided\":false}", "{\"doubleSided\":1}"};
+    d.mesh(positions);
+    for (int m = 0; m < 4; ++m) d.mesh(positions, ",\"material\":" + std::to_string(m));
+    for (int m = 0; m < 5; ++m) d.nodes.push_back("{\"mesh\":" + std::to_string(m) + ",\"translation\":[0,0," + std::to_string(m) + "]}");
+    d.nodes.push_back("{\"mesh\":1,\"scale\":[-1,1,1],\"translation\":[0,0,5]}");
+    loaded_t l(d.json());
+    CHECK(l.ok && l.model.face_count == 6, "%s, %zu faces", l.error.c_str(), l.model.face_count);
+    const std::vector<material_t> &m = l.library.materials;
+    CHECK(l.library.default_one_sided && m.size() == 4 && m[0].one_sided && !m[1].one_sided && m[2].one_sided && m[3].one_sided, "one_sided");
+    mesh_t mesh;
+    CHECK(mesh_build(&l.model, &l.library, MESH_DEFAULT_CREASE_ANGLE, &mesh), "mesh_build");
+    CHECK((mesh.triangle_sides == std::vector<uint8_t>{SIDE_NO_BACK, SIDE_NO_BACK, 0, SIDE_NO_BACK, SIDE_NO_BACK, SIDE_NO_BACK}), "%zu sides", mesh.triangle_sides.size());
+    bool forward = mesh.face_normals.size() == 6;
+    for (const vec3f_t n : mesh.face_normals) forward = forward && n.z > 0.99f;
+    CHECK(forward, "a front looks to the back");
+}
+
 void test_specular_glossiness() {
     // the older material model, a color that is scattered and one that is mirrored
     doc_t d;
@@ -1287,6 +1309,7 @@ void run_gltf_tests() {
     test_texcoord_sets();
     test_instancing();
     test_surfaces();
+    test_double_sided();
     test_specular_glossiness();
     test_required_extensions();
     test_warnings();

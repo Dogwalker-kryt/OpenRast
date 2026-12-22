@@ -41,9 +41,28 @@ const char *texture_filter_name(texture_filter_t filter);
  */
 bool texture_filter_parse(const char *name, texture_filter_t *filter);
 
+/**
+ * @brief which triangles get left out because of the side they show
+ */
+enum culling_t : uint8_t {
+    // those you can't see anyway: the backs of closed surfaces (mesh_t::closed), as long as the camera is outside of them,
+    // and those you aren't meant to see: the backs of one-sided materials (material_t::one_sided)
+    CULLING_AUTO,
+    CULLING_OFF, // none
+    CULLING_ON,  // all that show their back. a model that isn't closed gets holes
+    CULLING_COUNT
+};
+
+const char *culling_name(culling_t culling);
+
+/**
+ * @return false if name isn't one of "auto", "off", "on"
+ */
+bool culling_parse(const char *name, culling_t *culling);
+
 struct render_settings_t {
     shade_mode_t shade = SHADE_SMOOTH;
-    bool cull_backfaces = false; // only correct for closed models, open ones get holes where you see their back
+    culling_t culling = CULLING_AUTO;
     texture_filter_t filter = FILTER_TRILINEAR;
     // smooth and pbr shading: the normal maps of the materials (mesh_t::tangents) bump the surface. false draws it as
     // if there were none
@@ -107,6 +126,7 @@ public:
     /**
      * @brief transforms, clips, lights and rasterizes every triangle of mesh
      * @param db same size as fb, gets depth tested against
+     * @param model_matrix turns, moves and scales the mesh, by the same factor in every direction. it can mirror it too
      * @param clear_color when set fb gets cleared to it and db to infinity first, faster than clearing them
      *        yourself because every thread clears its own tiles. without it they keep what they have
      * @note with settings->msaa = 4 the triangles go into 4 color and depth samples per pixel that the renderer
