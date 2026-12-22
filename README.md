@@ -8,7 +8,7 @@
   <sub>A textured torus (4,096 triangles) and a knot (409,600 triangles), rendered by OpenRast at twice the size and scaled down.</sub>
 </p>
 
-OpenRast is an in-progress graphics project for experimenting with the fundamentals of rasterization: turning triangle geometry into pixels, storing those pixels in a framebuffer, and viewing or exporting the result. It renders Wavefront OBJ models with their MTL materials and glTF 2.0 models (`.gltf` and `.glb`), with their textures, a perspective camera, clipping, a depth buffer and flat, smooth (per-pixel Blinn-Phong) or normal-visualizing shading on all CPU cores, with an interactive GTK4 viewer and PNG or PPM image output.
+OpenRast is an in-progress graphics project for experimenting with the fundamentals of rasterization: turning triangle geometry into pixels, storing those pixels in a framebuffer, and viewing or exporting the result. It renders Wavefront OBJ models with their MTL materials and glTF 2.0 models (`.gltf` and `.glb`), with their textures, a perspective camera, clipping, a depth buffer and flat, smooth (per-pixel Blinn-Phong), physically based or normal-visualizing shading on all CPU cores, with an interactive GTK4 viewer and PNG or PPM image output.
 
 > **Status: work in progress.** This is an experimental learning project, not a complete 3D renderer or a stable graphics library. Interfaces and features may change.
 
@@ -21,26 +21,35 @@ OpenRast is an in-progress graphics project for experimenting with the fundament
 - **4× MSAA** (`-msaa 4`): coverage and depth for 4 samples per pixel, each as exact and watertight as a pixel center without it, shaded once per pixel. Tiles nothing is drawn into cost nothing extra; a frame takes about 1.4 to 1.7 times as long.
 - Perspective-correct interpolation of normals, vertex colors and texture coordinates, depth buffer with NDC depth
 - Clipping in clip space against the near plane and a guard band; triangles fully outside the view are rejected early
-- Shading modes: flat (per face), smooth (per-pixel Blinn-Phong with interpolated normals) and normals (view-space normals as colors); two-sided lighting, optional back-face culling
-- **Lights and shadows**: ambient light and up to 4 directional lights, each with its own diffuse and specular color, fixed in the world or moving with the camera; presets `camera`, `sun` and `studio` (`-lights`). One light can cast shadows (`-shadows`): the renderer draws the depth seen from the light into a shadow map with the same rasterizer, and every pixel looks it up with 2 × 2 bilinear filtering (percentage-closer filtering). An offset along the normal keeps surfaces from shadowing themselves (no shadow acne). `-floor` puts a floor under the model to catch them.
+- Shading modes: flat (per face), smooth (per-pixel Blinn-Phong with interpolated normals), pbr (physically based) and normals (view-space normals as colors); two-sided lighting, optional back-face culling
+- **Physically based shading** (`-shade pbr`): a material is a color, how metallic and how rough it is. Surfaces consist of tiny mirrors (GGX microfacets, with the light that bounces between them) and are lit from all around, by a built-in photo studio or any Radiance `.hdr` panorama (`-env`), which polished ones mirror; directional lights and their shadow come on top. It works in linear light, with `-exposure` and tone mapping at the end. Of glTF materials it uses the metallic, roughness, occlusion and emissive values with their textures. MTL files can say it with `Pm`, `Pr` and `Ke` and their maps, otherwise the roughness comes from their highlight (`Ks`, `Ns`).
+- **Lights and shadows**: ambient light and up to 4 directional lights, each with its own diffuse and specular color, fixed in the world or moving with the camera; presets `camera`, `sun` and `studio`, and `none` for physically based shading (`-lights`). One light can cast shadows (`-shadows`): the renderer draws the depth seen from the light into a shadow map with the same rasterizer, and every pixel looks it up with 2 × 2 bilinear filtering (percentage-closer filtering). An offset along the normal keeps surfaces from shadowing themselves (no shadow acne). `-floor` puts a floor under the model to catch them.
 - **Textures**: MTL materials (`Kd`, `map_Kd` with its `-s` and `-o` options), repeating textures with mipmaps, nearest, bilinear, trilinear or anisotropic filtering (up to 16 samples along the pixel's footprint). The mip level comes from exact per-pixel derivatives of the texture coordinates, computed from the edge functions instead of from differences between neighbouring pixels.
 - **Cutouts**: leaves, fences, chains and other surfaces with holes in their texture, from `map_d` in MTL files (the alpha of the image, its brightness, or the channel `-imfchan` names) and from `alphaMode` `MASK` in glTF. A pixel where the texture is see-through is left out before its depth is written, so what is behind shows through whatever order the triangles come in, and shadows have the holes too. MSAA smooths the edges of the holes as well. The smaller mip levels of a cutout keep as much of it solid as the full size texture, so grass and leaves don't thin out in the distance. Triangles without a cutout don't pay for it: they run their own copy of the inner loop.
 - **Normal maps**: `norm`, `map_Bump` and `bump` with `-bm`, in tangent space (green points up, as in Blender and OpenGL). Gray bump maps hold heights and get turned into normal maps when they are loaded. Tangents per vertex come from the texture coordinates; vertices where a texture is mirrored are kept apart, so mirrored halves light correctly. A flat normal map changes no pixel.
-- Image decoders written from scratch, no libraries: PNG (every color type and bit depth, interlaced, own inflate), TGA (raw and RLE; true color, gray and color mapped), PNM (P2, P3, P5, P6) and JPEG (baseline and progressive, any whole-number chroma subsampling, CMYK; pixels identical to libjpeg-turbo; AVX2 inverse DCT and color conversion, a 12 MP photo takes about 70 ms on one core)
+- Image decoders written from scratch, no libraries: PNG (every color type and bit depth, interlaced, own inflate), TGA (raw and RLE; true color, gray and color mapped), PNM (P2, P3, P5, P6) and JPEG (baseline and progressive, any whole-number chroma subsampling, CMYK; pixels identical to libjpeg-turbo; AVX2 inverse DCT and color conversion, a 12 MP photo takes about 70 ms on one core), and Radiance `.hdr` for environments. The images of a model are loaded on all cores.
 - **Multithreaded**: the screen is split into 32 or 64 px tiles; threads first sort ranges of triangles into the tiles they touch, then draw whole tiles, heaviest first. The image is bit-for-bit the same as single-threaded. Small meshes drawn one call each, like the objects of a scene, stay cheap: such a call skips the empty tiles and doesn't wake the other threads.
 - Mesh preparation: fan triangulation of polygons, smooth normals with a 60° crease angle when the file has none, consistent winding (inconsistently wound faces get flipped to match their neighbours), vertex deduplication
 - Wavefront OBJ loading (`v`, `vt`, `vn`, `f` with `v`, `v/vt`, `v//vn`, `v/vt/vn` and negative indices, `mtllib`, `usemtl`), including OBJ vertex colors (`v x y z r g b`). Material and texture paths written on Windows (backslashes, different upper/lower case) are still found.
-- **glTF 2.0** loading, with a JSON parser of its own: `.gltf` files with their buffers and images next to them or inside as data URIs, and binary `.glb`. The meshes of the scene with the transforms of their nodes (mirroring ones too), triangles, strips and fans, every kind of accessor (interleaved, sparse, normalized, `KHR_mesh_quantization`), `EXT_mesh_gpu_instancing`, vertex colors, base colors and textures with any set of texture coordinates and `KHR_texture_transform`, normal maps, and cutouts (`alphaMode` `MASK` with its `alphaCutoff`). Every index, offset and count in the file is checked before it is used, so a broken file fails with the reason instead of reading past a buffer.
+- **glTF 2.0** loading, with a JSON parser of its own: `.gltf` files with their buffers and images next to them or inside as data URIs, and binary `.glb`. The meshes of the scene with the transforms of their nodes (mirroring ones too), triangles, strips and fans, every kind of accessor (interleaved, sparse, normalized, `KHR_mesh_quantization`), `EXT_mesh_gpu_instancing`, vertex colors, materials (base color, metallic and roughness, normal, occlusion and emissive, with their textures) with any set of texture coordinates and `KHR_texture_transform`, `KHR_materials_emissive_strength`, `KHR_materials_pbrSpecularGlossiness`, and cutouts (`alphaMode` `MASK` with its `alphaCutoff`). Every index, offset and count in the file is checked before it is used, so a broken file fails with the reason instead of reading past a buffer.
 - Interactive GTK4 viewer: orbit, pan, zoom, switch shading, culling, texture filtering and MSAA live
 - Headless benchmark mode, and PNG or PPM (P6) output: the PNG encoder is written from scratch too, with its own deflate, and its files are about as small as zlib's default level makes them
 - **Usable as a library** (`openrast::core`): one header, `add_subdirectory()`/`FetchContent`, `find_package(openrast)` or pkg-config; see [Use as a library](#use-as-a-library)
-- Unit tests for watertightness (per pixel and per MSAA sample), interpolation, mesh building, clipping, multithreaded determinism, MSAA, lights, shadows, normal maps, cutouts, image decoding, texture sampling and materials
+- Unit tests for watertightness (per pixel and per MSAA sample), interpolation, mesh building, clipping, multithreaded determinism, MSAA, lights, shadows, normal maps, physically based shading, environments, cutouts, image decoding, texture sampling and materials
 
 ## Gallery
 
-**Shading modes**: flat (one color per face), smooth (per-pixel Blinn-Phong with interpolated normals) and normals (view-space normals as colors), on the 2,304 triangle test torus with vertex colors (`-shade flat|smooth|normals`).
+**Shading modes**: flat (one color per face), smooth (per-pixel Blinn-Phong with interpolated normals), normals (view-space normals as colors) and pbr (physically based, here as polished plastic with `-roughness 0.2`), on the 2,304 triangle test torus with vertex colors (`-shade flat|smooth|normals|pbr`).
 
-<p align="center"><img src="docs/media/shading.gif" alt="The same torus turning, drawn with flat, smooth and normals shading side by side"></p>
+<p align="center"><img src="docs/media/shading.gif" alt="The same torus turning, drawn with flat, smooth, normals and pbr shading side by side"></p>
+
+**Physically based shading** (`-shade pbr`, key `4`): gold, copper and blue plastic in the built-in photo studio, from polished on the left to dull on the right. Metals mirror their surroundings in their own color and have no other. Plastic scatters light in its color and mirrors a little of it in white. The rougher a surface is, the more the lamps blur, until only a gradient is left of them.
+
+<p align="center"><img src="docs/media/materials.png" alt="Three rows of six spheres: gold, copper and blue plastic. The left ones mirror the lamps of a studio sharply, toward the right the reflections blur and vanish"></p>
+
+The same torus with both: smooth shading gives everything the same highlight, so glazed tiles and steel look like paint. With pbr shading the MTL file makes the difference, `Pr 0.25` for the tiles, `Pm 1` and `Pr 0.3` for the steel.
+
+<p align="center"><img src="docs/media/pbr.gif" alt="Two copies of a turning torus, one half terracotta tiles, the other studded steel. On the left it looks painted, on the right the tiles shine like glaze and the steel mirrors light and dark parts of a room"></p>
 
 **Texture filtering** on a checkerboard that reaches into the distance (`-filter nearest|bilinear|trilinear|anisotropic`), OpenRast's own pixels without scaling. Far away many texels fall into one pixel: nearest and bilinear pick a few of them and the checkers turn into moiré, trilinear reads a smaller mip level where they are already averaged. But a pixel there covers a long, thin strip of the texture, and trilinear picks its level for the long side, so it blurs the checkers across too. Anisotropic filtering takes several samples along the strip, each from a sharper level, and keeps them.
 
@@ -66,7 +75,7 @@ OpenRast is an in-progress graphics project for experimenting with the fundament
 
 ## Current limitations
 
-JPEG textures with arithmetic coding, 12-bit samples or the lossless mode are not supported. Of a material only the diffuse color, the texture, an alpha mask for cutouts and the bump or normal map are used: no specular maps, and nothing see-through that blends with what is behind it (MTL `d` and `Tr` and glTF's `BLEND` draw solid). Of glTF files, animations, skins and morph targets are left out (a model shows as it is without them), and so are points and lines, emissive, occlusion and metal/roughness textures, the wrap modes of samplers (textures always repeat), per-material double-sidedness (culling is one switch for the whole model), and Draco or meshopt compressed meshes, which fail with a message saying so. Shadows come from one directional light and have hard edges, softened only over about a texel of the map. Only one model can be shown at a time (in the viewer with an optional floor). The build needs an AVX2/FMA CPU, the window needs GTK4. The rasterizer is still being developed, so output and performance may change.
+JPEG textures with arithmetic coding, 12-bit samples or the lossless mode are not supported. Flat and smooth shading only use the color, the texture, an alpha mask for cutouts and the bump or normal map of a material: how metallic or rough it is and whether it glows shows in pbr shading. There, surfaces mirror the environment but not each other, only occlusion maps keep its light out of corners, and it isn't drawn behind the model. Nothing see-through blends with what is behind it (MTL `d` and `Tr` and glTF's `BLEND` draw solid). Of glTF files, animations, skins and morph targets are left out (a model shows as it is without them), and so are points and lines, the extensions for clear coat, glass, cloth and other special materials, the wrap modes of samplers (textures always repeat), per-material double-sidedness (culling is one switch for the whole model), and Draco or meshopt compressed meshes, which fail with a message saying so; textures of one material that use different texture coordinates all get those of the first one. Shadows come from one directional light and have hard edges, softened only over about a texel of the map. Only one model can be shown at a time (in the viewer with an optional floor). The build needs an AVX2/FMA CPU, the window needs GTK4. The rasterizer is still being developed, so output and performance may change.
 
 ## Build requirements
 
@@ -115,9 +124,9 @@ Useful `make` targets:
 | `make gtk` | Open the real-time preview of `MODEL` with the depth buffer. |
 | `make bench` | Run the headless benchmark on `MODEL`. |
 | `make test` | Build and run the unit tests (`build/openrast_tests`), every group in a process of its own. `ARGS="raster texture"` runs only those groups. |
-| `make models` | Generate the test models (torus, cube, 100k and 400k triangle knots, a textured torus, a checkerboard plane and a torus with normal maps) into `models/`. |
+| `make models` | Generate the test models (torus, cube, 100k and 400k triangle knots, a textured torus, a checkerboard plane, a torus with normal maps, one full of holes, and spheres of gold, copper and plastic) into `models/`. |
 | `make asan` | Build with AddressSanitizer and UBSan into `build-asan/`; run the tests there with `build-asan/openrast_tests`. |
-| `make fuzz` | Build the libFuzzer targets with Clang into `build-fuzz/` and run one (`FUZZER=image` or `model`, `FUZZ_TIME` seconds). |
+| `make fuzz` | Build the libFuzzer targets with Clang into `build-fuzz/` and run one (`FUZZER=image`, `model` or `gltf`, `FUZZ_TIME` seconds). |
 | `make compare` | Render the test models with OpenRast and with Mesa's llvmpipe: check that the images match, then time both (`QUICK=1` for a short run). See [bench/RESULTS.md](bench/RESULTS.md). |
 | `make docs` | Generate the API reference with Doxygen into `build-docs/html/`. See [Documentation](#documentation). |
 | `make media` | Render the animations and pictures of this README into `docs/media/` (needs `ffmpeg`; the window recording also `xvfb`, `xdotool` and `openbox`). |
@@ -212,13 +221,14 @@ The model spins until you drag it. The window title shows the shading mode, the 
 | Right or middle drag | Pan |
 | Scroll | Zoom |
 | `Space` | Start or stop spinning |
-| `1` `2` `3` | Flat, smooth or normals shading |
+| `1` `2` `3` `4` | Flat, smooth, normals or pbr shading |
 | `m` | Next shading mode |
 | `c` | Toggle back-face culling |
 | `t` | Next texture filter (nearest, bilinear, trilinear, anisotropic) |
 | `a` | Toggle 4× MSAA (smooth edges) |
 | `n` | Toggle normal maps |
-| `l` | Next lights (camera, sun, studio) |
+| `l` | Next lights (camera, sun, studio; in pbr shading also none) |
+| `+` `-` | Brighter or darker by a third of a stop, in pbr shading |
 | `s` | Toggle shadows |
 | `f` | Toggle the floor |
 | `r` | Reset the camera |
@@ -250,13 +260,17 @@ Without `-model` the built-in triangle demo is drawn instead.
 | `-ppm <path>` | — | The same as a binary PPM (P6) file. |
 | `-width <pixels>` | `-w <pixels>` | Framebuffer width (default 1000). |
 | `-height <pixels>` | `-h <pixels>` | Framebuffer height (default 500). |
-| `-shade <mode>` | — | `flat`, `smooth` or `normals` (default `smooth`). |
+| `-shade <mode>` | — | `flat`, `smooth`, `normals` or `pbr` (default `smooth`, or `pbr` with one of the next four options). |
+| `-env <file.hdr>` | — | pbr: the light from all around, a Radiance `.hdr` panorama 360° wide and 180° high (default: a built-in photo studio). |
+| `-exposure <factor>` | — | pbr: all light times this, 0.001 to 1000 (default 1). |
+| `-metallic <0-1>` | — | pbr: how metallic all materials are, instead of what they say; their maps still vary it. |
+| `-roughness <0-1>` | — | pbr: the same for the roughness, from polished (0) to dull (1). |
 | `-filter <mode>` | — | Texture filter: `nearest`, `bilinear`, `trilinear` or `anisotropic` (default `trilinear`). |
 | `-cull` | — | Skip triangles facing away. Faster, but only correct for closed models. |
 | `-msaa <samples>` | — | `1` or `4` samples per pixel; 4 smooths the edges (default 1). |
-| `-normalmaps <on\|off>` | — | Use the bump and normal maps of the materials in smooth shading (default `on`). |
-| `-lights <preset>` | — | `camera` (one light that moves with the camera, the default), `sun` (one white light high up in the world) or `studio` (a warm key, a cool fill and a rim light). |
-| `-shadows` | — | The first light casts shadows, in flat and smooth shading. |
+| `-normalmaps <on\|off>` | — | Use the bump and normal maps of the materials in smooth and pbr shading (default `on`). |
+| `-lights <preset>` | — | `camera` (one light that moves with the camera, the default), `sun` (one white light high up in the world) or `studio` (a warm key, a cool fill and a rim light). For pbr shading also `none`, which is its default; next to lights its environment is half as bright. |
+| `-shadows` | — | The first light casts shadows. In pbr shading without lights this turns on the `sun`. |
 | `-floor` | — | A floor under the model that catches the shadows. |
 | `-threads <n>` | — | Render threads, 0 = one per CPU core the program may use (default 0): with `taskset` or in a container with a CPU limit that can be fewer than the machine has. |
 | `-bench <frames>` | — | Render the given number of frames headlessly while the camera turns once, then print frame-time statistics. |
@@ -285,13 +299,15 @@ Texture sampling costs about as much per pixel as the rest of the pipeline toget
 
 Many small meshes in separate `render_mesh()` calls cost about 12 µs per call for a 12-triangle cube at 1280 × 720 on 4 threads, about as much as on one thread; a scene of 200 such objects adds about 2.4 ms. With MSAA a call costs about 21 µs.
 
-Loading the 410k triangle knot (a 15 MB OBJ file) takes about 150 ms on one core of a cloud VM: 30 ms to parse it and 120 ms for `mesh_build()`, which triangulates, makes the winding consistent, computes the normals and merges the corners into render vertices. The program peaks at about 100 MB while it loads.
+Loading the 410k triangle knot (a 15 MB OBJ file) takes about 150 ms on one core of a cloud VM: 30 ms to parse it and 120 ms for `mesh_build()`, which triangulates, makes the winding consistent, computes the normals and merges the corners into render vertices. The program peaks at about 100 MB while it loads. Images are decoded and get their mip levels on all cores: Sponza from the [glTF sample models](https://github.com/KhronosGroup/glTF-Sample-Assets) (262k triangles, 69 images with 71 million pixels) loads in about 0.5 s on 4 cores of the same VM and in 1.3 s on one.
 
 With `-msaa 4` a frame takes about 1.4 to 1.7 times as long (measured at 1280 × 720 on 4 cores of a cloud VM, the three models above): every sample is depth tested and stored, but shaded only once per pixel, tiles nothing is drawn into never touch their samples, and blocks of 8 × 8 pixels that lie entirely inside or outside a triangle skip the per-sample edge tests.
 
 Shadows add about 3 ms to a frame of the 102k triangle knot and about 2 ms to the textured torus on a floor (1280 × 720, 4 cores of the same VM, 5.7 → 8.9 ms and 3.6 → 5.4 ms): the shadow map (1024 × 1024 for this view) is drawn from the light every frame, depth only, and every pixel reads 4 of its texels. The map skips the back faces of closed models, which never cast a shadow of their own. Several colored lights cost more per pixel than the default single white light, which has its own fast path: with the three lights of `studio` a frame of the knot takes about 1.3 to 1.4 times as long, of the textured torus about 1.2 times.
 
 A normal map costs about as much as a second texture: every pixel samples it with the same filter. The bumpy torus at 1280 × 720 takes 11.0 instead of 6.4 ms on one core and 3.9 instead of 2.8 ms on 4 cores.
+
+Physically based shading takes about twice as long as smooth shading: at 1280 × 720 on 4 cores of the same VM 9.4 instead of 4.3 ms for the 102k triangle knot, 4.9 instead of 2.7 ms for the textured torus and 8.2 instead of 4.9 ms for the bumpy torus. For the first frame the built-in studio is blurred for every roughness, once, which takes about 30 ms; an `.hdr` panorama of 2048 × 1024 pixels takes about 0.1 s to load.
 
 ### Compared with Mesa llvmpipe
 
@@ -332,11 +348,13 @@ The tests check, among other things, that randomly jittered triangle grids and f
 
 For textures they check the per-pixel derivatives against finite differences, mip levels against an exact area average, every sampler against a reference implementation, that clipped triangles carry their texture coordinates like unclipped ones and that a texture shows up the right way round. Through the hole of a cutout in front of another surface they have to see exactly the pixels and depths of that surface alone, with every shading, filter and MSAA setting, though the cutout comes first; and its solid part has to look exactly like a surface that isn't a cutout. With MSAA each pixel on the edge of a hole has to show exactly the share of its samples that lie on either side, and the slopes the samplers give for that are checked for every filter. Its shadow map has to be empty in the hole, and a closed box with a cutout lid has to let the light through onto the inside of its floor. The image decoders are tested on 97 generated files covering every PNG color type, bit depth, filter and compression mode, TGA and PNM variants, and 29 JPEGs (eight chroma subsamplings, progressive and custom scan scripts, restart intervals, 16 bit quantization tables, gray, RGB, CMYK and YCCK) that have to decode to exactly the pixels of libjpeg-turbo. Truncated and randomly corrupted files have to fail cleanly, and JPEGs patched to use unsupported or invalid features (arithmetic coding, lossless, 12 bit, fractional subsampling, an over-subscribed Huffman table, ...) have to fail with the right reason. `scripts/gen_image_fixtures.py` regenerates them; the JPEG part compiles `scripts/jpeg_fixture_tool.c` and needs the libjpeg-turbo headers (`libjpeg-turbo8-dev`). Deflate has to give back data that takes every path of the compressor (long runs, matches at the far end of the window, stored block limits, blocks of different kinds after each other) and has to compress it to about what zlib does, and encoded PNGs have to have well-formed chunks, decode to the same pixels and between them use all five row filters. The OBJ parser has to read 50,000 numbers to exactly the float `strtof()` gives (random ones, what exporters write, and decimals right next to the halfway point between two floats), lines of every length across the blocks it reads, and the same numbers in a locale with a decimal comma.
 
-The glTF loader is tested on files the tests build in memory, as `.gltf` with data URIs and as `.glb`: every component type, interleaved, sparse and quantized accessors, node transforms that turn, scale and mirror, strips and fans, instancing, materials with embedded PNG textures, texture transforms, texture coordinate sets, normal maps and alpha modes, the scene to show, and about 45 broken files that each have to fail with the right reason, from a cut-off `.glb` to an index past the vertices. A cube read from glTF and from OBJ has to give the same render mesh. Its JSON parser is tested on values, escapes, numbers beyond a double, nesting depth and the line and column of errors.
+For physically based shading a second version of the shader, written from the formulas in double precision, has to give the same colors for random materials, lights and views, and the table of how much light rough surfaces mirror has to match a sum over directions. White surfaces in white surroundings have to be invisible, however rough or metallic they are: they have to give back exactly the light they get. The pictures with one light each have to add up to the picture with all of them. Blurred environments are compared with the integrals they stand for, for every roughness, and what is on the right in an `.hdr` panorama has to be mirrored on the right.
+
+The glTF loader is tested on files the tests build in memory, as `.gltf` with data URIs and as `.glb`: every component type, interleaved, sparse and quantized accessors, node transforms that turn, scale and mirror, strips and fans, instancing, materials with embedded PNG textures for everything they can say, texture transforms, texture coordinate sets, normal maps and alpha modes, the scene to show, and about 45 broken files that each have to fail with the right reason, from a cut-off `.glb` to an index past the vertices. A cube read from glTF and from OBJ has to give the same render mesh. Its JSON parser is tested on values, escapes, numbers beyond a double, nesting depth and the line and column of errors.
 
 ### Fuzzing
 
-Three [libFuzzer](https://llvm.org/docs/LibFuzzer.html) targets in `tests/fuzz/` feed random input to everything that reads files, with AddressSanitizer and UBSan: `image` runs the PNG, JPEG, TGA and PNM decoders, builds mipmaps of what they decode and sends it through the PNG encoder and back, and checks that deflate gives back the input whatever it is, `model` parses an OBJ and an MTL file, builds the mesh and renders it with every shading mode, with and without culling and MSAA, from near and far, with every lighting preset, with shadow maps of odd sizes, with bump maps read as heights and as normals and with cutouts, and `gltf` reads a `.gltf` or `.glb` file, which the dictionary `tests/fuzz/gltf.dict` helps it put together, builds the mesh and renders it the same ways. They need Clang and its runtime libraries (`clang` and `libclang-rt-18-dev` on Ubuntu 24.04):
+Three [libFuzzer](https://llvm.org/docs/LibFuzzer.html) targets in `tests/fuzz/` feed random input to everything that reads files, with AddressSanitizer and UBSan: `image` runs the PNG, JPEG, TGA, PNM and `.hdr` decoders, builds mipmaps of what they decode and sends it through the PNG encoder and back, and checks that deflate gives back the input whatever it is, `model` parses an OBJ and an MTL file, builds the mesh and renders it with every shading mode, with and without culling and MSAA, from near and far, with every lighting preset, with shadow maps of odd sizes, with bump maps read as heights and as normals and with cutouts, and `gltf` reads a `.gltf` or `.glb` file, which the dictionary `tests/fuzz/gltf.dict` helps it put together, builds the mesh and renders it the same ways. They need Clang and its runtime libraries (`clang` and `libclang-rt-18-dev` on Ubuntu 24.04):
 
 ```sh
 make fuzz FUZZER=model FUZZ_TIME=600
@@ -375,6 +393,10 @@ tests/
 ├── test_texture.cpp                # Texture, sampler and material tests
 ├── test_lighting.cpp               # Lights and shadow tests
 ├── test_normal_map.cpp             # Normal map tests: mtl, height maps, tangents, shading
+├── test_materials.cpp              # How metallic and rough MTL materials are, their maps, and what meshes keep of it
+├── test_environment.cpp            # .hdr decoder and environment tests
+├── test_pbr.cpp                    # Physically based shading tests
+├── test_thread_pool.cpp            # Exceptions in threads, counting the CPUs
 ├── test_obj.cpp                    # OBJ parser tests: numbers, lines, faces, locales
 ├── test_gltf.cpp                   # JSON and glTF tests on files built in memory
 ├── fuzz/                           # libFuzzer targets (make fuzz) and their seeds
@@ -387,7 +409,7 @@ src/
 ├── gtkui/                          # GTK4 window, input handling and real-time loop
 ├── obj_parser/                     # Wavefront OBJ loader
 ├── gltf/                           # glTF 2.0 loader (.gltf, .glb) and its JSON parser
-├── image/                          # PNG, JPEG, TGA and PNM decoders, inflate; PNG encoder, deflate
+├── image/                          # PNG, JPEG, TGA, PNM and .hdr decoders, inflate; PNG encoder, deflate
 ├── render/
 │   ├── mesh.*                      # Model -> render mesh: triangulation, normals, winding, materials, dedupe
 │   ├── material.*                  # MTL parsing, finding and loading the textures
@@ -396,11 +418,18 @@ src/
 │   ├── camera.hpp                  # Orbit camera, view and projection matrices
 │   ├── lighting.*                  # Lights, ambient light and the lighting presets
 │   ├── normal_map.*                # Bump and normal maps into the normal maps the shaders read
+│   ├── surface_map.*               # Metallic, roughness and occlusion maps into one image
+│   ├── image_jobs.hpp              # Makes the images of a model side by side
+│   ├── environment.*               # Light from all around: blurring it for every roughness, the built-in studio
+│   ├── environment_sample.hpp      # Looking up 8 directions in it
 │   ├── shadow_map.*                # Shadow maps: aiming one at the scene
 │   ├── shading.hpp                 # Lights in view space, shadow lookups and the per-pixel shaders
+│   ├── pbr.*                       # The physically based shader
+│   ├── srgb.hpp, lanes.hpp         # Small AVX2 helpers: sRGB and linear colors, lane masks
 │   ├── renderer.*                  # renderer_t: setting up a frame, picking the shader
 │   ├── renderer_detail.hpp         # Vertex stage, clipping, tile binning and drawing
 │   ├── renderer_textured*.cpp      # The textured draws, compiled in parallel with renderer.cpp
+│   ├── renderer_pbr.cpp            # The physically based draws, compiled in parallel too
 │   ├── thread_pool.*               # Persistent worker threads
 │   └── cpus.*                      # How many CPUs the process may use
 └── rasterizer/

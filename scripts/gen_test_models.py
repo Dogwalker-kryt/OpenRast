@@ -17,6 +17,8 @@ The model is picked by the file name:
                         rivets_normal.png next to it
     lattice_torus.obj   torus of perforated metal, a cutout: map_d gives its round holes, writes
                         lattice_torus.mtl, brass.png and holes.png next to it
+    material_spheres.obj  rows of gold, copper and blue plastic spheres, polished on the left and dull on the
+                        right (Pm and Pr), for -shade pbr. writes material_spheres.mtl next to it
 """
 
 import math
@@ -281,8 +283,9 @@ def bumpy_torus(f, R=1.0, r=0.4, N=96, M=48):
     write_png(os.path.join(directory, "rivets_normal.png"), 256, 256, rivet_normal_pixel)
     with open(os.path.join(directory, "bumpy_torus.mtl"), "w") as m:
         m.write("# made by gen_test_models.py\n")
-        m.write("newmtl tiles\nKd 1 1 1\nmap_Kd tiles.png\nbump -bm 1.5 tiles_height.png\n\n")
-        m.write("newmtl rivets\nKd 1 1 1\nmap_Kd rivets.png\nnorm rivets_normal.png\n")
+        # Pr and Pm are for -shade pbr: the tiles are glazed, the rivets are metal
+        m.write("newmtl tiles\nKd 1 1 1\nmap_Kd tiles.png\nbump -bm 1.5 tiles_height.png\nPr 0.25\n\n")
+        m.write("newmtl rivets\nKd 1 1 1\nmap_Kd rivets.png\nnorm rivets_normal.png\nPm 1\nPr 0.3\n")
 
     f.write("# torus with normal maps\nmtllib bumpy_torus.mtl\no torus\n")
     for i in range(N):
@@ -334,7 +337,7 @@ def lattice_torus(f, R=1.0, r=0.4, N=96, M=48):
     write_png(os.path.join(directory, "holes.png"), 256, 256, lambda x, y: (round(hole_alpha(x, y) * 255),) * 3)
     with open(os.path.join(directory, "lattice_torus.mtl"), "w") as m:
         m.write("# made by gen_test_models.py\n")
-        m.write("newmtl lattice\nKd 1 1 1\nmap_Kd brass.png\nmap_d holes.png\n")
+        m.write("newmtl lattice\nKd 1 1 1\nmap_Kd brass.png\nmap_d holes.png\nPm 1\nPr 0.3\n")
 
     # the texture repeats 10 times around the ring and 4 times around the tube, the holes come out about round
     f.write("# torus of perforated metal\nmtllib lattice_torus.mtl\no torus\nusemtl lattice\n")
@@ -360,6 +363,50 @@ def lattice_torus(f, R=1.0, r=0.4, N=96, M=48):
             f.write("f " + " ".join(refs) + "\n")
 
 
+# the metals are as they are in physics tables, turned from linear light into screen colors
+SPHERE_ROWS = (("gold", "1 0.889 0.614", 1), ("copper", "0.98 0.819 0.759", 1), ("plastic", "0.06 0.25 0.8", 0))
+
+
+def material_spheres(f, columns=6, r=0.45, N=64, M=32):
+    with open(os.path.join(os.path.dirname(f.name), "material_spheres.mtl"), "w") as m:
+        m.write("# made by gen_test_models.py\n")
+        for name, color, metallic in SPHERE_ROWS:
+            for column in range(columns):
+                m.write(f"newmtl {name}_{column}\nKd {color}\nPm {metallic}\nPr {column / (columns - 1):.2f}\n")
+
+    f.write("# spheres of different materials\nmtllib material_spheres.mtl\n")
+    # all spheres share their normals
+    normals = [(0.0, 1.0, 0.0)]
+    for j in range(1, M):
+        v = math.pi * j / M
+        for i in range(N):
+            u = 2 * math.pi * i / N
+            normals.append((math.sin(v) * math.sin(u), math.cos(v), math.sin(v) * math.cos(u)))
+    normals.append((0.0, -1.0, 0.0))
+    for n in normals:
+        f.write(f"vn {n[0]:.4f} {n[1]:.4f} {n[2]:.4f}\n")
+
+    def ring(j, i):
+        return 1 + (j - 1) * N + i % N
+
+    faces = []
+    for i in range(N):
+        faces.append((0, ring(1, i), ring(1, i + 1)))
+        for j in range(1, M - 1):
+            faces.append((ring(j, i), ring(j + 1, i), ring(j + 1, i + 1), ring(j, i + 1)))
+        faces.append((ring(M - 1, i), len(normals) - 1, ring(M - 1, i + 1)))
+
+    for row, (name, _, _) in enumerate(SPHERE_ROWS):
+        for column in range(columns):
+            x, y = column - (columns - 1) / 2, (len(SPHERE_ROWS) - 1) / 2 - row
+            f.write(f"o {name}_{column}\nusemtl {name}_{column}\n")
+            for n in normals:
+                f.write(f"v {x + r * n[0]:.4f} {y + r * n[1]:.4f} {r * n[2]:.4f}\n")
+            before = (row * columns + column) * len(normals)
+            for face in faces:
+                f.write("f " + " ".join(f"{before + k + 1}//{k + 1}" for k in face) + "\n")
+
+
 def checker_plane(f, size=20.0, repeats=12):
     directory = os.path.dirname(f.name)
     write_png(os.path.join(directory, "checker.png"), 256, 256, checker_pixel)
@@ -383,6 +430,7 @@ MODELS = {
     "checker_plane.obj": checker_plane,
     "bumpy_torus.obj": bumpy_torus,
     "lattice_torus.obj": lattice_torus,
+    "material_spheres.obj": material_spheres,
 }
 
 

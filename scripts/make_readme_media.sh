@@ -4,8 +4,8 @@
 # usage: scripts/make_readme_media.sh        (make media also draws the benchmark chart)
 #
 # Needs build/openrast (make), ffmpeg with drawtext and python3 for the test models.
-# Environment: BIN (default build/openrast), OUT (default docs/media), ONLY (some of turntables, filtering,
-# msaa, shadows, normalmaps, cutouts, viewer, separated by spaces, to make only those; default all).
+# Environment: BIN (default build/openrast), OUT (default docs/media), ONLY (some of turntables, materials,
+# filtering, msaa, shadows, normalmaps, cutouts, viewer, separated by spaces, to make only those; default all).
 #
 # The animations are rendered at twice their size and scaled down: hard stair-stepped edges turn into
 # flickering dither once a GIF squeezes them into 256 colors. The texture filter picture is not scaled, it
@@ -15,7 +15,7 @@ cd "$(dirname "$0")/.."
 
 BIN=${BIN:-build/openrast}
 OUT=${OUT:-docs/media}
-ONLY=${ONLY:-turntables filtering msaa shadows normalmaps cutouts viewer}
+ONLY=${ONLY:-turntables materials filtering msaa shadows normalmaps cutouts viewer}
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
@@ -29,7 +29,7 @@ wanted() {
     [[ " $ONLY " == *" $1 "* ]]
 }
 
-for model in torus textured_torus knot_100k knot_400k checker_plane bumpy_torus lattice_torus; do
+for model in torus textured_torus knot_100k knot_400k checker_plane bumpy_torus lattice_torus material_spheres; do
     [ -f "models/$model.obj" ] || python3 scripts/gen_test_models.py "models/$model.obj"
 done
 mkdir -p "$OUT"
@@ -88,10 +88,25 @@ if wanted turntables; then
     turntable knot knot_400k 440 330 60 18 10
     gif hero.gif 20 440 330 textured: knot:
 
-    turntable flat torus 296 222 48 38 24 -shade flat
-    turntable smooth torus 296 222 48 38 24 -shade smooth
-    turntable normals torus 296 222 48 38 24 -shade normals
-    gif shading.gif 16 296 222 flat:flat smooth:smooth normals:normals
+    for shade in flat smooth normals "pbr -roughness 0.2"; do
+        # shellcheck disable=SC2086
+        turntable "${shade%% *}" torus 222 190 48 38 24 -shade $shade -zoom 0.9
+    done
+    gif shading.gif 16 222 190 flat:flat smooth:smooth normals:normals pbr:pbr
+fi
+
+if wanted materials; then
+    # from far away and cut, spheres near the edge of a wide view would look like eggs
+    echo "rendering the materials ..."
+    "$BIN" -model models/material_spheres.obj -shade pbr -yaw 0 -pitch 0 -zoom 1.3 -w 3840 -h 2560 -msaa 4 \
+        -ppm "$WORK/materials.ppm" >/dev/null
+    ffmpeg -v error -y -i "$WORK/materials.ppm" -vf "crop=1520:808,scale=920:489:flags=area" -frames:v 1 "$OUT/materials.png"
+    echo "wrote $OUT/materials.png ($(du -k "$OUT/materials.png" | cut -f1) KiB)"
+
+    # glazed tiles and metal rivets: the same material looks like paint in smooth shading
+    turntable pbr_smooth bumpy_torus 440 300 60 34 10 -shade smooth -zoom 1.15
+    turntable pbr_pbr bumpy_torus 440 300 60 34 10 -shade pbr -zoom 1.15
+    gif pbr.gif 15 440 300 "pbr_smooth:-shade smooth" "pbr_pbr:-shade pbr"
 fi
 
 if wanted filtering; then

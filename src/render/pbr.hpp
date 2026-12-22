@@ -80,7 +80,8 @@ struct reflectance_table_t {
 };
 
 /**
- * @brief the table, which gets computed when it is asked for the first time (about 10 ms). safe to call from several threads
+ * @brief the table, which gets computed when it is asked for the first time (about 5 ms on 4 cores). safe to call from
+ *        several threads
  */
 const reflectance_table_t &reflectance_table();
 

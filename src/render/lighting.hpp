@@ -39,6 +39,7 @@ enum lighting_preset_t : uint8_t {
     LIGHTING_CAMERA, // the default: one light from the upper right that moves with the camera
     LIGHTING_SUN,    // one white light high up in the world, shadows fall down onto a floor
     LIGHTING_STUDIO, // a warm key light, a cool fill light from the other side and a rim light from behind
+    LIGHTING_NONE,   // no light at all, for SHADE_PBR: it has the light of the environment
     LIGHTING_PRESET_COUNT
 };
 
@@ -50,7 +51,7 @@ lighting_t lighting_preset(lighting_preset_t preset);
 const char *lighting_preset_name(lighting_preset_t preset);
 
 /**
- * @return false if name isn't one of "camera", "sun", "studio"
+ * @return false if name isn't one of "camera", "sun", "studio", "none"
  */
 bool lighting_preset_parse(const char *name, lighting_preset_t *preset);
 

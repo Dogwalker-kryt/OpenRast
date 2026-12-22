@@ -49,9 +49,10 @@ struct render_settings_t {
     bool normal_maps = true;
     // samples per pixel: 1, or 4 for 4x msaa (smooth edges, shaded once per pixel), anything else counts as 1
     uint8_t msaa = 1;
-    // every shading but normals, the default is one light that moves with the camera. for pbr shading the diffuse color
-    // of a light is linear, its specular color doesn't matter (the surfaces say how they mirror it), and instead of the
-    // ambient light there is the environment
+    // every shading but normals, the default is one light that moves with the camera. in pbr shading the lights come on
+    // top of the environment, which often lights a model better alone: lighting_preset(LIGHTING_NONE) turns them off. the
+    // diffuse color of a light is linear there, its specular color doesn't matter (the surfaces say how they mirror it),
+    // and there is no ambient light
     lighting_t lighting;
     // every shading but normals: the light of lighting this map was aimed with gets blocked where the map says so.
     // null = no shadows. the map is read, not copied, it has to stay as it is during render_mesh()

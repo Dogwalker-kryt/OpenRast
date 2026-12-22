@@ -18,6 +18,7 @@ flowchart TD
         gltf --> mesh
         mesh --> tex["texture_build()<br/>render/texture.cpp: mip levels"]
         tex --> fit["fit_model_matrix(), fit_camera_distance()<br/>render/camera.hpp"]
+        env["environment_load() or environment_studio()<br/>render/environment.cpp, image/hdr.cpp"]
     end
 
     subgraph frame["Every frame: renderer_t::render_mesh(), render/renderer.cpp, renderer_detail.hpp"]
@@ -30,12 +31,13 @@ flowchart TD
         direct --> fill["shade_and_fill(): facing, culling, bounds"]
         tiles --> fill
         fill --> raster["fill_triangle_shaded()<br/>rasterizer/simd/triangle_shaded_avx2.hpp"]
-        raster --> shade["shaders<br/>render/shading.hpp, texture_sample.hpp"]
+        raster --> shade["shaders<br/>render/shading.hpp, pbr.cpp, texture_sample.hpp"]
         shade -.->|msaa| samples[("4 color + depth samples per pixel<br/>msaa_buffers_t")]
         samples -.-> resolve["resolve_samples(): average color, closest depth"]
     end
 
     fit --> setup
+    env -.->|pbr| shade
     shade --> fb[("FB2 framebuffer + DB depth buffer<br/>rasterizer/Framebuffer/Framebuffer.hpp")]
     resolve -.-> fb
     fb --> png["-png: png_write()<br/>image/png.cpp, deflate.cpp"]
@@ -55,7 +57,8 @@ flowchart TD
 | `src/obj_parser/` | Wavefront OBJ parser, written in C |
 | `src/gltf/` | glTF 2.0 loader: `.gltf` and `.glb`, their buffers, the node tree and materials, into what the OBJ path gives; and its JSON parser |
 | `src/render/material.*` | MTL parsing, finding texture files on disk, loading them |
-| `src/image/` | Image decoders written from scratch: PNG with its own inflate, JPEG, TGA, PNM; and the PNG encoder with its own deflate |
+| `src/render/image_jobs.hpp` | Decodes and converts the images of a model side by side, for both loaders |
+| `src/image/` | Image decoders written from scratch: PNG with its own inflate, JPEG, TGA, PNM, Radiance `.hdr`; and the PNG encoder with its own deflate |
 | `src/render/texture.*`, `texture_sample.hpp` | Mipmapped textures and the AVX2 samplers |
 | `src/render/mesh.*` | Turns the parsed model into a render mesh; `mesh_load()` picks the loader by extension |
 | `src/render/camera.hpp` | Orbit camera, view and projection matrices, fitting the model into view |
@@ -64,6 +67,11 @@ flowchart TD
 | `src/render/renderer_textured*.cpp` | Compile the textured draws, without and with shadows, in parallel with `renderer.cpp` |
 | `src/render/lighting.*` | Ambient light, directional lights and the lighting presets |
 | `src/render/normal_map.*` | Bump maps (heights) and normal map files into the normal maps the shaders read |
+| `src/render/surface_map.*` | Metallic, roughness and occlusion maps into the one image the pbr shader reads; converts specular/glossiness materials |
+| `src/render/environment.*`, `environment_sample.hpp` | The light from all around for pbr shading: made from an `.hdr` panorama or a function, blurred for every roughness, and looked up for 8 directions at a time |
+| `src/render/pbr.*` | The physically based shader, its table of how much microfacets reflect, tone mapping |
+| `src/render/renderer_pbr.cpp` | Compiles the pbr draws, in parallel with `renderer.cpp` |
+| `src/render/srgb.hpp`, `lanes.hpp` | Small AVX2 helpers: screen colors to linear light and back, masks for the last lanes |
 | `src/render/shadow_map.*` | Shadow maps: aiming one at the scene from a light |
 | `src/render/shading.hpp` | Lights in view space, Blinn-Phong, shadow lookups and the per-pixel shaders |
 | `src/render/thread_pool.*` | Persistent worker threads |
@@ -105,9 +113,10 @@ their own thread to the C locale while they run (`uselocale()`).
    a power of ten up to 10^22 are exact doubles, so one division rounds correctly, and only a double that lands exactly
    halfway between two floats goes to `strtof()`, which also gets everything longer. The corners of all faces end up
    in one array, `obj_model.corners`.
-2. **`materials_load()`** parses the MTL files the OBJ names. Only the diffuse color `Kd`, the texture `map_Kd` (with its
-   `-s` and `-o` options), the alpha map `map_d` and the bump or normal map (`norm`, `map_Bump`, `bump`, with `-bm`)
-   are used. A bump map becomes a normal map right away: a gray one holds heights, and `normal_map_from_heights()`
+2. **`materials_load()`** parses the MTL files the OBJ names: the diffuse color `Kd`, the texture `map_Kd` (with its
+   `-s` and `-o` options), the alpha map `map_d`, the bump or normal map (`norm`, `map_Bump`, `bump`, with `-bm`) and,
+   for [pbr shading](#physically-based-shading), what says how metallic and rough the material is and what light it
+   gives off. A bump map becomes a normal map right away: a gray one holds heights, and `normal_map_from_heights()`
    takes the slopes between neighbouring texels; a colored one, and any `norm`, is a normal map already and
    `normal_map_from_normals()` only applies `-bm`. `map_d` makes the material a cutout: its image goes into the alpha
    of the texture of `map_Kd` (a white one without `map_Kd`), resized to it by nearest texel, from the channel
@@ -117,6 +126,19 @@ their own thread to the C locale while they run (`uselocale()`).
    `image_load()`, which picks the decoder from the file's first bytes; TGA has no signature and is chosen by the
    `.tga` ending. Images with more than `IMAGE_MAX_PIXELS` pixels (as many as 8192 × 8192) or a side longer than 16384
    are rejected when the header is read, before the pixels are allocated.
+
+   How a material reflects light ends up in its `surface_t`. `Pm` and `Pr` say how metallic and rough it is, but most
+   files don't have them. Then the roughness is guessed from the highlight of the older model: a material without one
+   (`Ks 0 0 0`, or `illum` 0 or 1) is dull, otherwise the exponent `Ns` gives the roughness whose highlight is about as
+   wide, `(2 / (Ns + 2))^(1/4)`; without `Ns` it is 0.5. Blender writes its roughness into `Ns` with a formula of its
+   own, so files whose first line names a version of Blender get it back. `map_Pr` and `map_Pm` are put into one image by
+   `surface_map_build()`, laid out as in glTF: roughness in green, metallic in blue, and red for occlusion. `Ke` and
+   `map_Ke` are the light it gives off.
+
+   The images are the slow part of loading, so they are made last and all side by side: the loader goes through the
+   materials, reserves a place in the library for every image it will need (`image_jobs_t`), and then decodes and
+   converts them on all threads. Their order, and so the mesh, doesn't depend on the threads. The conversions go
+   through 8 texels at a time.
 
    **glTF files** (`.gltf`, `.glb`) take the place of steps 1 and 2: **`gltf_load()`** fills the same `obj_model` and
    material library, so everything after it works the same for both formats.
@@ -139,7 +161,12 @@ their own thread to the C locale while they run (`uselocale()`).
    - Texture coordinates get the material's `KHR_texture_transform` (offset, rotation and scale) applied, from the
      set its texture names (`TEXCOORD_n`), then their `v` is flipped to OBJ's, which counts from the bottom.
    - Materials keep their base color (glTF's linear factor turned into the sRGB value the shaders use), its texture
-     and the normal map, which `normal_map_from_normals()` gets with its `scale`. Each image is decoded once.
+     and the normal map, which `normal_map_from_normals()` gets with its `scale`; for pbr shading also the metallic and
+     roughness factors with their texture, occlusion, and the emissive color times `KHR_materials_emissive_strength`.
+     Files usually keep occlusion in the red channel of the roughness texture; that image is used as it is then,
+     otherwise `surface_map_build()` puts the two together. Each image is decoded once. A material that only has
+     `KHR_materials_pbrSpecularGlossiness`, the model of older files, is converted by `metallic_from_specular()`, texel
+     by texel when it has textures.
    - `alphaMode` `MASK` makes a cutout. glTF compares the factor's alpha times the texture's with `alphaCutoff`; the
      shaders only look at the texture, so the factor moves into the cutoff the texture gets (`alphaCutoff / alpha`).
      A material whose factor alone is below the cutoff is see-through everywhere, and its primitives are left out.
@@ -167,8 +194,9 @@ their own thread to the C locale while they run (`uselocale()`).
      `w · cross(normal, tangent)` and is computed per pixel instead of stored.
    - `v` is flipped, because OBJ counts it from the bottom and images are stored from the top row down (the glTF
      loader flipped glTF's to OBJ's before).
-   - Per triangle it stores a face normal, a face color and a texture index; per mesh it notes whether every vertex has
-     the same color (`uniform_color`), so the shaders can skip interpolating it.
+   - Per triangle it stores a face normal, a face color, a texture index and which surface it has
+     (`triangle_surfaces`, left out when all have the same); per mesh it notes whether every vertex has the same color
+     (`uniform_color`), so the shaders can skip interpolating it.
    - If at least one triangle has a texture or a normal map, every image becomes a texture with **`texture_build()`**,
      plus a 1 × 1 white one at index 0 for the triangles without a texture and, with normal maps, a flat 1 × 1 normal
      map at the end for the triangles without one. A texture carries the alpha cutoff of the material that uses it;
@@ -336,8 +364,8 @@ separate calls are anti-aliased too.
 ### Shading
 
 A *policy* in `renderer_detail.hpp` (`flat_policy_t`, `smooth_policy_t`, `textured_flat_policy_t`, `textured_smooth_policy_t`,
-`normals_policy_t`) says which varyings a mode needs per vertex and builds the shader for a triangle. The shaders are
-in `src/render/shading.hpp`. The rasterizer is a template over the shader, so every mode compiles into its own
+`normals_policy_t`, `pbr_policy_t`) says which varyings a mode needs per vertex and builds the shader for a triangle. The
+shaders are in `src/render/shading.hpp`, the [physically based one](#physically-based-shading) in `src/render/pbr.cpp`. The rasterizer is a template over the shader, so every mode compiles into its own
 pixel loop without virtual calls.
 
 - **Lights** (`lighting_t` in `src/render/lighting.hpp`): ambient light plus up to 4 directional lights, each with a
@@ -362,7 +390,7 @@ pixel loop without virtual calls.
   axis. `texture_sample_anisotropic()` takes N trilinear samples spread evenly along the long axis and averages them.
   The 8 lanes loop as often as the lane with the most samples needs, the others give their extra samples no weight;
   where every lane needs one sample it is the same as trilinear, bit for bit.
-- **Normal maps** (textured smooth with `NormalMap`): the normal map is sampled with the same filter as the texture,
+- **Normal maps** (textured smooth with `NormalMap`, and pbr): the normal map is sampled with the same filter as the texture,
   each channel read as `(value − 128) / 127`, so a flat texel (128, 128, 255) is exactly (0, 0, 1). The new normal is
   `x · tangent + y · bitangent + z · normal` with the interpolated vectors as they are, unnormalized, which is what
   bakers following MikkTSpace expect; the light divides by the length anyway. `x · tangent` comes first and
@@ -373,6 +401,54 @@ pixel loop without virtual calls.
 
 `pack_rgb()` clamps the result to [0, 1] and turns NaN into 0 before converting it to bytes, since converting NaN to
 an integer is undefined behavior.
+
+### Physically based shading
+
+With `SHADE_PBR` a surface is described by its color, how metallic and how rough it is (`surface_t`, the model of glTF)
+and what light it gets by its surroundings. `pbr_policy_t` interpolates the same varyings as smooth shading, but turns the
+normals and tangents into world space, where the surroundings are, and `pbr_shade()` (`src/render/pbr.cpp`) does the rest
+for 8 pixels: first from screen colors to linear light (`srgb.hpp`), at the end back. It is a single function that the
+pixel loops call, too big to be worth a copy in each of them. Unlike in smooth shading the viewer isn't infinitely far
+away, since what a surface mirrors depends on where exactly it is seen from: the direction to the camera is computed
+from the position of the pixel.
+
+- **The material**: what isn't a metal scatters light in its base color and mirrors 4 % of what comes from straight
+  ahead, in white. A metal scatters none and mirrors in its base color. Toward grazing angles everything mirrors more,
+  up to all of it (Schlick's approximation of Fresnel's formulas). Values between 0 and 1 blend the two.
+- **Microfacets**: a rough surface is a landscape of tiny mirrors. How many of them point where is the GGX distribution
+  with the width roughness², how many are hidden behind others is Smith's masking function. Light that hits a second one
+  on its way out isn't lost; the reflection is scaled up by what the formulas leave out, so a white metal gives back all
+  light at any roughness. And what is mirrored can't be scattered as well. Together, no surface gives back more light
+  than it gets. How much of evenly bright surroundings a surface mirrors has no closed form: `reflectance_table()` has it
+  for 16 view angles times 16 roughnesses, summed up when it is needed for the first time.
+- **The environment** (`environment_t`): light comes from all around, and adding it up for every pixel would take
+  thousands of directions. That is done once instead. `reflections` has 6 versions of the surroundings, blurred the way
+  surfaces with roughness 0, 0.2, 0.4 ... 1 do it when they are seen straight on, and `irradiance` the light that arrives on a
+  dull surface for every direction it can face. A pixel then takes the direction its view is mirrored to, reads the two
+  versions around its roughness, and once the irradiance for its normal. Multiplying that by the number from the table
+  instead of adding up both together is the split sum approximation, which games use too: reflections at grazing angles
+  aren't stretched as much as they are in reality.
+- **Octahedral maps** (`octahedral_map_t`): both are stored as squares onto which the sphere is folded, up in the middle and
+  down in the corners. Finding the texel of a direction takes some additions and one division, no trigonometry and no choice
+  between the six sides of a cube. A border of one texel around each version has the texels from across its edges, so
+  bilinear filtering works there as everywhere. Texels take 4 bytes: 9 bits per channel and an exponent for all three
+  (RGB9E5), enough for the sun and for shadows.
+- **Where it comes from**: `environment_studio()` computes three lamps and a room from formulas, `environment_load()`
+  reads a panorama. The sharp version takes at least 2 × 2 samples per texel, more for big panoramas, so that a sun
+  one pixel wide counts too. For the blurred ones every texel adds up 64 × 64 texels of the surroundings, weighted by the
+  microfacets; only the narrow lobe of roughness 0.2 takes 256 directions chosen where it is brightest instead, each from a
+  smaller version of the light that fits the distance to the next one.
+- **Lights**: the directional lights come on top, with the same formulas for one direction, and one can have a shadow. Their
+  `diffuse` is linear here: 1 makes a white dull surface that faces them white. They get a roughness of at least 0.045, the
+  highlight of a perfect mirror would be a point.
+- **Occlusion** maps dim only the light from all around, a lamp is either blocked or not. What a surface **gives off** is
+  added at the end; it lights nothing else.
+- **Tone mapping**: light has no upper end, a screen has. After the exposure `tone_map()` leaves colors up to about 0.8 as
+  they are, so a base color looks like it was chosen, and squeezes everything brighter into what is left, with less and
+  less color. It is the PBR neutral tone mapper of the Khronos group.
+
+A white surface in white surroundings has to vanish, whatever its roughness and whether it is a metal or not; the tests check
+that along with a second version of the shader in double precision, written from the formulas.
 
 ### Shadows
 
@@ -401,7 +477,8 @@ that shadows come loose from the objects that cast them (peter panning). The tes
 sphere at several map sizes and check that no lit pixel gets darker.
 
 The shadow only blocks the light the map was made for: the shaders keep that light apart from the others and
-multiply its diffuse and specular terms by how lit the pixel is. With flat shading a triangle's color is computed
+multiply its diffuse and specular terms by how lit the pixel is. In pbr shading only that light is dimmed, what comes
+from all around still arrives; the program makes it half as bright beside lights, or shadows could hardly be seen. With flat shading a triangle's color is computed
 with and without that light, and each pixel blends between the two. The policies are templates over whether there
 are shadows, so a frame without them runs the same code as before.
 
@@ -469,8 +546,10 @@ and running out of memory is caught and reported instead of crashing.
   up to which no intermediate value can overflow, and blocks above them take the exact 64 bit path.
 - **TGA** (`image.cpp`): true color, gray and color mapped, raw or run-length encoded, either origin.
 - **PNM** (`image.cpp`): P2, P3, P5 and P6 with any maxval.
+- **Radiance `.hdr`** (`hdr.cpp`), for environments: a byte for each channel and an exponent they share, run-length encoded
+  in the new or the old way or not at all. It becomes an `hdr_image_t`, which keeps that format.
 
-The tests feed them truncated and corrupted files, and two libFuzzer targets (`tests/fuzz/`) feed them random input
+The tests feed them truncated and corrupted files, and the libFuzzer targets (`tests/fuzz/`) feed them random input
 under AddressSanitizer and UBSan.
 
 ## Image encoder

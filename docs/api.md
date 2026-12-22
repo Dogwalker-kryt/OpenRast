@@ -1,7 +1,7 @@
 # OpenRast API reference
 
 OpenRast renders Wavefront OBJ and glTF 2.0 models on the CPU: one mesh with its materials and textures, a perspective camera,
-clipping, a depth buffer and flat, smooth (per-pixel Blinn-Phong) or normal-visualizing shading with up to 4
+clipping, a depth buffer and flat, smooth (per-pixel Blinn-Phong), physically based or normal-visualizing shading with up to 4
 colored lights and shadows, on all cores with AVX2. This reference lists every type and function with its comment. How they work together, from the model file to
 the finished image, is described in
 [docs/architecture.md](https://github.com/Dogwalker-kryt/OpenRast/blob/main/docs/architecture.md); building and
@@ -21,18 +21,21 @@ The C++ names are in namespace `openrast`, which the tables and the text here le
 | Rasterize a triangle yourself | `simd::fill_triangle_shaded()` in `rasterizer/simd/triangle_shaded_avx2.hpp` |
 | Lights | `lighting_t`, `directional_light_t`, `lighting_preset()` in `render/lighting.hpp`, `render_settings_t::lighting` |
 | Shadows | `shadow_map_t`, `shadow_map_aim()` in `render/shadow_map.hpp`, `renderer_t::render_shadow_map()` |
+| Physically based shading | `SHADE_PBR`, `render_settings_t::environment`, `render_settings_t::exposure`, `surface_t` in `render/material.hpp`; the shader in `render/pbr.hpp` |
+| Light from all around | `environment_load()`, `environment_build()`, `environment_studio()` in `render/environment.hpp` |
+| Metallic and roughness maps | `surface_t::surface_map`, `surface_map_build()`, `metallic_from_specular()` in `render/surface_map.hpp` |
 | Normal maps | `material_t::normal_image`, `normal_map_from_heights()`, `normal_map_from_normals()` in `render/normal_map.hpp`, `mesh_t::tangents`, `render_settings_t::normal_maps` |
 | Cutouts | `material_t::alpha_cutoff`, `texture_t::alpha_cutoff`, `texture_keep_coverage()`, `mesh_t::has_cutouts()`, `alpha8_t` from the samplers in `render/texture_sample.hpp` |
 | Shading | The shaders in `render/shading.hpp` |
 | Textures | `texture_t`, `texture_build()` in `render/texture.hpp`, the samplers in `render/texture_sample.hpp` |
-| Decode images | `image_load()`, `image_decode()` and `image_t` in `image/image.hpp` |
+| Decode images | `image_load()`, `image_decode()` and `image_t` in `image/image.hpp`; `hdr_decode()` and `hdr_image_t` for `.hdr` files |
 | Write images | `png_write()`, `png_encode()` in `image/image.hpp`; `write_ppm_FB2()` |
-| Threads | `thread_pool_t` in `render/thread_pool.hpp` |
+| Threads | `thread_pool_t` in `render/thread_pool.hpp`, `count_cpus()` in `render/cpus.hpp` |
 
 ## Rendering a model to a PNG file
 
 This is what the program does for `openrast -model model.obj -w 1920 -h 1080 -png model.png`, without the logging.
-`openrast.hpp` includes every header of the library:
+`openrast.hpp` includes everything that takes:
 
 ```cpp
 #include <openrast.hpp>
@@ -107,16 +110,64 @@ renderer.render_mesh(fb, db, &mesh, &model_matrix, &camera, &settings, &backgrou
 renderer.render_mesh(fb, db, &floor, &floor_matrix, &camera, &settings, nullptr); // receives them too
 ```
 
-Only the light the map was aimed with casts shadows, in flat and smooth shading. The map can be kept between frames
+Only the light the map was aimed with casts shadows, in every shading mode but normals. The map can be kept between frames
 while that light stays in the world and the meshes that cast shadows don't move; aim it again (which empties it) and
 redraw it when they do, or when the light follows the camera and the camera moves. A map with as many texels per side
 as the shorter side of the image has pixels gives sharp shadows when the sphere about fills the view.
+
+## Physically based shading
+
+`SHADE_PBR` lights a mesh from all around, by an `environment_t`. `render_settings_t` starts with one directional light;
+turn it off when the environment is to be the only light:
+
+```cpp
+openrast::render_settings_t settings;
+settings.shade = openrast::SHADE_PBR;
+settings.lighting = openrast::lighting_preset(openrast::LIGHTING_NONE);
+
+openrast::environment_t sky; // the settings point to it: it has to live as long as frames are drawn with it
+std::string error;
+if (openrast::environment_load("sky.hdr", &sky, &error)) settings.environment = &sky; // else a built-in photo studio
+settings.exposure = 1.5f; // all light times this
+renderer.render_mesh(fb, db, &mesh, &model_matrix, &camera, &settings, &background);
+```
+
+Directional lights come on top of the environment. Their `diffuse` is linear light, 1 makes a white surface that faces them
+white; `specular` and the ambient light aren't used. An environment as bright as the built-in one hides a light's shadow, so
+make it darker next to them: the program sets `environment_brightness` to 0.5.
+
+`environment_build()` makes an environment from any function that says how much light comes from a direction, a sky for
+example:
+
+```cpp
+const openrast::environment_t sky = openrast::environment_build([](const vec3f_t direction) -> vec3f_t {
+    if (direction.y < 0.0f) return {0.1f, 0.08f, 0.06f};                                 // the ground
+    const vec3f_t sun = {0.48f, 0.8f, 0.36f};                                            // where it is, length 1
+    if (vec3f_dot(direction, sun) > 0.995f) return {80.0f, 70.0f, 55.0f};
+    return {0.3f + 0.3f * (1.0f - direction.y), 0.5f + 0.2f * (1.0f - direction.y), 0.9f};
+});
+```
+
+What a surface is made of is in `material_t::surface`; both loaders fill it in from the file, and it can be changed or set
+before `mesh_build()`:
+
+```cpp
+openrast::material_t &gold = library.materials[0];
+gold.diffuse = {1.0f, 0.89f, 0.61f}; // the color of a metal is the color it mirrors
+gold.surface.metallic = 1.0f;        // 0: plastic, wood, stone, ...
+gold.surface.roughness = 0.2f;       // 0: polished, 1: dull
+```
+
+Textures for it go into the library like a normal map: `surface_t::surface_map` is an image whose green channel is multiplied
+with the roughness, its blue one with how metallic it is, and its red one says how much light from all around gets there;
+`surface_map_build()` puts one together from separate images. `surface_t::emissive_map` is a color, times `emissive`. In the
+built mesh the surfaces are in `mesh_t::surfaces`, and can still be changed between frames.
 
 ## Normal maps
 
 Bump and normal maps come with the materials: `materials_load()` reads `norm`, `map_Bump` and `bump` and turns them
 into the tangent space normal maps the shaders read (`material_t::normal_image`), and `mesh_build()` gives the mesh its
-tangents. Smooth shading uses them unless `render_settings_t::normal_maps` is false. To add one to a material yourself,
+tangents. Smooth and pbr shading use them unless `render_settings_t::normal_maps` is false. To add one to a material yourself,
 put the image into the library and point the material at it before `mesh_build()`:
 
 ```cpp

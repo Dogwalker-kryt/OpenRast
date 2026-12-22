@@ -6,6 +6,20 @@ Each version's section is also the text of its GitHub release.
 
 ### Added
 
+- Physically based shading, `-shade pbr` or `4` in the viewer, `SHADE_PBR` in the library: a surface is its color, how
+  metallic and how rough it is, and gets its light from all around. Metals mirror their surroundings in their color,
+  plastic a little of them in white, and the rougher a surface is the more they blur (GGX microfacets, with the light
+  that bounces between them). It works in linear light and squeezes bright colors into what a screen can show at the end
+  (the PBR neutral tone mapper of the Khronos group). A frame takes about twice as long as with smooth shading
+- The surroundings are a photo studio with three lamps that is built in, any panorama in a Radiance `.hdr` file
+  (`-env sky.hdr`, `environment_load()`), or in the library a function (`environment_build()`). `-exposure` or `+` and
+  `-` make everything brighter or darker. Directional lights and their shadow come on top; `-lights none` is the
+  default there
+- Materials say how metallic and rough they are, what they give off and where light from all around doesn't get to:
+  glTF's metallic-roughness, occlusion and emissive with their textures, `KHR_materials_emissive_strength` and
+  `KHR_materials_pbrSpecularGlossiness`; `Pm`, `Pr`, `Ke`, `map_Pm`, `map_Pr` and `map_Ke` in MTL files. MTL files
+  without them get the roughness from their highlight (`Ks`, `Ns`, `illum`), and the one Blender wrote into `Ns` comes
+  back as it was. `-metallic` and `-roughness` try other values on a whole model
 - PNG output: `-png <path>` writes the frame as a PNG, `png_write()` and `png_encode()` do it in the library. The
   encoder and its deflate are written from scratch; on rendered frames the files are about as small as with libpng and
   zlib's default level, and a 1080p frame takes about 100 ms
@@ -18,9 +32,9 @@ Each version's section is also the text of its GitHub release.
   `.gltf` files with their buffers and images next to them or inside as data URIs, and `.glb` files; the meshes of the
   scene with the transforms of their nodes, triangles, strips and fans, every kind of accessor including sparse and
   quantized ones (`KHR_mesh_quantization`), `EXT_mesh_gpu_instancing`, vertex colors, base colors and their textures
-  with `KHR_texture_transform`, normal maps, and the diffuse color of `KHR_materials_pbrSpecularGlossiness`. Every
-  index and offset is checked, so a broken file fails with the reason. Of the Khronos sample models, all 126 files of
-  the 58 tried that aren't Draco or meshopt compressed load; those fail with a message that says so
+  with `KHR_texture_transform`, and normal maps. Every index and offset is checked, so a broken file fails with the
+  reason. Of the Khronos sample models, all 126 files of the 58 tried that aren't Draco or meshopt compressed load;
+  those fail with a message that says so
 - A JSON parser, `json_parse()` in `gltf/json.hpp`, written for the glTF loader
 - `-model <path>` names the model to render, for every format; `-obj` stays as another name for it
 - A libFuzzer target for glTF files, `make fuzz FUZZER=gltf`, with a dictionary of glTF's names
@@ -35,6 +49,9 @@ Each version's section is also the text of its GitHub release.
 
 ### Changed
 
+- The images of a model are decoded, converted and get their mip levels on all cores, and the conversions go through 8
+  texels at a time: DamagedHelmet of the glTF sample models, with textures of 2048 × 2048, loads in 130 instead of
+  330 ms on 4 cores, Sponza with its 69 images in 0.5 instead of 2 s
 - The default number of threads counts only the CPU cores the program may use: those `taskset` or `docker --cpuset-cpus`
   leave it, and no more than the time a control group gives it (`docker --cpus`, `CPUQuota=` of systemd; versions 1 and
   2). It used to start a thread for every core of the machine. With time for 2 of 4 CPUs the picture stood still for
@@ -51,7 +68,8 @@ Each version's section is also the text of its GitHub release.
 - `-ppm` said it wrote the file when it couldn't (a full disk, for example); it now reports the error, and writes a
   row at a time instead of a byte at a time
 - `image_load()` left its file open when memory ran out while reading it
-- Running out of memory (a huge `-w` and `-h`, a huge model) ends with a message instead of a crash
+- Running out of memory (a huge `-w` and `-h`, a huge model) ends with a message instead of a crash, also when it
+  happens on one of the worker threads
 - OBJ and MTL numbers are read with a `.` as the decimal point in any locale. A program that loaded a model after GTK
   or Qt switched to a German locale, for example, got "malformed obj line" for any model with decimals in it and lost
   its material colors; the parsers now switch their own thread to the C locale while they run

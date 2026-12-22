@@ -18,6 +18,7 @@ namespace {
 constexpr float SPIN_SPEED = 0.8f;        // rad/s
 constexpr float ORBIT_SPEED = 0.008f;     // rad per dragged pixel
 constexpr float ZOOM_PER_SCROLL = 0.1f;   // distance changes by e^0.1 per wheel notch
+constexpr float EXPOSURE_STEP = 1.25992105f; // 2^(1/3), cameras have such steps too
 constexpr int64_t TITLE_INTERVAL_US = 500000;
 
 application_t *app_state(gpointer data) {
@@ -40,9 +41,10 @@ void set_title(application_t *state, const char *status) {
             snprintf(filter, sizeof(filter), "  ·  %s%s", texture_filter_name(state->settings.filter),
                      state->mesh.normal_mapped() && !state->settings.normal_maps ? ", no normal maps" : "");
         }
+        const lighting_preset_t lights = current_lights(state);
         snprintf(title, sizeof(title), "OpenRast  ·  %s%s  ·  culling %s  ·  msaa %s  ·  %s lights%s  ·  %s  ·  %zu tris",
                  shade_mode_name(state->settings.shade), filter, state->settings.cull_backfaces ? "on" : "off",
-                 state->settings.msaa == 4 ? "4x" : "off", lighting_preset_name(state->lights), state->shadows ? ", shadows" : "",
+                 state->settings.msaa == 4 ? "4x" : "off", lights == LIGHTING_NONE ? "no" : lighting_preset_name(lights), state->shadows ? ", shadows" : "",
                  status, state->mesh.triangle_count());
     } else {
         snprintf(title, sizeof(title), "OpenRast  ·  demo  ·  %s", status);
@@ -135,6 +137,22 @@ void select_shading(application_t *state, const shade_mode_t mode) {
 }
 
 /**
+ * @brief l: every shading mode remembers its lights. without any only pbr shading has something to show
+ */
+void next_lights(application_t *state) {
+    const bool pbr = state->settings.shade == SHADE_PBR;
+    const int choices = pbr ? LIGHTING_PRESET_COUNT : LIGHTING_NONE;
+    lighting_preset_t &lights = pbr ? state->pbr_lights : state->lights;
+    lights = static_cast<lighting_preset_t>((lights + 1) % choices);
+    log_gtk("lights " ANSI_BOLD "%s" ANSI_RESET, lighting_preset_name(current_lights(state)));
+}
+
+void change_exposure(application_t *state, const float factor) {
+    state->settings.exposure = std::clamp(state->settings.exposure * factor, MIN_EXPOSURE, MAX_EXPOSURE);
+    log_gtk("exposure " ANSI_BOLD "%.2f" ANSI_RESET "%s", state->settings.exposure, state->settings.shade == SHADE_PBR ? "" : ANSI_GRAY " (only for pbr shading)" ANSI_RESET);
+}
+
+/**
  * @brief p: the frame as the window shows it, into openrast-<date>-<time>.png in the working directory
  */
 void save_screenshot(const application_t *state) {
@@ -190,6 +208,22 @@ gboolean on_key(GtkEventControllerKey *, const guint keyval, guint, GdkModifierT
             select_shading(state, SHADE_NORMALS);
             break;
 
+        case GDK_KEY_4:
+        case GDK_KEY_KP_4:
+            select_shading(state, SHADE_PBR);
+            break;
+
+        case GDK_KEY_plus:
+        case GDK_KEY_equal: // the same key without shift on many keyboards
+        case GDK_KEY_KP_Add:
+            change_exposure(state, EXPOSURE_STEP);
+            break;
+
+        case GDK_KEY_minus:
+        case GDK_KEY_KP_Subtract:
+            change_exposure(state, 1.0f / EXPOSURE_STEP);
+            break;
+
         case GDK_KEY_m:
             select_shading(state, static_cast<shade_mode_t>((state->settings.shade + 1) % SHADE_MODE_COUNT));
             break;
@@ -209,9 +243,7 @@ gboolean on_key(GtkEventControllerKey *, const guint keyval, guint, GdkModifierT
             break;
 
         case GDK_KEY_l:
-            state->lights = static_cast<lighting_preset_t>((state->lights + 1) % LIGHTING_PRESET_COUNT);
-            state->settings.lighting = lighting_preset(state->lights);
-            log_gtk("lights " ANSI_BOLD "%s" ANSI_RESET, lighting_preset_name(state->lights));
+            next_lights(state);
             break;
 
         case GDK_KEY_s:

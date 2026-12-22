@@ -4,20 +4,28 @@
  */
 
 #include "pbr.hpp"
+#include "thread_pool.hpp"
 #include <algorithm>
+#include <array>
 #include <cmath>
 
 namespace openrast {
 
 namespace {
 
+// reflectance_table_t takes the average of this many microfacets times this many
+constexpr int STEPS = 64;
+
+struct turn_t {
+    double cosine, sine;
+};
+
 /**
  * @brief both numbers of reflectance_table_t for one view angle and roughness: the average over the microfacets that can
  *        be seen, in steps that all have the same share of them (Heitz, "Sampling the GGX distribution of visible normals")
+ * @param turns half a turn in even steps
  */
-uint32_t integrate_reflectance(const double n_dot_v, const double roughness) {
-    constexpr int STEPS = 64;
-    constexpr double PI = 3.14159265358979323846;
+uint32_t integrate_reflectance(const double n_dot_v, const double roughness, const std::array<turn_t, STEPS> &turns) {
     const double a = roughness * roughness, a2 = a * a;
     // what Smith's masking function is made of, for light at this angle to the normal
     const auto lambda = [a2](const double cosine) { return (std::sqrt(1.0 + a2 * (1.0 - cosine * cosine) / (cosine * cosine)) - 1.0) * 0.5; };
@@ -28,12 +36,12 @@ uint32_t integrate_reflectance(const double n_dot_v, const double roughness) {
     const double stretched_x = a * view_x / length, stretched_z = view_z / length;
     double all = 0.0, edge = 0.0;
     for (int i = 0; i < STEPS; ++i) {
-        for (int j = 0; j < STEPS; ++j) {
+        const double radius = std::sqrt((i + 0.5) / STEPS);
+        for (const turn_t &turn : turns) {
             // a point on the half sphere's outline as seen from there. the two halves left and right are the same
-            const double radius = std::sqrt((i + 0.5) / STEPS), turn = PI * ((j + 0.5) / STEPS - 0.5);
-            const double p1 = radius * std::cos(turn);
+            const double p1 = radius * turn.cosine;
             const double s = 0.5 * (1.0 + stretched_z);
-            const double p2 = (1.0 - s) * std::sqrt(1.0 - p1 * p1) + s * radius * std::sin(turn);
+            const double p2 = (1.0 - s) * std::sqrt(1.0 - p1 * p1) + s * radius * turn.sine;
             const double p3 = std::sqrt(std::max(1.0 - p1 * p1 - p2 * p2, 0.0));
 
             // the microfacet there, and the light it mirrors towards the viewer
@@ -43,8 +51,9 @@ uint32_t integrate_reflectance(const double n_dot_v, const double roughness) {
             const double n_dot_l = 2.0 * v_dot_h * z * scale - view_z;
             if (n_dot_l <= 0.0) continue;
             const double seen = (1.0 + view_lambda) / (1.0 + view_lambda + lambda(n_dot_l));
+            const double away = 1.0 - v_dot_h, away2 = away * away;
             all += seen;
-            edge += seen * std::pow(1.0 - v_dot_h, 5.0);
+            edge += seen * away2 * away2 * away;
         }
     }
     const auto pack = [](const double sum) { return static_cast<uint32_t>(std::clamp(sum / (STEPS * STEPS), 0.0, 1.0) * 65535.0 + 0.5); };
@@ -78,14 +87,20 @@ __always_inline __m256 pow5(const __m256 x) {
 const reflectance_table_t &reflectance_table() {
     static const reflectance_table_t table = [] {
         constexpr int SIZE = reflectance_table_t::SIZE;
+        constexpr double PI = 3.14159265358979323846;
+        std::array<turn_t, STEPS> turns;
+        for (int j = 0; j < STEPS; ++j) {
+            const double turn = PI * ((j + 0.5) / STEPS - 0.5);
+            turns[static_cast<size_t>(j)] = {std::cos(turn), std::sin(turn)};
+        }
         reflectance_table_t t;
-        for (int y = 0; y < SIZE; ++y) {
-            for (int x = 0; x < SIZE; ++x) {
+        parallel_for(SIZE, 0, [&](const size_t y) {
+            for (size_t x = 0; x < SIZE; ++x) {
                 const double root = static_cast<double>(x) / (SIZE - 1), roughness = static_cast<double>(y) / (SIZE - 1);
                 // a perfect mirror has no microfacets, and nothing can be seen edge on: just next to it instead
-                t.entries[y * SIZE + x] = integrate_reflectance(std::max(root * root, 1e-4), std::max(roughness, 0.02));
+                t.entries[y * SIZE + x] = integrate_reflectance(std::max(root * root, 1e-4), std::max(roughness, 0.02), turns);
             }
-        }
+        });
         return t;
     }();
     return table;

@@ -10,6 +10,7 @@
 #include "obj_parser/obj_parser.h"
 #include "gltf/gltf.hpp"
 #include "render/camera.hpp"
+#include "render/environment.hpp"
 #include "render/mesh.hpp"
 #include "render/renderer.hpp"
 #include "render/shadow_map.hpp"
@@ -32,6 +33,11 @@ using namespace openrast;
 // half the side of the -floor square, the model fits into a sphere with radius 1
 constexpr float FLOOR_HALF_SIZE = 3.0f;
 constexpr vec3f_t FLOOR_COLOR = {0.72f, 0.72f, 0.72f};
+
+constexpr float MIN_EXPOSURE = 0.001f, MAX_EXPOSURE = 1000.0f;
+// pbr shading with lights: this much of the environment and a light are together about as bright as the environment alone,
+// and shadows are dark enough to see
+constexpr float ENVIRONMENT_BESIDE_LIGHTS = 0.5f;
 
 struct application_t {
     openrast::FB2 *frame_buffer_ = nullptr;
@@ -57,8 +63,13 @@ struct application_t {
     mat4f_t model_matrix = mat4f_identity();
     camera_t camera{};
     camera_t home_camera{}; // what R in the window resets to
-    render_settings_t settings{};
-    lighting_preset_t lights = LIGHTING_CAMERA; // settings.lighting is this preset
+    render_settings_t settings{}; // rasterize_frame() fills in the lights, the shadows and the environment
+    lighting_preset_t lights = LIGHTING_CAMERA;   // of flat and smooth shading
+    lighting_preset_t pbr_lights = LIGHTING_NONE; // of pbr shading, on top of the light of the environment
+    const char *environment_path = nullptr; // -env, points into argv
+    environment_t environment;              // of that file, empty: the built-in one
+    float metallic = -1.0f;                 // -metallic and -roughness of all materials, below 0: what they say
+    float roughness = -1.0f;
     bool shadows = false;    // -shadows: the first light casts shadows
     bool show_floor = false; // -floor: a floor under the model
     shadow_map_t shadow_map;
@@ -120,6 +131,15 @@ inline uint32_t shadow_map_size(const application_t *state) {
 }
 
 /**
+ * @brief the lights of the shading mode that is on. pbr shading has the light of the environment and gets along without
+ *        any, but only a light casts shadows
+ */
+inline lighting_preset_t current_lights(const application_t *state) {
+    if (state->settings.shade != SHADE_PBR) return state->lights;
+    return state->pbr_lights == LIGHTING_NONE && state->shadows ? LIGHTING_SUN : state->pbr_lights;
+}
+
+/**
  * @brief a square floor at height y, side 2 * half, facing up
  */
 inline mesh_t make_floor(const float y, const float half, const vec3f_t color) {
@@ -133,6 +153,28 @@ inline mesh_t make_floor(const float y, const float half, const vec3f_t color) {
     floor.uniform_color = true;
     floor.uniform_rgb = color;
     return floor;
+}
+
+/**
+ * @brief -metallic and -roughness take the place of what a material says. its maps still vary it
+ */
+inline void override_surface(const application_t *state, surface_t *surface) {
+    if (state->metallic >= 0.0f) surface->metallic = state->metallic;
+    if (state->roughness >= 0.0f) surface->roughness = state->roughness;
+}
+
+/**
+ * @brief reads the panorama of -env
+ */
+inline bool load_environment(application_t *state) {
+    const auto start = std::chrono::steady_clock::now();
+    std::string error;
+    if (!environment_load(state->environment_path, &state->environment, &error)) {
+        log_error("%s: %s", state->environment_path, error.c_str());
+        return false;
+    }
+    log_info("environment   " ANSI_BOLD "%s" ANSI_RESET ANSI_GRAY " · loaded in %.0f ms" ANSI_RESET, state->environment_path, elapsed_ms(start));
+    return true;
 }
 
 /**
@@ -170,6 +212,9 @@ inline bool load_model(application_t *state) {
         }
         materials_ms = elapsed_ms(materials_start);
     }
+
+    for (material_t &material : library.materials) override_surface(state, &material.surface);
+    override_surface(state, &library.default_surface);
 
     const auto build_start = std::chrono::steady_clock::now();
     const bool built = mesh_build(&model, &library, MESH_DEFAULT_CREASE_ANGLE, &state->mesh);
@@ -263,6 +308,9 @@ inline void draw_triangles(openrast::FB2 *fb) {
 inline void rasterize_frame(application_t *state) {
     if (state->has_model) {
         render_settings_t settings = state->settings;
+        settings.lighting = lighting_preset(current_lights(state));
+        settings.environment = state->environment.empty() ? nullptr : &state->environment;
+        if (current_lights(state) != LIGHTING_NONE) settings.environment_brightness = ENVIRONMENT_BESIDE_LIGHTS;
         settings.shadows = nullptr;
         // the model fits into a sphere with radius 1 around the origin, everything that casts shadows. aimed every
         // frame, the light may follow the camera
@@ -318,7 +366,7 @@ inline void run_benchmark(application_t *state) {
               ANSI_BOLD "%zu" ANSI_RESET ANSI_GRAY " triangles per frame" ANSI_RESET,
               frames, warmup_frames, state->width, state->height,
               shade_mode_name(state->settings.shade), state->settings.cull_backfaces ? "on" : "off",
-              state->settings.msaa == 4 ? "4x" : "off", lighting_preset_name(state->lights), state->shadows ? "on" : "off",
+              state->settings.msaa == 4 ? "4x" : "off", lighting_preset_name(current_lights(state)), state->shadows ? "on" : "off",
               state->show_floor ? ANSI_GRAY " · floor" ANSI_RESET : "",
               state->renderer ? state->renderer->threads() : 1u, frame_triangle_count(state));
 

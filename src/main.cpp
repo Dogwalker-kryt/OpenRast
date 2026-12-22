@@ -41,14 +41,18 @@ void print_usage() {
         "  -ppm <path>        write the rendered frame as a binary ppm image\n"
         "  -w, -width <px>    framebuffer width (default %d)\n"
         "  -h, -height <px>   framebuffer height (default %d)\n"
-        "  -shade <mode>      flat, smooth or normals (default smooth)\n"
+        "  -shade <mode>      flat, smooth, normals or pbr, the physically based one (default smooth)\n"
         "  -filter <mode>     texture filter: nearest, bilinear, trilinear or anisotropic (default trilinear)\n"
-        "  -normalmaps <on|off>  the normal and bump maps of the materials, in smooth shading (default on)\n"
+        "  -normalmaps <on|off>  the normal and bump maps of the materials, in smooth and pbr shading (default on)\n"
         "  -cull              skip triangles that face away, faster but only right for closed models\n"
         "  -msaa <1|4>        samples per pixel, 4 smooths the edges (default 1)\n"
-        "  -lights <preset>   camera (one light moving with the camera), sun or studio (three colored lights)\n"
+        "  -lights <preset>   camera (one light moving with the camera), sun, studio (three colored lights) or none\n"
         "  -shadows           the first light casts shadows\n"
         "  -floor             a floor under the model, catches the shadows\n"
+        "  -env <file.hdr>    pbr: the light from all around, a panorama (default: a built-in photo studio)\n"
+        "  -exposure <factor> pbr: all light times this (default 1)\n"
+        "  -metallic <0-1>    pbr: how metallic all materials are, instead of what they say (maps still vary it)\n"
+        "  -roughness <0-1>   pbr: the same, from polished (0) to dull (1)\n"
         "  -threads <n>       render threads, 0 = one per cpu core it may use (default 0)\n"
         "  -bench <frames>    render frames during one camera turn and print frame times\n"
         "  -yaw <degrees>     turn the camera around the model (default 34.4)\n"
@@ -60,12 +64,12 @@ void print_usage() {
         "window controls:\n"
         "  left drag  orbit                 right drag  pan\n"
         "  scroll     zoom                  space       start / stop spinning\n"
-        "  1 2 3      flat / smooth / normals          m   next shading mode\n"
+        "  1 2 3 4    flat / smooth / normals / pbr    m   next shading mode\n"
         "  c          back face culling                r   reset camera\n"
         "  t          next texture filter              a   msaa (smooth edges) on / off\n"
         "  l          next lights                      s   shadows on / off\n"
         "  f          floor on / off                   n   normal maps on / off\n"
-        "  p          screenshot (openrast-<date>-<time>.png)\n"
+        "  + -        exposure, for pbr                p   screenshot (openrast-<date>-<time>.png)\n"
         "  q, esc     quit\n"
         "\n",
         WIDTH, HEIGHT);
@@ -106,6 +110,7 @@ bool parse_float(const char *text, const float min, const float max, float *out)
  * @return false on bad input, the reason was already printed
  */
 bool parse_args(const int argc, char **argv, application_t *state, bool *show_help) {
+    bool shade_given = false, pbr_wanted = false, no_lights = false;
     for (int i = 1; i < argc; ++i) {
         const char *arg = argv[i];
         const char *value = i + 1 < argc ? argv[i + 1] : nullptr;
@@ -162,11 +167,34 @@ bool parse_args(const int argc, char **argv, application_t *state, bool *show_he
             else state->height = size;
             ++i;
         } else if (is("-shade")) {
-            if (!need_value("flat, smooth or normals")) return false;
+            if (!need_value("flat, smooth, normals or pbr")) return false;
             if (!shade_mode_parse(value, &state->settings.shade)) {
-                log_error("unknown shading mode " ANSI_BOLD "%s" ANSI_RESET ANSI_GRAY " (flat, smooth or normals)" ANSI_RESET, value);
+                log_error("unknown shading mode " ANSI_BOLD "%s" ANSI_RESET ANSI_GRAY " (flat, smooth, normals or pbr)" ANSI_RESET, value);
                 return false;
             }
+            shade_given = true;
+            ++i;
+        } else if (is("-env")) {
+            if (!need_value("a .hdr file")) return false;
+            state->environment_path = value;
+            pbr_wanted = true;
+            ++i;
+        } else if (is("-exposure")) {
+            if (!need_value("a factor")) return false;
+            if (!parse_float(value, MIN_EXPOSURE, MAX_EXPOSURE, &state->settings.exposure)) {
+                log_error(ANSI_BOLD "-exposure" ANSI_RESET " needs a factor between " ANSI_BOLD "%g" ANSI_RESET " and " ANSI_BOLD "%g" ANSI_RESET ", got " ANSI_BOLD "%s" ANSI_RESET,
+                          MIN_EXPOSURE, MAX_EXPOSURE, value);
+                return false;
+            }
+            pbr_wanted = true;
+            ++i;
+        } else if (is("-metallic") || is("-roughness")) {
+            if (!need_value("a number from 0 to 1")) return false;
+            if (!parse_float(value, 0.0f, 1.0f, arg[1] == 'm' ? &state->metallic : &state->roughness)) {
+                log_error(ANSI_BOLD "%s" ANSI_RESET " needs a number from " ANSI_BOLD "0" ANSI_RESET " to " ANSI_BOLD "1" ANSI_RESET ", got " ANSI_BOLD "%s" ANSI_RESET, arg, value);
+                return false;
+            }
+            pbr_wanted = true;
             ++i;
         } else if (is("-filter")) {
             if (!need_value("nearest, bilinear, trilinear or anisotropic")) return false;
@@ -193,12 +221,14 @@ bool parse_args(const int argc, char **argv, application_t *state, bool *show_he
             state->settings.msaa = static_cast<uint8_t>(samples);
             ++i;
         } else if (is("-lights")) {
-            if (!need_value("camera, sun or studio")) return false;
-            if (!lighting_preset_parse(value, &state->lights)) {
-                log_error("unknown lights " ANSI_BOLD "%s" ANSI_RESET ANSI_GRAY " (camera, sun or studio)" ANSI_RESET, value);
+            if (!need_value("camera, sun, studio or none")) return false;
+            if (!lighting_preset_parse(value, &state->pbr_lights)) {
+                log_error("unknown lights " ANSI_BOLD "%s" ANSI_RESET ANSI_GRAY " (camera, sun, studio or none)" ANSI_RESET, value);
                 return false;
             }
-            state->settings.lighting = lighting_preset(state->lights);
+            no_lights = state->pbr_lights == LIGHTING_NONE;
+            // the keys 1 and 2 of the window still have to show something
+            if (!no_lights) state->lights = state->pbr_lights;
             ++i;
         } else if (is("-shadows")) {
             state->shadows = true;
@@ -247,6 +277,13 @@ bool parse_args(const int argc, char **argv, application_t *state, bool *show_he
         }
     }
 
+    // who sets how metallic something is wants to see it
+    if (pbr_wanted && !shade_given) state->settings.shade = SHADE_PBR;
+    if (no_lights && (state->settings.shade == SHADE_FLAT || state->settings.shade == SHADE_SMOOTH)) {
+        log_error(ANSI_BOLD "-lights none" ANSI_RESET " needs " ANSI_BOLD "-shade pbr" ANSI_RESET ", %s shading would be black without lights",
+                  shade_mode_name(state->settings.shade));
+        return false;
+    }
     return true;
 }
 
@@ -260,6 +297,7 @@ int run(application_t *state, const int argc, char **argv) {
     }
 
     if (state->model_path && !load_model(state)) return -1;
+    if (state->environment_path && !load_environment(state)) return -1;
 
     // -yaw and -pitch are already in the camera, the distance only exists now that the model is fitted
     camera_orbit(&state->camera, state->camera.yaw, state->camera.pitch);
@@ -287,7 +325,7 @@ int run(application_t *state, const int argc, char **argv) {
                  state->mesh.textured() ? texture_filter_name(state->settings.filter) : "",
                  state->mesh.normal_mapped() ? ANSI_GRAY " · normal maps " ANSI_RESET : "",
                  state->mesh.normal_mapped() ? (state->settings.normal_maps ? "on" : "off") : "",
-                 state->settings.msaa == 4 ? "4x" : "off", lighting_preset_name(state->lights), state->shadows ? "on" : "off",
+                 state->settings.msaa == 4 ? "4x" : "off", lighting_preset_name(current_lights(state)), state->shadows ? "on" : "off",
                  state->show_floor ? ANSI_GRAY " · floor" ANSI_RESET : "");
         log_info("threads       " ANSI_BOLD "%u" ANSI_RESET "%s", state->renderer->threads(),
                  state->renderer->threads() > 1 ? ANSI_GRAY " · screen split into 32 or 64 px tiles" ANSI_RESET : "");

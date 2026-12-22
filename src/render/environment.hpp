@@ -50,7 +50,7 @@ struct environment_t {
 };
 
 /**
- * @brief builds the maps of an environment, which takes about 50 ms
+ * @brief builds the maps of an environment, which takes about 25 ms on 4 cores
  * @param radiance gives the light coming from a direction (unit length, world space, y up), linear, not negative
  * @param size texels per side of the sharp reflections, from 16 to 512, rounded down to a power of 2
  */
@@ -76,7 +76,7 @@ vec3f_t environment_studio_radiance(vec3f_t direction);
 
 /**
  * @brief the environment of environment_studio_radiance(), what SHADE_PBR uses when render_settings_t has none. built
- *        when it is asked for the first time, safe to call from several threads
+ *        when it is asked for the first time (about 25 ms on 4 cores), safe to call from several threads
  */
 const environment_t &environment_studio();
 
