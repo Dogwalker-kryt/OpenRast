@@ -42,6 +42,9 @@ constexpr float CLOSER = 1.0f / 3.0f;
 // part of the lookups comes from some of them
 constexpr float SAME_SIDE = 0.6f;
 constexpr float FEW = 0.02f;
+// backs of open surfaces that look up a point lose this many times the weight that fronts have there which face the same way
+constexpr float FRONTS_FIRST = 20.0f;
+constexpr uint32_t BACKS = 6; // they get collected apart from the fronts, at soft_facing() + BACKS
 
 // a depth map leaves this many texels free around the box, what lies outside of the map finds its border
 constexpr float MAP_ROOM = 2.0f;
@@ -553,6 +556,24 @@ std::vector<soft_part_t> cut_parts(const soft_shadows_t &soft, thread_pool_t *po
 }
 
 /**
+ * @brief leaves the points to the fronts where backs that face the same way look them up too. most open meshes are solid things
+ *        whose triangles only aren't joined everywhere, so nobody sees their backs. in a thin board the inside of the bottom looks
+ *        up the same points as the top, and the middle between the two is in the dark
+ */
+void prefer_fronts(soft_users_t *users, const size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        soft_users_t &back = users[i];
+        if (back.backs == 0.0f) continue;
+        float fronts = 0.0f;
+        for (size_t k = 0; k < count; ++k) {
+            const vec3f_t a = back.normal, b = users[k].normal;
+            if (users[k].backs == 0.0f && vec3f_dot(a, b) > SAME_SIDE * std::sqrt(vec3f_dot(a, a) * vec3f_dot(b, b))) fronts += users[k].weight;
+        }
+        if (fronts > 0.0f) back.scale(std::max(1.0f - FRONTS_FIRST * fronts / back.weight, 0.0f));
+    }
+}
+
+/**
  * @brief joins the surfaces that look up a point, those that face to the most similar sides first, until every place that is
  *        left stands for a clearly different side
  * @return how many are left, up to SOFT_GROUPS
@@ -769,7 +790,7 @@ size_t soft_find_places(soft_shadows_t *soft, thread_pool_t *pool, const size_t 
             const float off = std::fabs(n.x) + std::fabs(n.y) + std::fabs(n.z);
             for (int s = 0; s < sides; ++s) {
                 const vec3f_t facing = s == 0 ? n : scaled(n, -1.0f);
-                const uint32_t side = soft_facing(facing);
+                const uint32_t side = soft_facing(facing) + (s == 0 ? 0 : BACKS);
                 const float q[3] = {piece.place.x + facing.x * off, piece.place.y + facing.y * off, piece.place.z + facing.z * off};
                 size_t cell[3];
                 float v[3], f[3];
@@ -782,7 +803,7 @@ size_t soft_find_places(soft_shadows_t *soft, thread_pool_t *pool, const size_t 
                 for (size_t corner = 0; corner < 8; ++corner) {
                     const float w = piece.area * (corner & 1 ? f[0] : 1.0f - f[0]) * (corner & 2 ? f[1] : 1.0f - f[1]) * (corner & 4 ? f[2] : 1.0f - f[2]);
                     const size_t point = (cell[2] + (corner >> 2)) * layer + (cell[1] + ((corner >> 1) & 1)) * row + cell[0] + (corner & 1);
-                    soft_sums(&numbers, &out, static_cast<uint32_t>(point), side).add({w, scaled(facing, w), scaled(piece.flat, s == 0 ? w : -w), {v[0] * w, v[1] * w, v[2] * w}});
+                    soft_sums(&numbers, &out, static_cast<uint32_t>(point), side).add({w, scaled(facing, w), scaled(piece.flat, s == 0 ? w : -w), {v[0] * w, v[1] * w, v[2] * w}, s == 0 ? 0.0f : w});
                 }
             }
         });
@@ -798,9 +819,10 @@ size_t soft_find_places(soft_shadows_t *soft, thread_pool_t *pool, const size_t 
     // its own: in the middle between them there is a light that neither of them has
     size_t lane = 0;
     for (size_t i = 0; i < count; ++i) {
-        std::array<soft_users_t, 6> users; // one for every soft_facing()
+        std::array<soft_users_t, 2 * BACKS> users;
         size_t sides = 0;
         for (uint32_t u = work.first_users[i]; u != SOFT_NOTHING; u = work.users[u].next) users[sides++] = work.users[u].sums;
+        prefer_fronts(users.data(), sides);
         sides = join_users(users.data(), sides);
         for (size_t k = 0; k < sides; ++k) {
             const soft_users_t &u = users[k];
@@ -809,6 +831,7 @@ size_t soft_find_places(soft_shadows_t *soft, thread_pool_t *pool, const size_t 
                 work.places.resize(work.places.size() + PLACE_FLOATS, 0.0f);
                 work.place_points.resize(work.place_points.size() + 8, SOFT_NOTHING);
                 work.place_weights.resize(work.place_weights.size() + 8, 0.0f);
+                work.place_backs.resize(work.place_backs.size() + 8, 0.0f);
             }
             // the middle of where it is looked up. the point itself can lie behind a wall that these surfaces are in front of
             float *group = &work.places[work.places.size() - PLACE_FLOATS + lane];
@@ -824,6 +847,7 @@ size_t soft_find_places(soft_shadows_t *soft, thread_pool_t *pool, const size_t 
             group[64] = flat.z;
             work.place_points[work.place_points.size() - 8 + lane] = static_cast<uint32_t>(i);
             work.place_weights[work.place_weights.size() - 8 + lane] = u.weight;
+            work.place_backs[work.place_backs.size() - 8 + lane] = u.backs / u.weight;
             lane = (lane + 1) % 8;
         }
     }

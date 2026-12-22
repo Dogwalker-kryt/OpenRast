@@ -20,6 +20,8 @@
 #include <functional>
 #include <limits>
 #include <random>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -947,45 +949,351 @@ void test_square_above_ground() {
 }
 
 /**
- * @brief a glowing strip, about two steps of the grid wide, in a scene that is much larger: few rays from the ground meet it, but
- *        its light has to be even there nevertheless
+ * @brief glowing strips and tubes about as wide as a step of the grid, in a scene that is much larger: few rays from the ground meet
+ *        them, but it has to get as much light as they give, and evenly
  */
-void test_narrow_lamp() {
-    constexpr double HEIGHT = 0.5, HALF_LENGTH = 1.0, HALF_WIDTH = 0.04;
+void test_narrow_lamps() {
+    constexpr double GLOW = 2.0, HEIGHT = 0.5, HALF_LENGTH = 0.8, STEP = 2.0 / 59.0;
+    struct lamp_t {
+        int sides;         // 1 is a strip
+        double width;      // in steps
+        double turn, tilt; // around the y axis, and then up at its end
+        double off, noise; // how much of its light can be too much or missing on average, and from place to place
+    };
+    // the round ones have 4 sides in every cell, so thin ones aren't as round any more
+    constexpr lamp_t LAMPS[] = {{1, 1.0, 0.0, 0.0, 0.12, 0.13}, {1, 1.0, 0.5, 0.2, 0.04, 0.13}, {1, 2.0, 0.0, 0.0, 0.03, 0.08}, {1, 3.0, 0.5, 0.2, 0.03, 0.07},
+                                {24, 1.0, 0.0, 0.0, 0.25, 0.14}, {24, 2.0, 0.5, 0.2, 0.12, 0.07}, {24, 4.0, 0.0, 0.0, 0.04, 0.05}, {24, 6.0, 0.5, 0.2, 0.04, 0.05}};
+    for (const lamp_t &lamp : LAMPS) {
+        const vec3d_t along = {std::cos(lamp.tilt) * std::cos(lamp.turn), std::sin(lamp.tilt), std::cos(lamp.tilt) * std::sin(lamp.turn)};
+        const vec3d_t across = {-std::sin(lamp.turn), 0.0, std::cos(lamp.turn)}, up = cross(across, along), half = along * HALF_LENGTH;
+        const auto edge = [&](const int number) {
+            const double radius = 0.5 * lamp.width * STEP, angle = lamp.sides == 1 ? PI * number : 2.0 * PI * number / lamp.sides;
+            return vec3d_t{0.0, HEIGHT, 0.0} + across * (std::cos(angle) * radius) + up * (std::sin(angle) * radius);
+        };
+        mesh_t scene;
+        for (int i = 0; i < lamp.sides; ++i) add_quad(&scene, {edge(i) - half, edge(i) + half, edge(i + 1) + half, edge(i + 1) - half}, {0.0f, 0.0f, 0.0f});
+        const std::vector<vec3f_t> corners = scene.positions, normals = scene.normals;
+        scene.triangle_surfaces.assign(scene.triangle_count(), 0);
+        for (const double side : {-1.0, 1.0}) add_level(&scene, {0.9 * side, 1.5, 0.9 * side}, 0.1, false, {0.0f, 0.0f, 0.0f});
+        scene.triangle_surfaces.resize(scene.triangle_count(), 1);
+        scene.surfaces.resize(2);
+        scene.surfaces[0].emissive = {static_cast<float>(GLOW), 0.0f, 0.0f};
+        const soft_shadows_t soft = compute(scene, 0.0f, pbr_settings(&no_light()), 16, 1);
+
+        // how much too bright a place is
+        const auto off = [&](const double x, const double z) {
+            const vec3d_t place = {x, 0.0, z};
+            double expected = 0.0;
+            for (size_t v = 0; v < corners.size(); v += 4) {
+                const vec3d_t quad[4] = {to_double(corners[v]), to_double(corners[v + 1]), to_double(corners[v + 2]), to_double(corners[v + 3])};
+                if (lamp.sides == 1 || dot(place - quad[0], to_double(normals[v])) > 0.0) expected += GLOW * polygon_share(place, {0.0, 1.0, 0.0}, quad);
+            }
+            return bounced_on_ground(soft, x, z).x / expected - 1.0;
+        };
+        // even light is the same as some steps away, on average
+        double squares = 0.0, sum = 0.0;
+        int count = 0;
+        constexpr double AROUND = 5.0 * STEP;
+        for (double x = -0.8; x <= 0.8; x += 0.08) {
+            for (double z = -0.6; z <= 0.6; z += 0.08) {
+                const double here = off(x, z), noise = here - 0.25 * (off(x - AROUND, z) + off(x + AROUND, z) + off(x, z - AROUND) + off(x, z + AROUND));
+                squares += noise * noise;
+                sum += here;
+                ++count;
+            }
+        }
+        const double average = sum / count, noise = std::sqrt(squares / count);
+        CHECK(std::fabs(average) < lamp.off && noise < lamp.noise, "narrow lamps: with %d sides and %.0f steps wide %.3f of the light is too much on average, and it varies by %.3f of it from place to place", lamp.sides,
+              lamp.width, average, noise);
+    }
+}
+
+/**
+ * @brief a narrow lamp and a dark ball that stands on the ground below it: its shadow has to stay at its foot, and what still gets
+ *        there from the lamp has to be even, although few of the rays that aren't stopped by the ball meet the lamp
+ */
+void test_ball_below_lamp() {
+    constexpr double GLOW = 2.0, HEIGHT = 0.9, HALF_LENGTH = 0.9, HALF_WIDTH = 0.04, RADIUS = 0.15;
+    const vec3d_t middle = {0.1, RADIUS, 0.35};
     mesh_t scene;
     add_quad(&scene, {{-HALF_LENGTH, HEIGHT, -HALF_WIDTH}, {HALF_LENGTH, HEIGHT, -HALF_WIDTH}, {HALF_LENGTH, HEIGHT, HALF_WIDTH}, {-HALF_LENGTH, HEIGHT, HALF_WIDTH}}, {0.0f, 0.0f, 0.0f});
-    for (const double side : {-1.0, 1.0}) add_level(&scene, {0.9 * side, 1.5, 0.9 * side}, 0.1, false, {0.0f, 0.0f, 0.0f});
+    scene.triangle_surfaces.assign(scene.triangle_count(), 0);
+    add_sphere(&scene, middle, RADIUS, {0.0f, 0.0f, 0.0f});
+    scene.triangle_surfaces.resize(scene.triangle_count(), 1);
     scene.surfaces.resize(2);
-    scene.surfaces[0].emissive = {1.0f, 1.0f, 1.0f};
-    scene.triangle_surfaces.assign(scene.triangle_count(), 1);
-    scene.triangle_surfaces[0] = scene.triangle_surfaces[1] = 0;
+    scene.surfaces[0].emissive = {static_cast<float>(GLOW), 0.0f, 0.0f};
     const soft_shadows_t soft = compute(scene, 0.0f, pbr_settings(&no_light()), 16, 1);
 
-    // how much too bright a place is
-    const auto off = [&](const double x, const double z) {
-        constexpr int PIECES = 60;
+    // the lamp in pieces, each of them can be seen or not
+    const auto light = [&](const vec3d_t place) {
+        constexpr int PIECES = 180;
         double sum = 0.0;
         for (int i = 0; i < PIECES; ++i) {
-            const double u = ((i + 0.5) / PIECES * 2.0 - 1.0) * HALF_LENGTH - x, r2 = u * u + z * z + HEIGHT * HEIGHT;
-            sum += HEIGHT * HEIGHT / (PI * r2 * r2);
+            const double x = HALF_LENGTH * ((2.0 * i + 1.0) / PIECES - 1.0);
+            const vec3d_t to = vec3d_t{x, HEIGHT, 0.0} - place, d = unit(to), off = middle - place;
+            const double along = dot(off, d), beside2 = dot(off, off) - along * along;
+            if (along > 0.0 && beside2 < RADIUS * RADIUS) continue;
+            sum += d.y * d.y / dot(to, to);
         }
-        return bounced_on_ground(soft, x, z).x / (sum * 4.0 * HALF_LENGTH * HALF_WIDTH / PIECES) - 1.0;
+        return GLOW * sum * (2.0 * HALF_LENGTH / PIECES) * (2.0 * HALF_WIDTH) / PI;
     };
-    // it is different from what is around it, some steps away
-    double squares = 0.0, sum = 0.0;
+    double most = 0.0, squares = 0.0, worst = 0.0, darkest = 1.0, sum = 0.0;
     int count = 0;
-    const double around = 5.0 * static_cast<double>(soft.step);
-    for (double x = -0.9; x <= 0.9; x += 0.05) {
-        for (double z = -0.6; z <= 0.6; z += 0.05) {
-            const double here = off(x, z), noise = here - 0.25 * (off(x - around, z) + off(x + around, z) + off(x, z - around) + off(x, z + around));
-            squares += noise * noise;
-            sum += here;
+    for (double x = -0.3; x <= 0.3; x += 0.02) {
+        for (double z = -0.3; z <= 0.3; z += 0.02) {
+            const vec3d_t place = {middle.x + x, 0.0, middle.z + z};
+            if (x * x + z * z < 0.0016) continue; // the ball covers it
+            const double expected = light(place), off = bounced_on_ground(soft, place.x, place.z).x - expected;
+            most = std::max(most, expected);
+            darkest = std::min(darkest, expected);
+            squares += off * off;
+            sum += off;
+            worst = std::max(worst, std::fabs(off));
             ++count;
         }
     }
-    const double noise = std::sqrt(squares / count);
-    // a lamp counts as the whole cells it lies in, and this one isn't much wider than one of them
-    CHECK(std::fabs(sum / count) < 0.4 && noise < 0.06, "narrow lamp: %.3f of its light is too much on average, and it varies by %.3f of it from place to place", sum / count, noise);
+    const double average = sum / count, rms = std::sqrt(squares / count);
+    CHECK(most > 0.05 && darkest < 0.01 * most && std::fabs(average) < 0.04 * most && rms < 0.073 * most && worst < 0.36 * most,
+          "ball below a lamp: %.4f off on average, rms %.4f, up to %.4f, the brightest place has %.4f and the darkest %.4f", average, rms, worst, most, darkest);
+}
+
+/**
+ * @brief the part of a polygon in a box, cut out along one side of it after the other
+ */
+std::vector<vec3d_t> cut_out(std::vector<vec3d_t> polygon, const std::array<double, 3> low, const std::array<double, 3> high) {
+    for (size_t side = 0; side < 6; ++side) {
+        const auto inside = [&](const vec3d_t p) {
+            const std::array<double, 3> v = {p.x, p.y, p.z};
+            return side < 3 ? v[side] - low[side] : high[side - 3] - v[side - 3];
+        };
+        std::vector<vec3d_t> rest;
+        for (size_t i = 0; i < polygon.size(); ++i) {
+            const vec3d_t a = polygon[i], b = polygon[(i + 1) % polygon.size()];
+            const double in_a = inside(a), in_b = inside(b);
+            if (in_a >= 0.0) rest.push_back(a);
+            if ((in_a >= 0.0) != (in_b >= 0.0)) rest.push_back(a + (b - a) * (in_a / (in_a - in_b)));
+        }
+        polygon.swap(rest);
+    }
+    return polygon;
+}
+
+/**
+ * @return the normal of a polygon, as long as its area
+ */
+vec3d_t area_of(const std::vector<vec3d_t> &polygon) {
+    vec3d_t sum = {0.0, 0.0, 0.0};
+    for (size_t i = 2; i < polygon.size(); ++i) sum = sum + cross(polygon[i - 1] - polygon[0], polygon[i] - polygon[0]) * 0.5;
+    return sum;
+}
+
+/**
+ * @brief what the cells of the grid know about the surfaces in them, against triangles cut in double
+ * @param closed then only the fronts count
+ * @param mirrored the mesh is a mirror image, and its matrix makes the same scene of it
+ */
+void test_cells(const bool closed, const bool mirrored) {
+    using namespace render_detail;
+    constexpr double BEHIND = 0.01; // surfaces belong to the cells this far behind them
+    constexpr double BEYOND = 0.02; // and count this far beyond where they are
+    std::mt19937 rng(47);
+    std::uniform_real_distribution<double> uniform(-1.0, 1.0);
+    const auto any = [&](const double size) -> vec3d_t {
+        const double x = uniform(rng) * size, y = uniform(rng) * size;
+        return {x, y, uniform(rng) * size};
+    };
+    // the first two make the scene as large as the grid has steps, so every whole number is exactly between two cells
+    constexpr double SIZE = 59.0;
+    struct triangle_t {
+        std::array<vec3d_t, 3> corners;
+        vec3d_t flat, normal; // the normal of its front that the corners say, and the one it is shaded with
+    };
+    std::vector<triangle_t> triangles;
+    const auto add = [&](const std::array<vec3d_t, 3> &t) {
+        const vec3d_t across = cross(t[1] - t[0], t[2] - t[0]);
+        if (dot(across, across) < 0.01) return;
+        // in a broken mesh that can even be the other side
+        const vec3d_t flat = unit(across), normal = unit(flat + any(0.4));
+        triangles.push_back({t, flat, triangles.size() % 6 == 4 ? normal * -1.0 : normal});
+    };
+    add({{{0.0, 0.0, 0.0}, {0.0, SIZE, 0.0}, {0.0, 20.0, SIZE}}});
+    add({{{SIZE, SIZE, SIZE}, {SIZE, 0.0, 30.0}, {SIZE, 13.0, 0.0}}});
+    while (triangles.size() < 100) {
+        const size_t i = triangles.size();
+        const double size = i < 60 ? 0.9 : 0.5 * SIZE;
+        const vec3d_t middle = vec3d_t{SIZE, SIZE, SIZE} * 0.5 + any(0.5 * SIZE - size);
+        const auto corner = [&]() -> vec3d_t {
+            const vec3d_t p = middle + any(size);
+            if (i % 3 != 0) return to_double(to_float(p));
+            // some lie flat between cells and have their corners there too
+            const vec3d_t whole = {std::floor(p.x), std::floor(p.y), std::floor(p.z)};
+            if (i % 9 == 0) return {std::floor(middle.x), whole.y, whole.z};
+            if (i % 9 == 3) return {whole.x, std::floor(middle.y), whole.z};
+            return {whole.x, whole.y, std::floor(middle.z)};
+        };
+        const vec3d_t a = corner(), b = corner();
+        add({a, b, corner()});
+    }
+
+    const std::array<vec3f_t, 3> colors = {{{1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 1.0f}}};
+    mesh_t mesh;
+    placed_mesh_t placed = {&mesh, mat4f_identity()};
+    if (mirrored) placed.model_matrix.m[0][0] = -1.0f;
+    const auto to_mesh = [mirrored](const vec3d_t v) { return to_float({mirrored ? -v.x : v.x, v.y, v.z}); };
+    for (size_t i = 0; i < triangles.size(); ++i) {
+        const triangle_t &t = triangles[i];
+        for (const size_t corner : {0, mirrored ? 2 : 1, mirrored ? 1 : 2}) {
+            mesh.indexes.push_back(static_cast<uint32_t>(mesh.positions.size()));
+            mesh.positions.push_back(to_mesh(t.corners[corner]));
+            mesh.normals.push_back(to_mesh(t.normal));
+            mesh.colors.push_back(colors[i % 3]);
+        }
+        mesh.face_normals.push_back(to_mesh(t.normal));
+        mesh.face_colors.push_back(colors[i % 3]);
+        mesh.triangle_surfaces.push_back(i % 2);
+    }
+    mesh.uniform_color = false;
+    mesh.closed = closed;
+    mesh.surfaces.resize(2);
+    mesh.surfaces[1].emissive = {3.0f, 2.0f, 1.0f};
+
+    render_settings_t settings = pbr_settings(&no_light());
+    const vec3d_t to_light = {1.0, 2.0, -2.0}, lamp = {0.5, 0.25, 1.0};
+    settings.lighting.count = 1;
+    settings.lighting.lights[0] = {to_float(to_light), to_float(lamp), {0.0f, 0.0f, 0.0f}, false};
+    renderer_t renderer(3);
+    soft_shadows_t soft;
+    CHECK(soft_shadows_aim(&soft, &placed, 1, -INFINITY, settings, 16, 1), "cells: no place for soft shadows");
+    while (soft.work && soft.work->stage < SOFT_HITS) renderer.render_soft_shadows(&soft, 1);
+    CHECK(soft.work && soft.work->stage == SOFT_HITS, "cells: there are none");
+    CHECK(soft.step == 1.0f && soft.low.x == -2.0f && soft.low.y == -2.0f && soft.low.z == -2.0f, "cells: the grid isn't where the test wants it");
+    if (!soft.work) return;
+
+    // the same from the triangles: 6 sides of fronts per cell, then 6 of backs, all as sums weighted by the area
+    struct expected_t {
+        double area = 0.0;
+        vec3d_t place = {}, normal = {}, flat = {}, color = {}, light = {};
+        std::array<double, 3> low = {1e9, 1e9, 1e9}, high = {-1e9, -1e9, -1e9};
+    };
+    const soft_cells_t cells(soft);
+    std::unordered_map<uint32_t, std::array<expected_t, 12>> expected; // of the cells that have something
+    for (size_t t = 0; t < triangles.size(); ++t) {
+        const triangle_t &triangle = triangles[t];
+        const vec3d_t flat = triangle.flat;
+        std::vector<vec3d_t> corners;
+        std::array<double, 3> first = {1e9, 1e9, 1e9}, last = {-1e9, -1e9, -1e9};
+        for (const vec3d_t &p : triangle.corners) {
+            const vec3d_t c = p + vec3d_t{2.0, 2.0, 2.0} - flat * BEHIND;
+            corners.push_back(c);
+            first = {std::min(first[0], c.x), std::min(first[1], c.y), std::min(first[2], c.z)};
+            last = {std::max(last[0], c.x), std::max(last[1], c.y), std::max(last[2], c.z)};
+        }
+        for (int z = static_cast<int>(first[2]); z < last[2]; ++z) {
+            for (int y = static_cast<int>(first[1]); y < last[1]; ++y) {
+                for (int x = static_cast<int>(first[0]); x < last[0]; ++x) {
+                    const std::vector<vec3d_t> part = cut_out(corners, {1.0 * x, 1.0 * y, 1.0 * z}, {x + 1.0, y + 1.0, z + 1.0});
+                    const double area = dot(area_of(part), flat);
+                    if (!(area > 0.0)) continue;
+                    vec3d_t middle = flat * BEHIND;
+                    for (size_t i = 2; i < part.size(); ++i) middle = middle + (part[0] + part[i - 1] + part[i]) * (dot(area_of({part[0], part[i - 1], part[i]}), flat) / (3.0 * area));
+                    for (const bool back : {false, true}) {
+                        if (back && closed) continue;
+                        const vec3d_t towards = triangle.normal * (back ? -1.0 : 1.0), color = to_double(colors[t % 3]);
+                        expected_t &e = expected[cells.at(static_cast<uint32_t>(x), static_cast<uint32_t>(y), static_cast<uint32_t>(z))][soft_facing(to_float(towards)) + (back ? 6 : 0)];
+                        e.area += area;
+                        e.place = e.place + middle * area;
+                        e.normal = e.normal + towards * area;
+                        e.flat = e.flat + flat * (dot(flat, towards) > 0.0 ? area : -area);
+                        e.color = e.color + color * area;
+                        e.light = e.light + (to_double(mesh.surfaces[t % 2].emissive) + color * lamp * std::max(dot(towards, unit(to_light)), 0.0)) * area;
+                        for (const vec3d_t &p : part) {
+                            e.low = {std::min(e.low[0], p.x), std::min(e.low[1], p.y), std::min(e.low[2], p.z)};
+                            e.high = {std::max(e.high[0], p.x), std::max(e.high[1], p.y), std::max(e.high[2], p.z)};
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // how much of the plane of a side is covered in its box, seen along the axis it faces: by itself and by the others that face
+    // that way too, as far as they are in the box
+    const auto covered_by = [&](const uint32_t cell, const std::array<expected_t, 12> &there, const uint32_t f) {
+        const auto numbers = [](const vec3d_t v) { return std::array<double, 3>{v.x, v.y, v.z}; };
+        const expected_t &e = there[f];
+        const uint32_t axis = f / 2;
+        double shadow = 0.0;
+        for (uint32_t other = 0; other < 6; ++other) {
+            const expected_t &o = there[other];
+            double share = numbers(o.flat)[axis] * (f % 2 == 0 ? 1.0 : -1.0);
+            if (!(o.area > 0.0) || !(share > 0.0)) continue;
+            for (uint32_t a = 0; a < 3; ++a) {
+                if (a != axis && other != f) share *= std::clamp((std::min(e.high[a], o.high[a]) - std::max(e.low[a], o.low[a]) + 1e-4) / (o.high[a] - o.low[a] + 1e-4), 0.0, 1.0);
+            }
+            shadow += share;
+        }
+        std::array<double, 3> low = e.low, high = e.high;
+        const uint32_t steps[3] = {1, cells.row, cells.layer}, begins = cell / steps[axis] % (axis == 0 ? cells.row : axis == 1 ? cells.layer / cells.row : cells.count) - 1;
+        low[axis] = begins;
+        high[axis] = begins + 1.0;
+        // when the normals of a surface disagree about its front, the place behind it can be outside of the box
+        const vec3d_t n = unit(e.normal), behind = e.place * (1.0 / e.area) - n * BEHIND;
+        const vec3d_t p = {std::clamp(behind.x, low[0], high[0]), std::clamp(behind.y, low[1], high[1]), std::clamp(behind.z, low[2], high[2])};
+        const vec3d_t across = unit(cross(n, std::fabs(n.x) < 0.5 ? vec3d_t{1.0, 0.0, 0.0} : vec3d_t{0.0, 1.0, 0.0})) * 9.0, along = cross(n, across);
+        const double plane = std::fabs(numbers(area_of(cut_out({p + across, p + along, p - across, p - along}, low, high)))[axis]);
+        return shadow < plane ? shadow / plane : 1.0;
+    };
+
+    // tiny pieces count as little as they are big
+    const soft_shadows_work_t &work = *soft.work;
+    double area = 0.0, place = 0.0, normal = 0.0, color = 0.0, box = 0.0, covered = 0.0;
+    size_t sides = 0, missing = 0, more = 0, wrong = 0, together = 0, partly = 0;
+    for (const auto &[cell, there] : expected) {
+        std::array<std::pair<const soft_side_t *, const soft_extent_t *>, 12> found = {};
+        for (uint32_t plane = work.cells[cell]; plane < work.cells[cell] + work.marks[cell]; ++plane) {
+            const uint32_t both = work.plane_sides[plane] & 1;
+            const soft_side_t *s = &work.sides[work.plane_sides[plane] >> 1];
+            const float *numbers = &work.planes[size_t{plane} * 4];
+            wrong += both == (closed ? 1u : 0u) || s->counts != 1.0f || (both && s[1].counts != 0.1f);
+            wrong += numbers[0] != s->normal.x || numbers[1] != s->normal.y || numbers[2] != s->normal.z || std::fabs(numbers[3] - vec3f_dot(s->normal, s->place)) > 1e-4f;
+            for (uint32_t back = 0; back <= both; ++back) found[soft_facing(s[back].normal) + back * 6] = {&s[back], &work.extents[plane]};
+        }
+        const auto surfaces = std::count_if(there.begin(), there.begin() + 6, [](const expected_t &e) { return e.area > 1e-3; });
+        for (uint32_t f = 0; f < 12; ++f) {
+            const expected_t &e = there[f];
+            const auto [side, extent] = found[f];
+            if (!side || e.area < 1e-3) {
+                missing += !side && e.area > 1e-3;
+                more += side && side->area > 2e-3f;
+                continue;
+            }
+            ++sides;
+            area = std::max(area, std::fabs(static_cast<double>(side->area) - e.area));
+            place = std::max(place, e.area * difference(to_double(side->place), e.place * (1.0 / e.area)));
+            normal = std::max(normal, difference(to_double(side->normal), unit(e.normal)));
+            color = std::max({color, e.area * difference(to_double(side->color), e.color * (1.0 / e.area)), e.area * difference(to_double(side->light), e.light * (1.0 / e.area))});
+            // the plane goes a little further than the surfaces, and as far as it likes along the axis that it faces
+            for (uint32_t a = 0; a < 3; ++a) {
+                if (a == f % 6 / 2) {
+                    wrong += extent->low[a] != -INFINITY || extent->high[a] != INFINITY;
+                } else {
+                    box = std::max({box, std::fabs(static_cast<double>(extent->low[a]) + BEYOND - e.low[a]), std::fabs(static_cast<double>(extent->high[a]) - BEYOND - e.high[a])});
+                }
+            }
+            wrong += extent->low[3] != 0.0f;
+            if (f >= 6) continue; // both sides of a surface have the same plane
+            covered = std::max(covered, e.area * std::fabs(static_cast<double>(extent->high[3]) - covered_by(cell, there, f)));
+            partly += extent->high[3] < 0.7f;
+            together += surfaces > 1 && extent->high[3] < 0.99f;
+        }
+    }
+    for (uint32_t cell = 0; cell < cells.count; ++cell) {
+        if (work.marks[cell] == SOFT_OUTSIDE || expected.count(cell) > 0) continue;
+        for (uint32_t i = 0; i < work.marks[cell]; ++i) more += work.sides[work.plane_sides[work.cells[cell] + i] >> 1].area > 1e-3f;
+    }
+    CHECK(sides > 5000 && missing == 0 && more == 0 && wrong == 0, "cells: %zu of %zu sides are missing, there are %zu more, and %zu count or cover something else", missing, sides, more, wrong);
+    CHECK(area < 0.001 && place < 0.001 && normal < 0.001 && color < 0.003 && box < 0.003, "cells: areas are up to %.5f, places %.5f, normals %.5f, colors %.5f and boxes %.5f off", area, place, normal, color, box);
+    CHECK(partly > 1500 && together > 300 && covered < 0.003, "cells: up to %.5f off in how much of a plane is covered, %zu cover a small part, %zu a part of one next to others", covered, partly, together);
 }
 
 /**
@@ -1239,6 +1547,161 @@ void test_sunlight() {
               "sunlight %s a shadow map: red %.4f, green %.4f and blue %.4f of %.4f off on average, rms %.4f, %.3f of what the plate sees is lit", with_map ? "with" : "without", sum.x / count,
               sum.y / count, sum.z / count, gives.x, rms, all / count);
     }
+}
+
+/**
+ * @brief a frame of glowing walls without thickness that show their fronts to the outside. inside there are only their backs, which
+ *        are light and in the way there like any other surface
+ * @param bright the ground below it gives back 0.8 of the light, otherwise nothing
+ */
+void test_inside_of_frame(const bool bright) {
+    constexpr double GLOW = 2.0, HALF = 0.5, LOW = 0.3, HIGH = 1.1;
+    const std::array<std::array<vec3d_t, 4>, 4> walls = {{
+        {{{HALF, LOW, -HALF}, {HALF, HIGH, -HALF}, {HALF, HIGH, HALF}, {HALF, LOW, HALF}}},
+        {{{-HALF, LOW, HALF}, {-HALF, HIGH, HALF}, {-HALF, HIGH, -HALF}, {-HALF, LOW, -HALF}}},
+        {{{-HALF, LOW, HALF}, {HALF, LOW, HALF}, {HALF, HIGH, HALF}, {-HALF, HIGH, HALF}}},
+        {{{HALF, LOW, -HALF}, {-HALF, LOW, -HALF}, {-HALF, HIGH, -HALF}, {HALF, HIGH, -HALF}}},
+    }};
+    mesh_t frame;
+    for (const std::array<vec3d_t, 4> &w : walls) add_quad(&frame, {w[0], w[1], w[2], w[3]}, {0.0f, 0.0f, 0.0f});
+    frame.surfaces.resize(1);
+    frame.surfaces[0].emissive = {0.0f, static_cast<float>(GLOW), 0.0f};
+    const environment_t dim = environment_build([](const vec3f_t d) { return d.y > 0.0f ? vec3f_t{1e-4f, 1e-4f, 1e-4f} : vec3f_t{0.8e-4f, 0.8e-4f, 0.8e-4f}; }, 64);
+    const soft_shadows_t soft = compute(frame, 0.0f, pbr_settings(bright ? &dim : &no_light()), 256, 1);
+
+    // calls what(direction) for rays that together are all the light a place gets
+    constexpr int RAYS = 24;
+    const auto for_rays = [](const vec3d_t n, const auto &what) {
+        const vec3d_t across = unit(cross(n, std::fabs(n.x) < 0.5 ? vec3d_t{1.0, 0.0, 0.0} : vec3d_t{0.0, 1.0, 0.0})), along = cross(n, across);
+        for (int i = 0; i < RAYS * RAYS; ++i) {
+            const double r2 = (i / RAYS + 0.5) / RAYS, turn = 2.0 * PI * (i % RAYS + 0.5) / RAYS;
+            what(across * (std::sqrt(r2) * std::cos(turn)) + along * (std::sqrt(r2) * std::sin(turn)) + n * std::sqrt(1.0 - r2));
+        }
+    };
+    const auto meets_wall = [](const vec3d_t p, const vec3d_t d) {
+        for (const double side : {-HALF, HALF}) {
+            const double x = (side - p.x) / d.x, z = (side - p.z) / d.z;
+            if (x > 1e-9 && std::fabs(p.z + d.z * x) < HALF && p.y + d.y * x > LOW && p.y + d.y * x < HIGH) return true;
+            if (z > 1e-9 && std::fabs(p.x + d.x * z) < HALF && p.y + d.y * z > LOW && p.y + d.y * z < HIGH) return true;
+        }
+        return false;
+    };
+    constexpr int SIZE = 100;
+    constexpr double STEP = 0.06, FIRST = -0.5 * STEP * (SIZE - 1);
+    std::vector<double> on_ground(SIZE * SIZE, 0.0);
+    for (int i = 0; i < SIZE * SIZE && bright; ++i) {
+        const vec3d_t place = {FIRST + STEP * (i % SIZE), 0.0, FIRST + STEP * (i / SIZE)};
+        for_rays({0.0, 1.0, 0.0}, [&](const vec3d_t d) { on_ground[static_cast<size_t>(i)] += meets_wall(place, d) ? GLOW / (RAYS * RAYS) : 0.0; });
+    }
+    const auto from_ground = [&](const vec3d_t place, const vec3d_t n) {
+        double sum = 0.0;
+        for_rays(n, [&](const vec3d_t d) {
+            if (!bright || d.y > -1e-6 || meets_wall(place, d)) return;
+            const double x = (place.x - d.x * place.y / d.y - FIRST) / STEP + 0.5, z = (place.z - d.z * place.y / d.y - FIRST) / STEP + 0.5;
+            if (x >= 0.0 && z >= 0.0 && x < SIZE && z < SIZE) sum += 0.8 * on_ground[static_cast<size_t>(z) * SIZE + static_cast<size_t>(x)] / (RAYS * RAYS);
+        });
+        return sum;
+    };
+
+    double sum = 0.0, squares = 0.0, worst = 0.0, most = 0.0, outside = 0.0;
+    int count = 0;
+    for (size_t wall = 0; wall < walls.size(); ++wall) {
+        const std::array<vec3d_t, 4> &w = walls[wall];
+        const vec3d_t out = unit(cross(w[1] - w[0], w[2] - w[0]));
+        for (double a = 0.05; a < 1.0; a += 0.05) {
+            for (double b = 0.05; b < 1.0; b += 0.05) {
+                const vec3d_t place = w[0] + (w[1] - w[0]) * a + (w[3] - w[0]) * b;
+                double expected = from_ground(place, out * -1.0);
+                for (size_t other = 0; other < walls.size(); ++other) {
+                    if (other != wall) expected += GLOW * std::fabs(polygon_share(place, out * -1.0, {walls[other][0], walls[other][1], walls[other][2], walls[other][3]}));
+                }
+                const double off = look_up(soft, place, out * -1.0).bounced.y - expected;
+                sum += off;
+                squares += off * off;
+                worst = std::max(worst, std::fabs(off));
+                most = std::max(most, expected);
+                outside = std::max(outside, std::fabs(look_up(soft, place, out).bounced.y - from_ground(place, out)));
+                ++count;
+            }
+        }
+    }
+    const double average = sum / count, rms = std::sqrt(squares / count);
+    CHECK(most > 1.0 && std::fabs(average) < 0.012 * most && rms < 0.025 * most && worst < 0.1 * most && outside < 0.004 * most,
+          "inside of a frame: %.4f off on average, rms %.4f, up to %.4f, the brightest place has %.4f and the outside is %.4f off", average, rms, worst, most, outside);
+}
+
+/**
+ * @brief a solid thing gets the same light whether its mesh is closed or not, however thin it is: nobody sees the backs in it
+ */
+void test_thin_slabs() {
+    constexpr double STEP = 2.0 / 59.0; // of the grid
+    const environment_t even = environment_build([](vec3f_t) { return vec3f_t{0.3f, 0.3f, 0.3f}; }, 16);
+    double worst[2] = {}, most[2] = {}; // of the light from around and of that from other surfaces
+    for (const double low : {-20.0, -20.35, -20.7}) {
+        for (const double steps : {0.3, 0.7, 1.0, 1.3, 1.8, 2.5}) {
+            // a bar below it says where the grid is, and the box above it glows
+            mesh_t scene;
+            add_box(&scene, {-0.25, -steps * STEP, -0.25}, {0.25, 0.0, 0.25}, false, {0.5f, 0.5f, 0.5f});
+            add_box(&scene, {-1.0, low * STEP, -0.05}, {1.0, (low + 2.6) * STEP, 0.05}, false, {0.5f, 0.5f, 0.5f});
+            const size_t dark = scene.triangle_count();
+            add_box(&scene, {-0.2, 0.3, -0.2}, {0.2, 0.4, 0.2}, false, {0.5f, 0.5f, 0.5f});
+            scene.surfaces.resize(2);
+            scene.surfaces[1].emissive = {1.0f, 0.0f, 0.0f};
+            scene.triangle_surfaces.assign(dark, 0);
+            scene.triangle_surfaces.resize(scene.triangle_count(), 1);
+            soft_shadows_t soft[2];
+            for (const bool closed : {false, true}) {
+                scene.closed = closed;
+                soft[closed] = compute(scene, -INFINITY, pbr_settings(&even), 64, 2);
+            }
+            for (double x = -0.2; x < 0.21; x += 0.05) {
+                for (double z = -0.2; z < 0.21; z += 0.05) {
+                    for (const bool top : {false, true}) {
+                        const vec3d_t place = {x, top ? 0.0 : -steps * STEP, z}, n = {0.0, top ? 1.0 : -1.0, 0.0};
+                        const found_t a = look_up(soft[0], place, n), b = look_up(soft[1], place, n);
+                        const double off[2] = {std::fabs(a.from_all - b.from_all), difference(a.bounced, b.bounced)}, light[2] = {b.from_all, b.bounced.x};
+                        for (int i = 0; i < 2; ++i) {
+                            worst[i] = std::max(worst[i], off[i]);
+                            most[i] = std::max(most[i], light[i]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    CHECK(most[0] > 0.6 && most[1] > 0.2 && worst[0] < 0.01 && worst[1] < 0.01 * most[1],
+          "thin slabs: an open one gets up to %.4f of the light from around more or less than a closed one, and up to %.4f of %.4f from surfaces", worst[0], worst[1], most[1]);
+}
+
+/**
+ * @brief of two surfaces in the same cells of the grid only the one in front is light for others, from either side
+ */
+void test_one_behind_another() {
+    constexpr double STEP = 2.0 / 59.0, AWAY = 15.0 * STEP; // the steps are those of the grid
+    const vec3f_t black = {0.0f, 0.0f, 0.0f};
+    mesh_t scene;
+    add_level(&scene, {0.0, 0.4 * STEP, 0.0}, 1.0, true, black);
+    add_level(&scene, {0.0, 0.0, 0.0}, 1.0, false, black);
+    for (const double y : {AWAY, -AWAY}) add_level(&scene, {0.0, y, 0.0}, 1.0, y < 0.0, black); // to look from
+    scene.surfaces.resize(3);
+    scene.surfaces[0].emissive = {1.0f, 0.0f, 0.0f};
+    scene.surfaces[1].emissive = {0.0f, 1.0f, 0.0f};
+    scene.triangle_surfaces = {0, 0, 1, 1, 2, 2, 2, 2};
+    const soft_shadows_t soft = compute(scene, -INFINITY, pbr_settings(&no_light()), 64, 1);
+
+    double worst = 0.0, behind = 0.0;
+    for (double x = -0.8; x < 0.9; x += 0.2) {
+        for (double z = -0.8; z < 0.9; z += 0.2) {
+            for (const double side : {1.0, -1.0}) {
+                const double y = side > 0.0 ? 0.4 * STEP : 0.0;
+                const vec3d_t place = {x, side * AWAY, z}, n = {0.0, -side, 0.0}, light = look_up(soft, place, n).bounced;
+                const double expected = std::fabs(polygon_share(place, n, {{-1.0, y, -1.0}, {1.0, y, -1.0}, {1.0, y, 1.0}, {-1.0, y, 1.0}}));
+                worst = std::max(worst, std::fabs((side > 0.0 ? light.x : light.y) - expected));
+                behind = std::max(behind, side > 0.0 ? light.y : light.x);
+            }
+        }
+    }
+    CHECK(worst < 0.06 && behind < 0.01, "one behind another: the light of the one in front is up to %.4f off, and up to %.4f comes from the one behind it", worst, behind);
 }
 
 /**
@@ -1500,11 +1963,18 @@ void run_bounced_light_tests() {
     test_glowing_square();
     test_square_above_ground();
     test_light_from_ground();
-    test_narrow_lamp();
+    for (const bool closed : {true, false}) {
+        for (const bool mirrored : {true, false}) test_cells(closed, mirrored);
+    }
+    test_narrow_lamps();
+    test_ball_below_lamp();
     test_plate_above_ground();
     test_free_ways();
     test_wall_on_ground();
     test_lit_edge();
+    for (const bool bright : {false, true}) test_inside_of_frame(bright);
+    test_one_behind_another();
+    test_thin_slabs();
     test_sunlight();
     test_glowing_room(true);
     test_glowing_room(false);

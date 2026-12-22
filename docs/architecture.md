@@ -582,7 +582,8 @@ bounced light in `src/render/soft_bounces.cpp`:
    those count that a surface looks up, 25,000 for a knot, and each stands for the middle of the places that do, with the
    average of their normals. When surfaces that face different ways look up the same point, a floor and what hangs above it or
    the sides of a corner, up to three groups of them get a place each: in the middle between them there is a light that
-   none of them has.
+   none of them has. Backs come last (`prefer_fronts()`): most models are solid things whose triangles only aren't joined
+   everywhere, and in a thin board the inside of the bottom looks up the same points as the top.
 2. **Directions** (`soft_add_directions()`). 256 of them, close together where the environment is bright and further apart
    where it is dark, each for about the same amount of light. For each the scene is drawn into a depth map of 256 × 256
    texels, as for a shadow map, and every place looks up what is between it and the light. A direction stands for a small
@@ -591,14 +592,19 @@ bounced light in `src/render/soft_bounces.cpp`:
    coarse could make a surface seem to be in its own way, so only what lies above its plane counts for the light from its
    front. Most triangles are smaller than a texel here, `draw_opaque()` tests 8 of them at a time.
 3. **Sides** (`soft_find_sides()`): what the surfaces in every cell of the grid look like, separately for the six sides they
-   can face: a piece of a plane with the average of their colors, the light they give off, and the light of the lamps.
-4. **Hits** (`soft_find_hits()`): 64 rays from every place, from cell to cell until they meet a side that faces them. Each
-   is followed once, the bounces only need to know where it ended. The places of a cube of 3 × 3 × 3 have different rays.
+   can face: a piece of a plane with the average of their colors, the light they give off, and the light of the lamps. The
+   triangles are cut exactly at the borders of the cells (`walk_cells()`). The plane ends where the surfaces do, and where
+   they only cover a part of it, that share of the rays meets it (`covered_by()`). So a tube that is thinner than a cell
+   gives as much light as a thin tube, not as much as the cells it runs through.
+4. **Hits** (`soft_find_hits()`): 64 rays from every place, from cell to cell until they meet a side. Each is followed once,
+   the bounces only need to know where it ended. The places of a cube of 3 × 3 × 3 have different rays. A point of the grid
+   that sees the back of a surface mostly lies in something, so backs count a tenth of what fronts do. For a place that is
+   looked up from behind a surface, as in a lampshade or a pipe, it is the other way around (`counts_for()`).
 5. **Bounces** (`soft_bounce()`): every side gives back its color times the light it gets, the places add up what their rays
    bring, and that light goes into the next round. By default there are 4 rounds. Each of them brings about the same share of
    what the one before it brought, so the last one gets multiplied by what an endless row of them would add up to.
-   It also takes the average with its neighbors, which have other rays. That removes the noise that is left of 64 rays, less so
-   where something bright is close.
+   It also takes the average with its neighbors, which have other rays, but not with those inside of a wall. That removes the
+   noise that is left of 64 rays, less so where something bright is close.
 
 What is stored of a place isn't one number, since a wall next to it takes light from the surfaces that face it and none from
 those that face away. It is the share of the light that gets there for any normal n as `a + b · n`, 4 numbers, fitted to the
@@ -620,12 +626,14 @@ that is bright for surfaces facing up doesn't light up the wall next to it.
   above them that the box around the scene covers: 64 each below the grid, 32 around it. They lie a step of the grid apart
   below the scene and further and further apart beyond that, the last ones infinitely far away, so there is no border to be
   seen.
-  Each place takes the average with the 8 around it, which have other rays, and then with those 2 steps away while they are
-  much closer than what it sees. That takes the noise out of the light of thin tubes and small lamps, which only few of the
-  rays hit. Far away the light falls off with the 4th power of the distance, and the average of places far apart would be too
-  bright, so it is the average of the light without that falloff. A place under a box that stands on the ground only sees the
-  backs of its walls, and counts next to nothing there, so the ground is as bright right next to a wall as a step away from
-  it.
+  Each place takes the average with the 8 around it, which have other rays, and then with those 2 steps away. That takes the
+  noise out of the light of thin tubes and small lamps, which only few of the rays hit. Two things must not get lost in it.
+  Right next to a lamp the light is another one a step further, so the first average only takes places that are closer than
+  what gives the light. And things that stand on the ground have a shadow at their foot, so the second one only takes places
+  that are closer than half of the distance to everything they see. Far away the light falls off with the 4th power of the
+  distance, and the average of places far apart would be too bright, so it is the average of the light without that falloff.
+  A place under a box that stands on the ground only sees the backs of its walls, and counts next to nothing there, so the
+  ground is as bright right next to a wall as a step away from it.
   These rays start between the points of the grid and go anywhere, so the cells on their way aren't known beforehand. But
   they all go up, in one of four directions. For each of these every cell knows how far it is free, as the biggest cube
   without a surface that begins there (`soft_free_ways()`), and 8 rays at a time jump from cube to cube (`look_up()`).
@@ -636,13 +644,12 @@ that is bright for surfaces facing up doesn't light up the wall next to it.
   triangles. So the result doesn't depend on how many threads there are and how the work is split over frames.
 
 It is not exact. Compared with a path tracer, which follows hundreds of random light paths from every pixel, the light from
-around is up to 1.5 % off on average for models that stand in the open, what surfaces give each other 2 to 6 % in rooms
-with colored walls, and what they give the ground up to 6 %. A lamp counts as the whole cells it lies in, so the light of one
-that is only two or three cells wide can be a third too bright on the ground. Folds much smaller than the cells of the grid
-get no soft shadow, that is what occlusion maps are for. Where walls without any thickness meet, a little light gets around
-their edges, because the light is tested some way off the surface. Deep in a building, where less than a hundredth of the
-light gets to, that can be half as much again. A floor on the ground gives back light in the color of the ground, not in its
-own.
+around is up to 1.5 % off on average for models that stand in the open, what surfaces give each other about 2 % in rooms with
+colored walls and 6 % with a small lamp right below the ceiling, and what they give the ground up to 5 %. The light of a tube
+that is only half as wide as a cell can be a fifth too bright there. Folds much smaller than the cells of the grid get no soft
+shadow, that is what occlusion maps are for. Where walls without any thickness meet, a little light gets around their edges,
+because the light is tested some way off the surface. Deep in a building, where less than a hundredth of the light gets to,
+that can be half as much again. A floor on the ground gives back light in the color of the ground, not in its own.
 
 ### The background
 

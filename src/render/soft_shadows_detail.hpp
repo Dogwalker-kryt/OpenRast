@@ -187,37 +187,62 @@ struct soft_users_t {
     vec3f_t normal = {};
     vec3f_t flat = {};  // like normal, but of the triangles as they are, not as smooth as they look
     vec3f_t place = {}; // where they look it up, in points of the grid from the first one
+    float backs = 0.0f; // how much of the weight is that of the backs of open surfaces
 
     void add(const soft_users_t &other) {
         weight += other.weight;
         normal = vec3f_add(normal, other.normal);
         flat = vec3f_add(flat, other.flat);
         place = vec3f_add(place, other.place);
+        backs += other.backs;
+    }
+
+    void scale(const float factor) { *this = {weight * factor, scaled(normal, factor), scaled(flat, factor), scaled(place, factor), backs * factor}; }
+};
+
+/**
+ * @brief the surfaces in a cell of the grid that face to about the same side, as sums weighted by the area
+ */
+struct soft_surfaces_t {
+    float area = 0.0f;     // in squares of the grid
+    vec3f_t place = {};    // points of the grid from the first one
+    vec3f_t normal = {};   // world space, of the front
+    vec3f_t flat = {};     // the same of the triangles as they are, not as smooth as they look
+    vec3f_t color = {};    // linear, how much of the light they give back
+    vec3f_t light[2] = {}; // what the front and the back give off by themselves, and what they give back of the directional lights
+    // the box around them, in points of the grid from the first one: this isn't a sum
+    vec3f_t low = {INFINITY, INFINITY, INFINITY}, high = {-INFINITY, -INFINITY, -INFINITY};
+
+    void add(const soft_surfaces_t &other) {
+        area += other.area;
+        place = vec3f_add(place, other.place);
+        normal = vec3f_add(normal, other.normal);
+        flat = vec3f_add(flat, other.flat);
+        color = vec3f_add(color, other.color);
+        for (size_t i = 0; i < 2; ++i) light[i] = vec3f_add(light[i], other.light[i]);
+        low = {std::min(low.x, other.low.x), std::min(low.y, other.low.y), std::min(low.z, other.low.z)};
+        high = {std::max(high.x, other.high.x), std::max(high.y, other.high.y), std::max(high.z, other.high.z)};
     }
 };
 
 /**
- * @brief the surfaces in a cell of the grid that face to about the same side
+ * @brief one side of the surfaces in a cell that face to about the same side
  */
 struct soft_side_t {
-    float area = 0.0f;   // in squares of the grid
-    vec3f_t place = {};  // their middle, in points of the grid from the first one
-    vec3f_t normal = {}; // world space, unit
-    vec3f_t color = {};  // linear, how much of the light they give back
-    vec3f_t light = {};  // what they give off by themselves and what they give back of the directional lights
-    float counts = 0.0f; // how much a ray counts that sees them, 1 for fronts. who sees the backs of surfaces mostly lies in something
+    float area;     // in squares of the grid
+    vec3f_t place;  // their middle, in points of the grid from the first one
+    vec3f_t normal; // world space, unit
+    vec3f_t color;  // linear, how much of the light they give back
+    vec3f_t light;  // what they give off by themselves and what they give back of the directional lights
+    float counts;   // how much a ray counts that sees them, 1 for fronts. who sees the backs of surfaces mostly lies in something
+};
 
-    /**
-     * @brief for sides that are still sums, weighted by the area
-     */
-    void add(const soft_side_t &other) {
-        area += other.area;
-        place = vec3f_add(place, other.place);
-        normal = vec3f_add(normal, other.normal);
-        color = vec3f_add(color, other.color);
-        light = vec3f_add(light, other.light);
-        counts += other.counts;
-    }
+/**
+ * @brief where on their plane the surfaces in a cell are. thin things end in the middle of a cell
+ */
+struct alignas(16) soft_extent_t {
+    // x, y and z in points of the grid from the first one. then 0 and how much of the plane they cover in there, up to 1
+    float low[4], high[4];
 };
 
 /**
@@ -272,6 +297,7 @@ struct soft_shadows_work_t {
     // different sides. in groups of 8: x, y, z (world space), the normal of the surfaces and soft_users_t::flat, 8 of each
     std::vector<float> places;
     std::vector<float> place_weights;           // how much each of them gets looked up
+    std::vector<float> place_backs;             // how much of that is by backs of open surfaces, 0 to 1
     std::vector<uint32_t> place_points;         // which points they are, SOFT_NOTHING = that place doesn't count
     std::vector<std::vector<uint32_t>> numbers; // every thread has a list of the points or cells it found: where they are in it
     std::vector<uint32_t> first_users;          // see soft_sums(), of all points
@@ -296,27 +322,31 @@ struct soft_shadows_work_t {
     vec3f_t ground_color = {};      // how much of its light the ground gives back
 
     // the cells between the points, and one more on every side of the grid: x goes first
-    std::vector<uint32_t> first_found;    // see soft_sums()
-    std::vector<soft_found_t<soft_side_t>> found;
-    std::vector<uint8_t> marks;     // how many sides there are, SOFT_OUTSIDE = that is outside of the grid
+    std::vector<uint32_t> first_found; // see soft_sums()
+    std::vector<soft_found_t<soft_surfaces_t>> found;
+    std::vector<uint8_t> marks;     // how many planes stand for the surfaces in it, SOFT_OUTSIDE = it is outside of the grid
     std::vector<uint8_t> free_ways; // how far rays from the ground can go without meeting any, see soft_free_ways()
     std::vector<uint32_t> cells;    // the first of them
-    std::vector<soft_side_t> sides; // one cell after the other
+    std::vector<float> planes;      // one cell after the other. 4 numbers for each: its normal, and how far along it the plane lies
+    std::vector<soft_extent_t> extents;
+    std::vector<uint32_t> plane_sides; // twice the number of the side in front of it, and 1 more when the next one is behind it
+    std::vector<soft_side_t> sides;
 
-    std::vector<soft_ray_t> rays;     // one set after the other
+    std::vector<soft_ray_t> rays;      // one set after the other
     std::vector<float> ray_directions; // all x, all y and all z for each set of them
-    std::vector<float> planes;        // 4 numbers per side: its normal, and how far along it the side lies
-    std::vector<float> counts;        // soft_side_t::counts of all sides, and more for what else rays hit
-    std::unique_ptr<uint32_t[]> hits; // per place what its rays hit, an index into sides, or their number and more for nothing
-    std::vector<float> weights;       // and 8 numbers per place: how much they hit, seen from each of the 5 normals, and 1 / distance of it
+    std::vector<float> ray_lots;       // see soft_lot()
+    std::vector<float> counts;         // soft_side_t::counts of all sides, and more for what else rays hit
+    std::unique_ptr<uint32_t[]> hits;  // per place what its rays hit, an index into sides, or their number and more for nothing
+    std::vector<float> weights;        // and 8 numbers per place: how much they hit, seen from each of the 5 normals, and 1 / distance of it
     // the same for the places of soft_shadows_t::ground_bounced. they have 4 numbers each: what the sum of the light that its
     // rays bring gets multiplied with, how much it counts for its neighbors, the sum of 1 / distance of what the rays hit, and
     // how many of them hit something
     std::vector<float> ground_rays[2]; // see make_ground_rays(): of the places below the grid, and of those around it
-    std::unique_ptr<uint32_t[]> ground_hits;
+    std::unique_ptr<uint32_t[]> ground_hits;  // only the sides, after the last one comes the number of nothing
+    std::unique_ptr<float[]> ground_nearness; // 1 / distance of each of them
     std::vector<float> ground_weights;
-    std::vector<float> given;         // the light the sides gave back in the last bounce, 4 numbers for each
-    vec3f_t change = {};              // how much more than in the one before that
+    std::vector<float> given; // the light the sides gave back in the last bounce, 4 numbers for each
+    vec3f_t change = {};      // how much more than in the one before that
 };
 
 /**
