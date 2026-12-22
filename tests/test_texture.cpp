@@ -641,8 +641,11 @@ void test_materials_load() {
 
     mesh_t mesh;
     CHECK(mesh_build(&model, &library, CREASE, &mesh), "materials: mesh build failed");
-    const std::vector<uint32_t> expected = {1, 1, 0, 0, 0, 0};
-    CHECK(mesh.textured() && mesh.textures.size() == 2 && mesh.triangle_textures == expected, "materials: textures of the triangles are wrong");
+    const std::vector<uint32_t> expected = {1, 2, 0, 0, 0, 0}; // the same image, but wood has -clamp on
+    CHECK(mesh.textured() && mesh.textures.size() == 3 && mesh.triangle_textures == expected, "materials: textures of the triangles are wrong");
+    if (mesh.textures.size() == 3) {
+        CHECK(mesh.textures[1].sampler.wrap_u == WRAP_CLAMP && mesh.textures[1].sampler.wrap_v == WRAP_CLAMP && mesh.textures[2].sampler.is_plain(), "materials: -clamp");
+    }
     obj_free(&model);
 
     CHECK(find_file("").empty(), "find_file: empty path");

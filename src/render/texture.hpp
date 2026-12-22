@@ -20,6 +20,36 @@ enum texture_filter_t : uint8_t {
     FILTER_COUNT
 };
 
+/**
+ * @brief what a texture shows past its edges, where a coordinate is less than 0 or more than 1
+ */
+enum texture_wrap_t : uint8_t {
+    WRAP_REPEAT, // the texture again and again
+    WRAP_CLAMP,  // the texels at the edge
+    WRAP_MIRROR, // the texture again and again, every other time as its mirror image
+    WRAP_COUNT
+};
+
+/**
+ * @brief how a texture wants to be looked up, whatever the filter is. a glTF file says it for every texture, in MTL files it
+ *        is -clamp
+ */
+struct texture_sampler_t {
+    texture_wrap_t wrap_u = WRAP_REPEAT;
+    texture_wrap_t wrap_v = WRAP_REPEAT;
+    // up close its texels are squares with sharp edges, for pixel art. otherwise they blend into each other (unless the
+    // filter is FILTER_NEAREST, which makes squares of all of them)
+    bool blocky = false;
+
+    bool operator==(const texture_sampler_t &other) const { return wrap_u == other.wrap_u && wrap_v == other.wrap_v && blocky == other.blocky; }
+    bool operator!=(const texture_sampler_t &other) const { return !(*this == other); }
+
+    /**
+     * @return whether it is like most of them: it repeats, and its texels blend
+     */
+    bool is_plain() const { return wrap_u == WRAP_REPEAT && wrap_v == WRAP_REPEAT && !blocky; }
+};
+
 // the most trilinear samples anisotropic filtering takes for one pixel
 constexpr int TEXTURE_MAX_ANISOTROPY = 16;
 
@@ -45,7 +75,14 @@ struct texture_t {
     // left out, as if it had a hole there. 0 for a texture whose alpha doesn't matter. set it before
     // texture_keep_coverage()
     float alpha_cutoff = 0.0f;
+    texture_sampler_t sampler;
 };
+
+/**
+ * @brief moves a coordinate into the texture as its wrap mode says
+ * @return from 0 to 1, 0 for what isn't a finite number
+ */
+float texture_coordinate(float u, texture_wrap_t wrap);
 
 /**
  * @brief copies the image and builds the mip levels with a 2 x 2 box filter

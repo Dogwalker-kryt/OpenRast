@@ -145,6 +145,7 @@ if(OPENRAST_BUILD_TESTS)
         tests/test_main.cpp
         tests/test_image.cpp
         tests/test_texture.cpp
+        tests/test_samplers.cpp
         tests/test_lighting.cpp
         tests/test_normal_map.cpp
         tests/test_obj.cpp

@@ -1280,6 +1280,7 @@ constexpr test_group_t GROUPS[] = {
     {"render", run_render_tests},
     {"image", run_image_tests},
     {"texture", run_texture_tests},
+    {"samplers", run_sampler_tests},
     {"lighting", run_lighting_tests},
     {"environment", run_environment_tests},
     {"pbr", run_pbr_tests},

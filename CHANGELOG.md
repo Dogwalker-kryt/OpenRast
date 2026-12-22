@@ -73,6 +73,9 @@ Each version's section is also the text of its GitHub release.
   `-cull on` leaves out all back faces, as `-cull` did and still does, `-cull off` none
 - glTF materials only show their front unless they say `doubleSided`, as the specification wants it. In the library it is
   `material_t::one_sided`
+- Textures that end at their edges or get mirrored there instead of repeating, and pixel art whose texels stay squares up
+  close, with smooth edges between them: the samplers of glTF files (`wrapS`, `wrapT`, and `magFilter` `NEAREST`) and
+  `-clamp on` in MTL files. In the library every texture of a `material_t` has its `texture_sampler_t`
 
 ### Changed
 

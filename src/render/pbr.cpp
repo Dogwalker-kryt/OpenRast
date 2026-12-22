@@ -230,9 +230,7 @@ __m256i pbr_shade(const pbr_frame_t &frame, const pbr_material_t &material, cons
     __m256 normal[3] = {p.normal[0], p.normal[1], p.normal[2]};
     __m256 surface[3] = {normal[0], normal[1], normal[2]};
     if (p.uv) {
-        const __m256 u = texture_wrap(p.uv[0]);
-        const __m256 v = texture_wrap(p.uv[1]);
-        const auto sample = [&](const texture_t &texture) { return sample_filtered(texture, frame.filter, u, v, p.ddx, p.ddy); };
+        const auto sample = [&](const texture_t &texture) { return texture_sample(texture, frame.filter, p.uv[0], p.uv[1], p.ddx, p.ddy); };
         if (material.texture) {
             const rgb8_t t = texel_to_linear(sample(*material.texture));
             base = {_mm256_mul_ps(base.r, t.r), _mm256_mul_ps(base.g, t.g), _mm256_mul_ps(base.b, t.b)};

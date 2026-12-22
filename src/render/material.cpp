@@ -62,7 +62,7 @@ bool parse_numbers(const std::vector<std::string> &tokens, float (&out)[N]) {
 }
 
 /**
- * @brief map_Kd [options] file and the like: takes the -s, -o, -imfchan and -bm options, skips the others with their
+ * @brief map_Kd [options] file and the like: takes the -s, -o, -clamp, -imfchan and -bm options, skips the others with their
  *        arguments. whatever is left is the file name, it can contain blanks
  * @param bump_multiplier when not null, gets -bm, 1 without one
  */
@@ -79,6 +79,7 @@ mtl_map_t parse_map(const std::vector<std::string> &tokens, float *bump_multipli
         if (option == "-blendu" || option == "-blendv" || option == "-clamp" || option == "-cc" || option == "-imfchan" ||
             option == "-type" || option == "-texres") {
             if (option == "-imfchan" && i < tokens.size() && tokens[i].size() == 1) map.channel = tokens[i][0];
+            if (option == "-clamp" && i < tokens.size()) map.clamp = tokens[i] == "on";
             if (i < tokens.size()) ++i; // one word argument
             continue;
         }
@@ -480,12 +481,18 @@ bool materials_load(const char *obj_path, const obj_model *model, material_libra
         const auto plain_image = [&](const std::string &path, image_t *image) {
             return index_for(PLAIN, path, "", 0, 0, 0.0f, [&](const size_t index) { jobs.add_move(static_cast<int>(index), image); });
         };
+        const auto sampler_of = [](const mtl_map_t &map) {
+            texture_sampler_t sampler;
+            if (map.clamp) sampler.wrap_u = sampler.wrap_v = WRAP_CLAMP;
+            return sampler;
+        };
 
         // the texture: map_Kd, for a cutout with the alpha of map_d, which also makes one on its own (white)
         const bool textured = use(mtl.diffuse_map, "texture", "map_Kd");
         const bool cutout = use(mtl.alpha_map, "alpha map", "map_d");
         image_t *color = textured ? image_of(mtl.diffuse_map, d.diffuse, "texture") : nullptr;
         const image_t *mask = cutout ? image_of(mtl.alpha_map, d.alpha, "alpha map") : nullptr;
+        material.image_sampler = sampler_of(textured ? mtl.diffuse_map : mtl.alpha_map);
         if (mask && (color || !textured)) {
             const char channel = mtl.alpha_map.channel;
             material.image = index_for(CUTOUT, d.diffuse, d.alpha, channel, 0, 0.0f, [&](const size_t index) {
@@ -503,10 +510,12 @@ bool materials_load(const char *obj_path, const obj_model *model, material_libra
         if (use(mtl.bump_map, "bump map", "bump map")) {
             if (const image_t *image = image_of(mtl.bump_map, d.bump, "bump map")) {
                 const float multiplier = mtl.bump_multiplier;
-                const bool normals = mtl.bump_is_normal_map;
-                material.normal_image = index_for(NORMAL_MAP, d.bump, "", normals, 0, multiplier, [&](const size_t index) {
-                    jobs.add([index, image, normals, multiplier](std::vector<image_t> &images) {
-                        images[index] = !normals && image_is_gray(*image) ? normal_map_from_heights(*image, multiplier) : normal_map_from_normals(*image, multiplier);
+                const bool normals = mtl.bump_is_normal_map, repeats = !mtl.bump_map.clamp;
+                material.normal_sampler = sampler_of(mtl.bump_map);
+                material.normal_image = index_for(NORMAL_MAP, d.bump, "", normals, repeats, multiplier, [&](const size_t index) {
+                    jobs.add([index, image, normals, repeats, multiplier](std::vector<image_t> &images) {
+                        images[index] = !normals && image_is_gray(*image) ? normal_map_from_heights(*image, multiplier, repeats)
+                                                                         : normal_map_from_normals(*image, multiplier);
                     });
                 });
             }
@@ -529,11 +538,13 @@ bool materials_load(const char *obj_path, const obj_model *model, material_libra
                                             static_cast<char>(metallic.shift), 0.0f, [&](const size_t index) {
                 jobs.add([index, roughness, metallic](std::vector<image_t> &images) { images[index] = surface_map_build({}, 0.0f, roughness, metallic); });
             });
+            material.surface_sampler = sampler_of(rough ? mtl.roughness_map : mtl.metallic_map);
             if (rough) surface.roughness = 1.0f;
             if (metal) surface.metallic = 1.0f;
         }
         if (use(mtl.emissive_map, "emissive map", "map_Ke")) {
             image_t *image = image_of(mtl.emissive_map, d.emissive, "emissive map");
+            material.emissive_sampler = sampler_of(mtl.emissive_map);
             // without its map a material would shine all over
             if (image) surface.emissive_map = plain_image(d.emissive, image);
             else surface.emissive = {0.0f, 0.0f, 0.0f};

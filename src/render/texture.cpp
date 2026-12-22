@@ -206,6 +206,16 @@ void texture_keep_coverage(texture_t *texture) {
     }
 }
 
+float texture_coordinate(const float u, const texture_wrap_t wrap) {
+    if (!std::isfinite(u)) return 0.0f;
+    if (wrap == WRAP_CLAMP) return std::min(std::max(u, 0.0f), 1.0f);
+    if (wrap == WRAP_MIRROR) {
+        const float twice = 2.0f * (u * 0.5f - std::floor(u * 0.5f)); // from 0 to 2, the second half goes back
+        return twice > 1.0f ? 2.0f - twice : twice;
+    }
+    return u - std::floor(u);
+}
+
 texture_t texture_white() {
     image_t white;
     white.width = 1;

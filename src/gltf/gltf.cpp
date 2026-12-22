@@ -1145,6 +1145,28 @@ struct reader_t {
     }
 
     /**
+     * @brief how a texture wants to be looked up. without a sampler it repeats and its texels blend
+     * @param info the textureInfo a material names it with
+     */
+    texture_sampler_t sampler_of(const json_t &info) const {
+        texture_sampler_t sampler;
+        size_t texture;
+        size_t index;
+        if (!get_index(info["index"], doc["textures"].size(), &texture) || !get_index(doc["textures"][texture]["sampler"], doc["samplers"].size(), &index)) return sampler;
+        const json_t &json = doc["samplers"][index];
+        // the numbers OpenGL has for them
+        constexpr double NEAREST = 9728, CLAMP_TO_EDGE = 33071, MIRRORED_REPEAT = 33648;
+        const auto wrap = [&](const char *name) {
+            const double mode = json[name].number_or(0.0);
+            return mode == CLAMP_TO_EDGE ? WRAP_CLAMP : mode == MIRRORED_REPEAT ? WRAP_MIRROR : WRAP_REPEAT;
+        };
+        sampler.wrap_u = wrap("wrapS");
+        sampler.wrap_v = wrap("wrapT");
+        sampler.blocky = json["magFilter"].number_or(0.0) == NEAREST;
+        return sampler;
+    }
+
+    /**
      * @brief a number of a material from 0 to 1, fallback when it isn't there
      */
     static float share_of(const json_t &json, const double fallback) {
@@ -1193,6 +1215,10 @@ struct reader_t {
 
             // the metallic and roughness model, or the older specular and glossiness one when the material only has that
             material_t material;
+            material.image_sampler = sampler_of(d.color->is_object() ? *d.color : *d.shine); // a converted one can be made of both
+            material.normal_sampler = sampler_of(*d.normal);
+            material.surface_sampler = sampler_of(d.shine->is_object() ? *d.shine : *d.occlusion);
+            material.emissive_sampler = sampler_of(*d.emissive);
             const json_t &pbr = json["pbrMetallicRoughness"];
             const json_t &glossy = json["extensions"]["KHR_materials_pbrSpecularGlossiness"];
             double factor[4] = {1.0, 1.0, 1.0, 1.0};

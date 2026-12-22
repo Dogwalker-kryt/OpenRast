@@ -47,7 +47,7 @@ bool image_is_gray(const image_t &image) {
     return true;
 }
 
-image_t normal_map_from_heights(const image_t &heights, const float multiplier) {
+image_t normal_map_from_heights(const image_t &heights, const float multiplier, const bool repeats) {
     image_t out;
     out.width = heights.width;
     out.height = heights.height;
@@ -66,14 +66,14 @@ image_t normal_map_from_heights(const image_t &heights, const float multiplier) 
     out.pixels.resize(count);
     const size_t w = heights.width;
     const size_t ht = heights.height;
-    std::vector<float> row(w + 2); // with the last texel before the first and the first after the last
+    std::vector<float> row(w + 2); // with what comes before the first texel and after the last
     for (size_t y = 0; y < ht; ++y) {
         const float *here = &h[y * w];
-        const float *up = &h[(y == 0 ? ht - 1 : y - 1) * w];
-        const float *down = &h[(y + 1 == ht ? 0 : y + 1) * w];
-        row[0] = here[w - 1];
+        const float *up = &h[(y > 0 ? y - 1 : repeats ? ht - 1 : 0) * w];
+        const float *down = &h[(y + 1 < ht ? y + 1 : repeats ? 0 : y) * w];
+        row[0] = here[repeats ? w - 1 : 0];
         std::copy(here, here + w, row.begin() + 1);
-        row[w + 1] = here[0];
+        row[w + 1] = here[repeats ? 0 : w - 1];
         for (size_t x = 0; x < w; x += 8) {
             const __m256i lanes = first_lanes(w - x);
             const __m256 left = _mm256_maskload_ps(&row[x], lanes);

@@ -104,7 +104,7 @@ flowchart TD
 | Clip space | After the projection, OpenGL style (`mat4f_perspective()`) |
 | NDC | x, y, z in [−1, 1] after dividing by w; z = −1 is the near plane |
 | Screen space | Pixels, origin top left, y down. Pixel (x, y) has its center at (x + 0.5, y + 0.5) |
-| Texture space | u, v from (0, 0) at the top left of the image to (1, 1) at the bottom right, repeating |
+| Texture space | u, v from (0, 0) at the top left of the image to (1, 1) at the bottom right. Beyond that a texture repeats, unless its sampler says something else |
 
 - **Colors** are `uint32_t` in ARGB order (`0xAARRGGBB`), the same layout as Cairo's `ARGB32`, so the window can show the
   framebuffer without converting it. Decoded images use it too.
@@ -219,13 +219,15 @@ their own thread to the C locale while they run (`uselocale()`).
      (`uniform_color`), so the shaders can skip interpolating it.
    - If at least one triangle has a texture or a normal map, every image becomes a texture with **`texture_build()`**,
      plus a 1 × 1 white one at index 0 for the triangles without a texture and, with normal maps, a flat 1 × 1 normal
-     map at the end for the triangles without one. A texture carries the alpha cutoff of the material that uses it;
-     an image used with several cutoffs gets a copy for each, and a normal map keeps none. Averaging thins out the
-     alpha of thin things, so in the smaller levels of a cutout less and less would be solid; `texture_keep_coverage()`
-     counts the solid texels of level 0 and scales the alpha of every other level so that about the same share of it
-     reaches the cutoff, as texture tools do with their "preserve alpha coverage" option. `texture_build()` builds the mip levels down to 1 × 1 (at most
-     16) with a 2 × 2 box filter. All levels live in one array; `level_offset`, `level_width` and `level_height` hold
-     16 entries each, so the sampler can look up the level of 8 pixels with two AVX2 registers.
+     map at the end for the triangles without one. A texture carries the alpha cutoff of the material that uses it and
+     its sampler (`texture_sampler_t`: what it shows past its edges, and whether its texels are squares up close). An
+     image that materials use in different ways gets a copy for each of them, and a normal map has no cutoff. Averaging
+     thins out the alpha of thin things, so in the smaller levels of a cutout less and less would be solid;
+     `texture_keep_coverage()` counts the solid texels of level 0 and scales the alpha of every other level so that about
+     the same share of it reaches the cutoff, as texture tools do with their "preserve alpha coverage" option.
+     `texture_build()` builds the mip levels down to 1 × 1 (at most 16) with a 2 × 2 box filter. All levels live in one
+     array; `level_offset`, `level_width` and `level_height` hold 16 entries each, so the sampler can look up the level
+     of 8 pixels with two AVX2 registers.
 4. **`fit_model_matrix()`** and **`fit_camera_distance()`** put the model in a unit sphere at the origin and move the
    camera back until that sphere fits the view.
 
@@ -420,6 +422,13 @@ pixel loop without virtual calls.
   axis. `texture_sample_anisotropic()` takes N trilinear samples spread evenly along the long axis and averages them.
   The 8 lanes loop as often as the lane with the most samples needs, the others give their extra samples no weight;
   where every lane needs one sample it is the same as trilinear, bit for bit.
+- **Samplers**: `texture_sample()` is what the shaders call. Nearly all textures repeat, and for them it is one of the
+  functions above, inlined. The others go to `sample_moved()`, out of line: `move_coordinate()` clamps a coordinate or
+  folds it back like a mirror, and past the edge texels bilinear filtering takes the same ones again instead of those at
+  the other edge. With mirrored coordinates the slope of the alpha changes its sign, so the edges of holes stay smooth.
+  Blocky textures move a coordinate to the center of its texel, except on the one pixel around the border to the next
+  texel, where it goes from center to center: squares whose edges are as smooth as if every pixel took many samples. Where
+  a pixel is wider than a texel nothing moves and it is ordinary filtering.
 - **Normal maps** (textured smooth with `NormalMap`, and pbr): the normal map is sampled with the same filter as the texture,
   each channel read as `(value − 128) / 127`, so a flat texel (128, 128, 255) is exactly (0, 0, 1). The new normal is
   `x · tangent + y · bitangent + z · normal` with the interpolated vectors as they are, unnormalized, which is what

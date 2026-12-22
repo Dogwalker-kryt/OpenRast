@@ -7,6 +7,7 @@
 
 #include "../image/image.hpp"
 #include "../obj_parser/obj_parser.h"
+#include "texture.hpp"
 #include <string>
 #include <vector>
 
@@ -20,6 +21,7 @@ struct mtl_map_t {
     char channel = 0;                 // -imfchan: r, g, b, m (the alpha) or l (the brightness), 0 = not given
     vec2f_t uv_scale = {1.0f, 1.0f};  // -s
     vec2f_t uv_offset = {0.0f, 0.0f}; // -o
+    bool clamp = false;               // -clamp on: past its edges the texture doesn't repeat, see WRAP_CLAMP
 };
 
 /**
@@ -89,6 +91,11 @@ struct material_t {
     vec2f_t uv_scale = {1.0f, 1.0f};
     vec2f_t uv_offset = {0.0f, 0.0f};
     surface_t surface;
+    // how each of its textures wants to be looked up: what it shows past its edges, and whether its texels are to be seen
+    texture_sampler_t image_sampler;
+    texture_sampler_t normal_sampler;
+    texture_sampler_t surface_sampler;  // of surface.surface_map
+    texture_sampler_t emissive_sampler; // of surface.emissive_map
     // a cutout material, leaves and fences for example: where the alpha of its texture is less than this (from 0 to
     // 1) the surface is left out. 0 = the alpha doesn't matter. it takes a texture, without one the surface is solid
     float alpha_cutoff = 0.0f;

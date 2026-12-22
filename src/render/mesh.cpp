@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstring>
 #include <map>
+#include <tuple>
 #include <new>
 #include <utility>
 
@@ -641,6 +642,14 @@ bool mesh_build(const obj_model *model, const material_library_t *library, const
         mesh->indexes.push_back(found);
     }
 
+    // where the textures of the materials are in mesh->textures
+    struct maps_t {
+        uint32_t color = 0;                // the white one
+        uint32_t normals = NONE;
+        int surface = -1, emissive = -1;   // as in surface_t
+    };
+    std::vector<maps_t> maps(library ? library->materials.size() : 0);
+
     if (textured) {
         const std::vector<image_t> &images = library->images;
         size_t texels = 0;
@@ -650,38 +659,57 @@ bool mesh_build(const obj_model *model, const material_library_t *library, const
         mesh->textures[0] = texture_white();
         parallel_for(images.size(), threads, [&](const size_t i) { mesh->textures[i + 1] = texture_build(images[i]); });
 
-        // textures[image + 1] is the image's, with the alpha cutoff of the first triangle that uses it (normal maps
-        // have none). an image used with another cutoff as well gets a copy with that one
-        std::vector<bool> settled(library->images.size(), false);
-        for (const uint32_t m : triangle_materials) {
-            const int image = normal_map_of(m);
-            if (image >= 0) settled[static_cast<size_t>(image)] = true;
-        }
-        std::map<std::pair<int, float>, uint32_t> copies;
-        mesh->triangle_textures.resize(triangle_count);
-        for (size_t t = 0; t < triangle_count; ++t) {
-            const uint32_t material = triangle_materials[t];
-            const int image = image_of(material);
-            uint32_t texture = static_cast<uint32_t>(image + 1);
-            if (image >= 0) {
-                const float cutoff = library->materials[material].alpha_cutoff;
-                const float alpha_cutoff = cutoff > 0.0f ? cutoff : 0.0f; // nan too
-                if (!settled[static_cast<size_t>(image)]) {
-                    settled[static_cast<size_t>(image)] = true;
-                    mesh->textures[texture].alpha_cutoff = alpha_cutoff;
-                }
-                if (mesh->textures[texture].alpha_cutoff != alpha_cutoff) {
-                    const auto copy = copies.try_emplace({image, alpha_cutoff}, static_cast<uint32_t>(mesh->textures.size()));
-                    if (copy.second) {
-                        texture_t with_cutoff = mesh->textures[texture];
-                        with_cutoff.alpha_cutoff = alpha_cutoff;
-                        mesh->textures.push_back(std::move(with_cutoff));
-                    }
-                    texture = copy.first->second;
-                }
+        // textures[image + 1] is the image's, the way the first material that uses it wants it: with its sampler, and with its
+        // alpha cutoff when it is the color. who wants it in another way gets a copy
+        std::vector<bool> settled(images.size(), false);
+        std::map<std::tuple<int, float, texture_wrap_t, texture_wrap_t, bool>, uint32_t> copies;
+        const auto texture_for = [&](const int image, const texture_sampler_t &sampler, const float alpha_cutoff) {
+            const uint32_t own = static_cast<uint32_t>(image + 1);
+            if (!settled[static_cast<size_t>(image)]) {
+                settled[static_cast<size_t>(image)] = true;
+                mesh->textures[own].alpha_cutoff = alpha_cutoff;
+                mesh->textures[own].sampler = sampler;
             }
-            mesh->triangle_textures[t] = texture;
+            if (mesh->textures[own].alpha_cutoff == alpha_cutoff && mesh->textures[own].sampler == sampler) return own;
+            const auto copy = copies.try_emplace({image, alpha_cutoff, sampler.wrap_u, sampler.wrap_v, sampler.blocky}, static_cast<uint32_t>(mesh->textures.size()));
+            if (copy.second) {
+                texture_t other = mesh->textures[own];
+                other.alpha_cutoff = alpha_cutoff;
+                other.sampler = sampler;
+                mesh->textures.push_back(std::move(other));
+            }
+            return copy.first->second;
+        };
+
+        // the materials in the order of their first triangles
+        std::vector<uint32_t> used;
+        std::vector<bool> seen(maps.size(), false);
+        for (const uint32_t m : triangle_materials) {
+            if (m == NONE || seen[m]) continue;
+            seen[m] = true;
+            used.push_back(m);
         }
+        for (const uint32_t m : used) {
+            if (normal_map_of(m) >= 0) maps[m].normals = texture_for(normal_map_of(m), library->materials[m].normal_sampler, 0.0f);
+        }
+        for (const uint32_t m : used) {
+            const float cutoff = library->materials[m].alpha_cutoff;
+            if (image_of(m) >= 0) maps[m].color = texture_for(image_of(m), library->materials[m].image_sampler, cutoff > 0.0f ? cutoff : 0.0f); // nan too
+        }
+        for (const uint32_t m : used) {
+            const material_t &material = library->materials[m];
+            const auto surface_texture = [&](const int image, const texture_sampler_t &sampler) {
+                if (known_image(image) < 0) return -1;
+                // it doesn't look at the alpha, so it can share the texture with a cutout
+                const float cutoff = settled[static_cast<size_t>(image)] ? mesh->textures[static_cast<size_t>(image) + 1].alpha_cutoff : 0.0f;
+                return static_cast<int>(texture_for(image, sampler, cutoff));
+            };
+            maps[m].surface = surface_texture(material.surface.surface_map, material.surface_sampler);
+            maps[m].emissive = surface_texture(material.surface.emissive_map, material.emissive_sampler);
+        }
+
+        mesh->triangle_textures.resize(triangle_count);
+        for (size_t t = 0; t < triangle_count; ++t) mesh->triangle_textures[t] = triangle_materials[t] == NONE ? 0 : maps[triangle_materials[t]].color;
         parallel_for(mesh->textures.size(), threads, [&](const size_t i) { texture_keep_coverage(&mesh->textures[i]); });
     }
 
@@ -691,8 +719,8 @@ bool mesh_build(const obj_model *model, const material_library_t *library, const
         const uint32_t flat = static_cast<uint32_t>(mesh->textures.size() - 1);
         mesh->triangle_normal_maps.resize(triangle_count);
         for (size_t t = 0; t < triangle_count; ++t) {
-            const int image = normal_map_of(triangle_materials[t]);
-            mesh->triangle_normal_maps[t] = image >= 0 ? static_cast<uint32_t>(image + 1) : flat;
+            const uint32_t material = triangle_materials[t];
+            mesh->triangle_normal_maps[t] = material != NONE && maps[material].normals != NONE ? maps[material].normals : flat;
         }
 
         // the tangents of the triangles around every vertex, at right angles to its normal
@@ -709,15 +737,13 @@ bool mesh_build(const obj_model *model, const material_library_t *library, const
 
     // how the triangles reflect light: each of the materials' surfaces once
     {
-        // textures[image + 1] is the image's, like above
-        const auto texture_index = [&](const int image) { return known_image(image) >= 0 ? image + 1 : -1; };
         std::map<std::array<uint32_t, sizeof(surface_t) / sizeof(uint32_t)>, uint32_t> known;
         const auto index_of = [&](const uint32_t material) {
             surface_t surface;
             if (material != NONE) {
                 surface = library->materials[material].surface;
-                surface.surface_map = texture_index(surface.surface_map);
-                surface.emissive_map = texture_index(surface.emissive_map);
+                surface.surface_map = maps[material].surface;
+                surface.emissive_map = maps[material].emissive;
             } else if (library) {
                 surface = library->default_surface;
                 surface.surface_map = surface.emissive_map = -1; // these triangles have no texture coordinates

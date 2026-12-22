@@ -38,8 +38,8 @@ struct mesh_t {
     std::vector<uint32_t> indexes;      // 3 per triangle
 
     // only when a material has a texture of any kind: uv per vertex in image space ((0, 0) top left, (1, 1) bottom right,
-    // repeating outside), a texture per triangle, textures[0] is plain white for triangles without one. a cutout
-    // material's texture has its alpha_cutoff, an image used with several gets a texture for each
+    // the texture's sampler says what is beyond), a texture per triangle, textures[0] is plain white for triangles without
+    // one. a cutout material's texture has its alpha_cutoff. an image that is used in several ways has a texture for each
     std::vector<vec2f_t> uvs;
     std::vector<uint32_t> triangle_textures;
     std::vector<texture_t> textures;

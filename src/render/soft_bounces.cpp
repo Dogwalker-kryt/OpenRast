@@ -75,12 +75,11 @@ int level_for(const texture_t &t, const vec2f_t a, const vec2f_t b, const vec2f_
 }
 
 uint32_t texel_at(const texture_t &t, const int level, const vec2f_t uv) {
-    const auto wrap = [](const float c, const int32_t size) {
-        const float inside = c - std::floor(c); // nan for what isn't a finite number
-        return inside >= 0.0f ? std::min(static_cast<int32_t>(inside * static_cast<float>(size)), size - 1) : 0;
+    const auto at = [](const float c, const texture_wrap_t wrap, const int32_t size) {
+        return static_cast<size_t>(std::min(static_cast<int32_t>(texture_coordinate(c, wrap) * static_cast<float>(size)), size - 1));
     };
     const int32_t width = t.level_width[level], height = t.level_height[level];
-    return t.texels[static_cast<size_t>(t.level_offset[level]) + static_cast<size_t>(wrap(uv.y, height)) * static_cast<size_t>(width) + static_cast<size_t>(wrap(uv.x, width))];
+    return t.texels[static_cast<size_t>(t.level_offset[level]) + at(uv.y, t.sampler.wrap_v, height) * static_cast<size_t>(width) + at(uv.x, t.sampler.wrap_u, width)];
 }
 
 /**

@@ -397,38 +397,6 @@ struct phong_shader_t {
 };
 
 /**
- * @brief texture_sample_anisotropic() kept out of line: it is big, and inlined into the textured shaders it would make
- *        their fill loop slower with the other filters too
- * @param ddx, ddy the derivatives of u and v
- */
-__attribute__((noinline)) inline texel8_t sample_anisotropic(const texture_t &t, const __m256 u, const __m256 v, const __m256 *ddx,
-                                                             const __m256 *ddy) {
-    return texture_sample_anisotropic(t, u, v, ddx[0], ddx[1], ddy[0], ddy[1]);
-}
-
-/**
- * @brief a texture at (u, v), filtered as the settings say. there is one filter for the whole frame, so the branches
- *        always go the same way
- * @param u, v from texture_wrap()
- * @param ddx, ddy the derivatives of u and v
- * @tparam Texel texel8_t for the color, alpha8_t for the alpha, alpha_slope8_t for the alpha and its slope
- */
-template <typename Texel = texel8_t>
-__always_inline Texel sample_filtered(const texture_t &t, const texture_filter_t filter, const __m256 u, const __m256 v, const __m256 *ddx,
-                                      const __m256 *ddy) {
-    if (filter == FILTER_TRILINEAR) return texture_sample_trilinear<Texel>(t, u, v, texture_lod(t, ddx[0], ddx[1], ddy[0], ddy[1]));
-    if (filter == FILTER_ANISOTROPIC) {
-        if constexpr (std::is_same_v<Texel, texel8_t>) {
-            return sample_anisotropic(t, u, v, ddx, ddy);
-        } else {
-            return texture_sample_anisotropic<Texel>(t, u, v, ddx[0], ddx[1], ddy[0], ddy[1]);
-        }
-    }
-    if (filter == FILTER_BILINEAR) return texture_sample_bilinear<Texel>(t, u, v, _mm256_setzero_si256());
-    return texture_sample_nearest<Texel>(t, u, v);
-}
-
-/**
  * @brief turns a normal like its normal map says: the texel (x, y, z) (see normal_map.hpp) gives x * tangent +
  *        y * bitangent + z * normal, the bitangent is bitangent_sign * cross(normal, tangent). none of them gets made
  *        unit length first, the light takes care of the length (that is also how bakers that follow MikkTSpace expect
@@ -459,11 +427,9 @@ __always_inline void apply_normal_map(const texel8_t &t, const __m256 *tangent, 
  * @param cutoff texture_t::alpha_cutoff times 255
  * @param ddx, ddy the derivatives of u and v
  */
-__attribute__((noinline)) inline __m256i alpha_cover(const texture_t &t, const __m256 u_raw, const __m256 v_raw, const __m256 *ddx,
+__attribute__((noinline)) inline __m256i alpha_cover(const texture_t &t, const __m256 u, const __m256 v, const __m256 *ddx,
                                                      const __m256 *ddy, const texture_filter_t filter, const __m256 cutoff) {
-    const __m256 u = texture_wrap(u_raw);
-    const __m256 v = texture_wrap(v_raw);
-    const alpha8_t alpha = sample_filtered<alpha8_t>(t, filter, u, v, ddx, ddy);
+    const alpha8_t alpha = texture_sample<alpha8_t>(t, filter, u, v, ddx, ddy);
     return _mm256_castps_si256(_mm256_cmp_ps(alpha.a, cutoff, _CMP_GE_OQ));
 }
 
@@ -482,11 +448,9 @@ struct cover_slope8_t {
  *        its slope along u and v times how much they change per pixel step. a slope that comes out nan or infinite (a
  *        broken triangle) counts as flat
  */
-__attribute__((noinline)) inline cover_slope8_t alpha_cover_slope(const texture_t &t, const __m256 u_raw, const __m256 v_raw, const __m256 *ddx,
+__attribute__((noinline)) inline cover_slope8_t alpha_cover_slope(const texture_t &t, const __m256 u, const __m256 v, const __m256 *ddx,
                                                                   const __m256 *ddy, const texture_filter_t filter, const __m256 cutoff) {
-    const __m256 u = texture_wrap(u_raw);
-    const __m256 v = texture_wrap(v_raw);
-    const alpha_slope8_t alpha = sample_filtered<alpha_slope8_t>(t, filter, u, v, ddx, ddy);
+    const alpha_slope8_t alpha = texture_sample<alpha_slope8_t>(t, filter, u, v, ddx, ddy);
     const __m256 sign = _mm256_set1_ps(-0.0f);
     const __m256 infinity = _mm256_set1_ps(INFINITY);
     __m256 dx = _mm256_fmadd_ps(alpha.da_du, ddx[0], _mm256_mul_ps(alpha.da_dv, ddx[1]));
@@ -544,10 +508,8 @@ struct textured_shader_t {
     }
 
     __always_inline __m256i shade(const __m256 *var, const __m256 *ddx, const __m256 *ddy) const {
-        const __m256 u = texture_wrap(var[UV]);
-        const __m256 v = texture_wrap(var[UV + 1]);
-
-        const texel8_t texel = sample_filtered(*texture, filter, u, v, ddx, ddy);
+        const __m256 u = var[UV], v = var[UV + 1];
+        const texel8_t texel = texture_sample(*texture, filter, u, v, ddx, ddy);
 
         __m256 r = base_r;
         __m256 g = base_g;
@@ -567,7 +529,7 @@ struct textured_shader_t {
 
         if constexpr (Smooth) {
             __m256 normal[3] = {var[0], var[1], var[2]};
-            if constexpr (NormalMap) apply_normal_map(sample_filtered(*normal_map, filter, u, v, ddx, ddy), var + TANGENT, bitangent_sign, normal);
+            if constexpr (NormalMap) apply_normal_map(texture_sample(*normal_map, filter, u, v, ddx, ddy), var + TANGENT, bitangent_sign, normal);
             __m256 l[3], s[3];
             light->template terms<Shadow>(normal[0], normal[1], normal[2], l, s, in_light);
             return pack_rgb(_mm256_fmadd_ps(r, l[0], s[0]), _mm256_fmadd_ps(g, l[1], s[1]), _mm256_fmadd_ps(b, l[2], s[2]));

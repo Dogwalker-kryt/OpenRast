@@ -33,7 +33,8 @@ The C++ names are in namespace `openrast`, which the tables and the text here le
 | Hidden sides | `render_settings_t::culling`, `culling_t`, `mesh_t::closed`, `mesh_t::triangle_sides`, `material_t::one_sided` |
 | Cutouts | `material_t::alpha_cutoff`, `texture_t::alpha_cutoff`, `texture_keep_coverage()`, `mesh_t::has_cutouts()`, `alpha8_t` from the samplers in `render/texture_sample.hpp` |
 | Shading | The shaders in `render/shading.hpp` |
-| Textures | `texture_t`, `texture_build()` in `render/texture.hpp`, the samplers in `render/texture_sample.hpp` |
+| Textures | `texture_t`, `texture_build()` in `render/texture.hpp`, `texture_sample()` and the samplers it is made of in `render/texture_sample.hpp` |
+| Past the edges of a texture, pixel art | `texture_sampler_t`: `texture_t::sampler`, and for each texture of a material `material_t::image_sampler`, `normal_sampler`, `surface_sampler` and `emissive_sampler` |
 | Decode images | `image_load()`, `image_decode()` and `image_t` in `image/image.hpp`; `hdr_decode()` and `hdr_image_t` for `.hdr` files |
 | Write images | `png_write()`, `png_encode()` in `image/image.hpp`; `write_ppm_FB2()` |
 | Threads | `thread_pool_t` in `render/thread_pool.hpp`, `count_cpus()` in `render/cpus.hpp` |
