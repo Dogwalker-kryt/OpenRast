@@ -31,9 +31,9 @@ Each version's section is also the text of its GitHub release.
   `-softshadows on|off|<directions>`, `o` in the viewer, `soft_shadows_aim()` and `renderer_t::render_soft_shadows()` in the
   library
 - Bounced light: what is in the way of the light from all around gives light of its own color instead, 4 times from surface
-  to surface. A red wall in the sun makes a white one next to it reddish, and glowing surfaces are lamps. `-bounces <n>`,
-  `i` in the viewer. Both together take a quarter to half a second on 4 cores for the test models, and the viewer
-  spreads that over several frames
+  to surface. A red wall in the sun makes a white one next to it reddish, and glowing surfaces are lamps. The ground gets
+  that light too, also the one in a photo, and gives some of it back. `-bounces <n>`, `i` in the viewer. Both together take
+  a quarter to half a second on 4 cores for the test models, and the viewer spreads that over several frames
 - `-envturn` or the arrow keys left and right turn the surroundings around the model, `e` in the viewer switches between
   the studio, the sky and the file of `-env`
 - Materials say how metallic and rough they are, what they give off and where light from all around doesn't get to:

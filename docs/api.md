@@ -190,8 +190,9 @@ renderer.render_mesh(fb, db, &floor, &floor_matrix, &camera, &settings, nullptr)
 The settings say where the light comes from: `environment`, `environment_brightness`, `environment_turn` and `lighting`
 have to be there already, and `shadows` with its map drawn, since light that is blocked can't go on to other surfaces.
 What lights that follow the camera shine on gives nothing to others. The ground is the one `render_background()` draws, or a
-floor among the meshes; without one it is `-INFINITY`. Two more arguments say from how many directions the scene is looked
-at (256), and how often light goes on from surface to surface (4, 0 for soft shadows alone).
+floor among the meshes; without one it is `-INFINITY`. It gets shadows and light from the meshes, and gives light back in the
+color of the ground in the environment. Two more arguments say from how many directions the scene is looked at (256), and how
+often light goes on from surface to surface (4, 0 for soft shadows alone).
 
 It takes a fraction of a second. A window can do a part of it per frame instead, `render_soft_shadows(&soft, 8)` for
 example, until that returns true; before that they don't show. To keep the old ones in the meantime, aim another

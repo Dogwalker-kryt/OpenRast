@@ -6,6 +6,7 @@
  */
 
 #include "../rasterizer/simd/loads.hpp"
+#include "environment_sample.hpp"
 #include "soft_shadows.hpp"
 #include <immintrin.h>
 #include <cstddef>
@@ -16,6 +17,16 @@ namespace openrast {
 // surfaces this close to the ground (in steps of the grid) that face up are a part of it
 constexpr float SOFT_FLOOR_HEIGHT = 0.02f;
 constexpr float SOFT_FLOOR_UP = 0.99f; // the least y of their normal
+
+/**
+ * @brief where the values of soft_shadows_t::ground_bounced are along x or z: a step of the grid apart from each other close
+ *        to its middle, then farther and farther apart. the first and the last one are infinitely far away
+ */
+struct soft_spread_t {
+    float middle = 0.0f; // in points of the grid from the first one, the values around it are half a step away from it
+    float near = 0.0f;   // how many steps from there they are all a step apart
+    float room = 0.0f;   // for how many values everything further away has to fit
+};
 
 /**
  * @brief what looking up soft_shadows_t takes that is the same for all pixels. places are counted in points of its grid,
@@ -34,10 +45,12 @@ struct soft_lookup_t {
     int row = 0, layer = 0; // from a point to the next one along y and z
 
     const uint16_t *ground = nullptr; // null = there is no ground
+    const float *ground_bounced = nullptr; // null = it gets no light from the surfaces
     float height = 0.0f;         // of the ground
     struct {
         float scale, x, z; // the value for the place p is at p * scale + (x, z)
     } squares[SOFT_SQUARES] = {};
+    soft_spread_t spread[2] = {}; // along x and z
 };
 
 /**
@@ -83,6 +96,19 @@ __always_inline soft_places8_t soft_places(const soft_lookup_t &soft, const __m2
 }
 
 /**
+ * @brief from 4 numbers of each of 8 places to every number of all places
+ * @param places [i] has those of the place i, and behind them those of i + 4
+ */
+__always_inline void soft_turn_fours(const __m256 (&places)[4], __m256 (&out)[4]) {
+    const __m256 low01 = _mm256_unpacklo_ps(places[0], places[1]), high01 = _mm256_unpackhi_ps(places[0], places[1]);
+    const __m256 low23 = _mm256_unpacklo_ps(places[2], places[3]), high23 = _mm256_unpackhi_ps(places[2], places[3]);
+    out[0] = _mm256_shuffle_ps(low01, low23, _MM_SHUFFLE(1, 0, 1, 0));
+    out[1] = _mm256_shuffle_ps(low01, low23, _MM_SHUFFLE(3, 2, 3, 2));
+    out[2] = _mm256_shuffle_ps(high01, high23, _MM_SHUFFLE(1, 0, 1, 0));
+    out[3] = _mm256_shuffle_ps(high01, high23, _MM_SHUFFLE(3, 2, 3, 2));
+}
+
+/**
  * @brief the points around 8 places, blended
  * @tparam FOURS a point has so many times 4 numbers, 2 or 3
  * @param out each of these numbers for the 8 places
@@ -114,7 +140,6 @@ __always_inline void soft_blend(const soft_lookup_t &soft, const float *points, 
         if constexpr (FOURS == 3) fours[p] = _mm_fmadd_ps(_mm256_castps256_ps128(next), _mm_sub_ps(right_four, left_four), left_four);
     }
 
-    // the places 0 to 3 next to 4 to 7, then from the 4 numbers of each place to each number of all places
     for (size_t i = 0; i < FOURS; ++i) {
         __m256 rows[4];
         for (int p = 0; p < 4; ++p) {
@@ -124,12 +149,7 @@ __always_inline void soft_blend(const soft_lookup_t &soft, const float *points, 
                 if (i == 2) rows[p] = _mm256_set_m128(fours[p + 4], fours[p]);
             }
         }
-        const __m256 low01 = _mm256_unpacklo_ps(rows[0], rows[1]), high01 = _mm256_unpackhi_ps(rows[0], rows[1]);
-        const __m256 low23 = _mm256_unpacklo_ps(rows[2], rows[3]), high23 = _mm256_unpackhi_ps(rows[2], rows[3]);
-        out[i][0] = _mm256_shuffle_ps(low01, low23, _MM_SHUFFLE(1, 0, 1, 0));
-        out[i][1] = _mm256_shuffle_ps(low01, low23, _MM_SHUFFLE(3, 2, 3, 2));
-        out[i][2] = _mm256_shuffle_ps(high01, high23, _MM_SHUFFLE(1, 0, 1, 0));
-        out[i][3] = _mm256_shuffle_ps(high01, high23, _MM_SHUFFLE(3, 2, 3, 2));
+        soft_turn_fours(rows, out[i]);
     }
 }
 
@@ -205,6 +225,55 @@ __always_inline __m256 soft_shadows_on_ground(const soft_lookup_t &soft, const u
     const __m256 top = row(first);
     const __m256 bottom = row(_mm256_add_epi32(first, _mm256_cvttps_epi32(size)));
     return _mm256_min_ps(_mm256_mul_ps(_mm256_fmadd_ps(_mm256_sub_ps(bottom, top), fz, top), _mm256_set1_ps(1.0f / 65535.0f)), one);
+}
+
+/**
+ * @brief which value of soft_shadows_t::ground_bounced along an axis is at 8 places, 0 for the first one
+ * @param v anything, in points of the grid from the first one
+ */
+__always_inline __m256 soft_spread_at(const soft_spread_t &spread, const __m256 v) {
+    const __m256 sign = _mm256_set1_ps(-0.0f), near = _mm256_set1_ps(spread.near), room = _mm256_set1_ps(spread.room);
+    const __m256 off = _mm256_sub_ps(v, _mm256_set1_ps(spread.middle)), distance = _mm256_andnot_ps(sign, off);
+    // everything from near to infinity gets into room, and begins as if it went on as before
+    const __m256 beyond = _mm256_max_ps(_mm256_sub_ps(distance, near), _mm256_setzero_ps());
+    const __m256 share = _mm256_sub_ps(_mm256_set1_ps(1.0f), _mm256_div_ps(room, _mm256_add_ps(beyond, room)));
+    const __m256 values = _mm256_fmadd_ps(share, room, _mm256_min_ps(distance, near));
+    return _mm256_add_ps(_mm256_or_ps(values, _mm256_and_ps(off, sign)), _mm256_set1_ps(0.5f * static_cast<float>(SOFT_GROUND_BOUNCED_SIZE - 1)));
+}
+
+/**
+ * @brief the light that 8 places on the ground get from the surfaces
+ * @param x, z anything
+ * @note soft.ground_bounced can't be null
+ */
+__always_inline rgb8_t soft_bounced_on_ground(const soft_lookup_t &soft, const __m256 x, const __m256 z) {
+    constexpr float SIZE = static_cast<float>(SOFT_GROUND_BOUNCED_SIZE);
+    // the value before a place, and how far behind that it is. max(nan, 0) is 0
+    const auto cell = [](const __m256 v, __m256 *first) {
+        const __m256 inside = _mm256_min_ps(_mm256_max_ps(v, _mm256_setzero_ps()), _mm256_set1_ps(SIZE - 1.0f));
+        *first = _mm256_min_ps(_mm256_floor_ps(inside), _mm256_set1_ps(SIZE - 2.0f));
+        return _mm256_sub_ps(inside, *first);
+    };
+    __m256 x0, z0;
+    alignas(32) float right[8], down[8];
+    _mm256_store_ps(right, cell(soft_spread_at(soft.spread[0], x), &x0));
+    _mm256_store_ps(down, cell(soft_spread_at(soft.spread[1], z), &z0));
+    alignas(32) int32_t first[8];
+    _mm256_store_si256(reinterpret_cast<__m256i *>(first), _mm256_cvttps_epi32(_mm256_fmadd_ps(z0, _mm256_set1_ps(SIZE), x0)));
+
+    __m128 colors[8];
+    for (int p = 0; p < 8; ++p) {
+        // two values next to each other are one register
+        const float *value = soft.ground_bounced + ptrdiff_t{first[p]} * 4;
+        const __m256 top = _mm256_loadu_ps(value), bottom = _mm256_loadu_ps(value + ptrdiff_t{SOFT_GROUND_BOUNCED_SIZE} * 4);
+        const __m256 both = _mm256_fmadd_ps(_mm256_sub_ps(bottom, top), _mm256_broadcast_ss(&down[p]), top);
+        const __m128 left = _mm256_castps256_ps128(both);
+        colors[p] = _mm_fmadd_ps(_mm_sub_ps(_mm256_extractf128_ps(both, 1), left), _mm_broadcast_ss(&right[p]), left);
+    }
+    __m256 places[4], out[4];
+    for (int p = 0; p < 4; ++p) places[p] = _mm256_set_m128(colors[p + 4], colors[p]);
+    soft_turn_fours(places, out);
+    return {out[0], out[1], out[2]};
 }
 
 } // namespace openrast

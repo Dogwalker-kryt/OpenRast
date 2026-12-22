@@ -238,6 +238,7 @@ struct background_frame_t {
     vec3f_t shadow_view[3];  // and how that changes along view
     shadow8_t shadow;        // its depth is null when there are no shadows
     vec3f_t around_share;    // how much of the light comes from all around, what soft shadows can take away
+    vec3f_t per_light;       // how much brighter the light from surfaces makes the ground, for every unit of it
     soft_lookup_t soft;      // its ground is null when there are none
 };
 

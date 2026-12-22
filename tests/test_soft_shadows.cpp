@@ -15,6 +15,7 @@
 #include "test_common.hpp"
 #include "vec3d.hpp"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <functional>
 #include <limits>
@@ -226,6 +227,31 @@ double on_ground(const soft_shadows_t &soft, const std::vector<uint16_t> &values
 }
 
 /**
+ * @brief the light a place on the ground gets from surfaces
+ */
+vec3d_t bounced_on_ground(const soft_shadows_t &soft, const double x, const double z) {
+    constexpr size_t SIZE = SOFT_GROUND_BOUNCED_SIZE;
+    size_t first[2];
+    double f[2];
+    for (int i = 0; i < 2; ++i) {
+        // below the grid and 2 steps around it a value per step, in the rest of them everything up to infinity
+        const double points = soft.size[i * 2], from = i == 0 ? x - static_cast<double>(soft.low.x) : z - static_cast<double>(soft.low.z);
+        const double off = from / static_cast<double>(soft.step) - std::floor(points / 2.0), near = (points - 1.0) / 2.0 + 2.0, middle = (static_cast<double>(SIZE) - 1.0) / 2.0;
+        const double beyond = std::max(std::fabs(off) - near, 0.0), room = middle - near;
+        const double at = middle + std::copysign(std::min(std::fabs(off), near) + room * beyond / (beyond + room), off);
+        first[i] = std::min(static_cast<size_t>(at), SIZE - 2);
+        f[i] = at - static_cast<double>(first[i]);
+    }
+    double out[3];
+    for (size_t c = 0; c < 3; ++c) {
+        const float *p = &soft.ground_bounced[(first[1] * SIZE + first[0]) * 4 + c];
+        const auto row = [&](const float *v) { return static_cast<double>(v[0]) * (1.0 - f[0]) + static_cast<double>(v[4]) * f[0]; };
+        out[c] = row(p) * (1.0 - f[1]) + row(p + SIZE * 4) * f[1];
+    }
+    return {out[0], out[1], out[2]};
+}
+
+/**
  * @brief 8 lookups at a time against the ones above, inside, outside, and at places that aren't numbers
  */
 void test_lookup() {
@@ -249,12 +275,13 @@ void test_lookup() {
         const size_t start = size_t{SOFT_SQUARE_SIZES[0]} * SOFT_SQUARE_SIZES[0], size = SOFT_SQUARE_SIZES[1];
         for (const size_t at : {i, (size - 1) * size + i, i * size, i * size + size - 1}) soft.ground_light[start + at] = 65535;
     }
+    for (size_t i = 0; i < size_t{SOFT_GROUND_BOUNCED_SIZE} * SOFT_GROUND_BOUNCED_SIZE * 4; ++i) soft.ground_bounced.push_back(number(rng));
     soft.ready = true;
     CHECK(render_detail::soft_shadows_ready(soft), "soft lookup: not ready");
     const soft_lookup_t lookup = render_detail::soft_lookup(soft, 0.0f);
 
     std::uniform_real_distribution<float> along(-3.0f, 11.0f), far(-60.0f, 60.0f);
-    double worst = 0.0, worst_ground = 0.0;
+    double worst = 0.0, worst_ground = 0.0, worst_bounced = 0.0;
     for (int round = 0; round < 500; ++round) {
         alignas(32) float x[8], y[8], z[8];
         for (int i = 0; i < 8; ++i) {
@@ -280,12 +307,15 @@ void test_lookup() {
             z[i] = round % 2 ? far(rng) : along(rng);
         }
         const __m256 open = soft_shadows_on_ground(lookup, lookup.ground, _mm256_load_ps(x), _mm256_load_ps(z));
+        const rgb8_t from_surfaces = soft_bounced_on_ground(lookup, _mm256_load_ps(x), _mm256_load_ps(z));
         for (int i = 0; i < 8; ++i) {
             const double wx = static_cast<double>(soft.low.x + soft.step * x[i]), wz = static_cast<double>(soft.low.z + soft.step * z[i]);
             worst_ground = std::max(worst_ground, std::fabs(static_cast<double>(reinterpret_cast<const float *>(&open)[i]) - on_ground(soft, soft.ground_light, wx, wz)));
+            worst_bounced = std::max(worst_bounced, difference(lane(from_surfaces, i), bounced_on_ground(soft, wx, wz)));
         }
     }
     CHECK(worst < 1e-5, "soft lookup: up to %.7f off", worst);
+    CHECK(worst_bounced < 1e-4, "soft lookup: the light from surfaces on the ground is up to %.7f off", worst_bounced);
     // right at the border of the fine square the two disagree which of them a place is in, random values differ a lot then
     CHECK(worst_ground < 2e-3, "soft lookup: the ground is up to %.5f off", worst_ground);
 
@@ -294,6 +324,9 @@ void test_lookup() {
     const soft_light8_t found = soft_shadows_at(lookup, soft_places(lookup, broken, broken, broken));
     const __m256 open = soft_shadows_on_ground(lookup, lookup.ground, broken, broken);
     CHECK(_mm256_movemask_ps(_mm256_cmp_ps(_mm256_add_ps(found.shares[0][0], open), _mm256_set1_ps(4.0f), _CMP_LT_OQ)) == 0xFF, "soft lookup: broken places find something broken");
+    const rgb8_t from_surfaces = soft_bounced_on_ground(lookup, broken, broken);
+    const __m256 sum = _mm256_add_ps(from_surfaces.r, _mm256_add_ps(from_surfaces.g, from_surfaces.b));
+    CHECK(_mm256_movemask_ps(_mm256_cmp_ps(sum, _mm256_set1_ps(4.0f), _CMP_LT_OQ)) == 0xFF, "soft lookup: broken places on the ground find something broken");
 }
 
 // ---- shadows ----
@@ -645,10 +678,15 @@ void test_floor() {
     const vec3f_t gray = {0.5f, 0.5f, 0.5f};
     mesh_t body, floor, both;
     add_sphere(&body, {0.0, 0.1, 0.0}, 0.6, gray);
+    body.surfaces.resize(2);
+    body.surfaces[1].emissive = {0.1f, 0.5f, 0.0f};
+    body.triangle_surfaces.assign(body.triangle_count(), 1);
     add_box(&body, {-0.9, -0.5, -0.2}, {-0.4, -0.3, 0.8}, false, gray);
+    body.triangle_surfaces.resize(body.triangle_count(), 0);
     add_level(&floor, {0.0, static_cast<double>(GROUND), 0.0}, 0.9, true, gray);
     both = body;
     add_level(&both, {0.0, static_cast<double>(GROUND), 0.0}, 0.9, true, gray);
+    both.triangle_surfaces.resize(both.triangle_count(), 0);
     body.closed = true;
 
     render_settings_t settings = pbr_settings(nullptr);
@@ -658,30 +696,46 @@ void test_floor() {
     const placed_mesh_t separate[2] = {{&body, here}, {&floor, here}}, one = {&both, here};
     camera_t near = test_camera();
     near.distance = 2.4f;
-    CHECK(soft_shadows_aim(&soft[0], separate, 1, GROUND, settings, 256, 0) && soft_shadows_aim(&soft[1], separate, 2, GROUND, settings, 256, 0) &&
-          soft_shadows_aim(&soft[2], &one, 1, GROUND, settings, 256, 0), "floor: no place for soft shadows");
-    picture_t pictures[3];
-    for (int i = 0; i < 3; ++i) {
-        CHECK(renderer.render_soft_shadows(&soft[i]), "floor: not done");
-        settings.soft_shadows = &soft[i];
-        pictures[i] = i < 2 ? render({&body, &floor}, near, settings) : render({&both}, near, settings);
-    }
-    settings.soft_shadows = nullptr;
-    const picture_t without = render({&body, &floor}, near, settings);
     const auto far_off = [](const picture_t &a, const picture_t &b, const int most) {
         int count = 0;
         for (size_t p = 0; p < a.color.size(); ++p) count += color_difference(a.color[p], b.color[p]) > most;
         return count;
     };
-    CHECK(far_off(pictures[0], without, 8) > 1000, "floor: there are no soft shadows");
-    // the grid gets a bit coarser when the floor is in it, which shows where the box goes into the sphere
-    CHECK(far_off(pictures[0], pictures[1], 8) < 50, "floor: %d pixels look different when it is another mesh", far_off(pictures[0], pictures[1], 8));
-    CHECK(far_off(pictures[1], pictures[2], 4) < 10, "floor: %d pixels look different when it is a part of the model", far_off(pictures[1], pictures[2], 4));
-    double worst = 0.0;
-    for (double x = -0.9; x <= 0.9; x += 0.05)
-        for (double z = -0.9; z <= 0.9; z += 0.05)
-            for (int i = 1; i < 3; ++i) worst = std::max(worst, std::fabs(on_ground(soft[i], soft[i].ground_light, x, z) - on_ground(soft[0], soft[0].ground_light, x, z)));
-    CHECK(worst < 0.03, "floor: the shadow on the ground is up to %.4f different when there is a floor", worst);
+    const auto most_difference = [&soft](const auto &between) {
+        double worst = 0.0;
+        for (double x = -0.9; x <= 0.9; x += 0.05)
+            for (double z = -0.9; z <= 0.9; z += 0.05)
+                for (int i = 1; i < 3; ++i) worst = std::max(worst, between(soft[i], soft[0], x, z));
+        return worst;
+    };
+    picture_t before = render({&body, &floor}, near, settings);
+    for (const uint32_t bounces : {2u, 0u}) {
+        CHECK(soft_shadows_aim(&soft[0], separate, 1, GROUND, settings, 256, bounces) && soft_shadows_aim(&soft[1], separate, 2, GROUND, settings, 256, bounces) &&
+              soft_shadows_aim(&soft[2], &one, 1, GROUND, settings, 256, bounces), "floor: no place for soft shadows");
+        picture_t pictures[3];
+        for (int i = 0; i < 3; ++i) {
+            CHECK(renderer.render_soft_shadows(&soft[i]), "floor: not done");
+            settings.soft_shadows = &soft[i];
+            pictures[i] = i < 2 ? render({&body, &floor}, near, settings) : render({&both}, near, settings);
+        }
+        settings.soft_shadows = nullptr;
+        CHECK(far_off(pictures[0], before, 4) > 1000, "floor, %u bounces: there are no soft shadows, or no light from the surfaces", bounces);
+        // the grid gets a bit coarser when the floor is in it, which shows where the box goes into the sphere
+        CHECK(far_off(pictures[0], pictures[1], 8) < 50, "floor, %u bounces: %d pixels look different when it is another mesh", bounces, far_off(pictures[0], pictures[1], 8));
+        CHECK(far_off(pictures[1], pictures[2], 4) < 10, "floor, %u bounces: %d pixels look different when it is a part of the model", bounces, far_off(pictures[1], pictures[2], 4));
+        const double shadow = most_difference([](const soft_shadows_t &a, const soft_shadows_t &b, const double x, const double z) {
+            return std::fabs(on_ground(a, a.ground_light, x, z) - on_ground(b, b.ground_light, x, z));
+        });
+        CHECK(shadow < 0.03, "floor, %u bounces: the shadow on the ground is up to %.4f different when there is a floor", bounces, shadow);
+        if (bounces > 0) {
+            const double light = most_difference([](const soft_shadows_t &a, const soft_shadows_t &b, const double x, const double z) {
+                return difference(bounced_on_ground(a, x, z), bounced_on_ground(b, x, z));
+            });
+            const double most = bounced_on_ground(soft[0], 0.0, 0.0).y;
+            CHECK(most > 0.2 && light < 0.1 * most, "floor: the light from the surfaces is up to %.4f different when there is a floor, the brightest place has %.4f", light, most);
+        }
+        before = pictures[0];
+    }
 
     // a map that says 0.8 everywhere
     mesh_t mapped = floor;
@@ -737,35 +791,48 @@ void test_cutouts() {
 
 // ---- light from other surfaces ----
 
+// a square above y = 0 that glows downwards, half red and half blue
+constexpr double SQUARE_HEIGHT = 0.9, SQUARE_HALF = 0.6;
+
+void add_glowing_square(mesh_t *scene) {
+    const size_t vertices = scene->vertex_count(), triangles = scene->triangle_count();
+    add_level(scene, {0.0, SQUARE_HEIGHT, 0.0}, SQUARE_HALF, false, {0.0f, 0.0f, 0.0f});
+    // u grows along x, v along z
+    scene->uvs.assign(vertices, {0.0f, 0.0f});
+    for (size_t i = vertices; i < scene->vertex_count(); ++i) scene->uvs.push_back({scene->positions[i].x > 0.0f ? 1.0f : 0.0f, scene->positions[i].z > 0.0f ? 1.0f : 0.0f});
+    scene->textures = {plain_texture(0xFFFFFFFFu), make_texture(64, 64, [](const uint32_t x, uint32_t) { return x < 32 ? 0xFFFF0000u : 0xFF0000FFu; })};
+    scene->triangle_textures.assign(scene->triangle_count(), 0);
+    scene->surfaces.resize(2);
+    scene->surfaces[1].emissive = {3.0f, 3.0f, 2.0f};
+    scene->surfaces[1].emissive_map = 1;
+    scene->triangle_surfaces.assign(triangles, 0);
+    scene->triangle_surfaces.resize(scene->triangle_count(), 1);
+}
+
 /**
- * @brief a square that glows, half red and half blue, above a white floor in the dark
+ * @brief the light of the glowing square on a surface that faces up
+ */
+vec3d_t from_glowing_square(const vec3d_t place) {
+    constexpr double H = SQUARE_HALF, Y = SQUARE_HEIGHT;
+    const vec3d_t red[4] = {{-H, Y, -H}, {0.0, Y, -H}, {0.0, Y, H}, {-H, Y, H}}, blue[4] = {{0.0, Y, -H}, {H, Y, -H}, {H, Y, H}, {0.0, Y, H}}, up = {0.0, 1.0, 0.0};
+    return {3.0 * polygon_share(place, up, red), 0.0, 2.0 * polygon_share(place, up, blue)};
+}
+
+/**
+ * @brief the glowing square above a white floor in the dark
  */
 void test_glowing_square() {
-    constexpr double HEIGHT = 0.9, HALF = 0.6;
     mesh_t scene;
     add_level(&scene, {0.0, 0.0, 0.0}, 1.0, true, {1.0f, 1.0f, 1.0f});
-    // facing down: u grows along x, v along z
-    add_level(&scene, {0.0, HEIGHT, 0.0}, HALF, false, {0.0f, 0.0f, 0.0f});
-    scene.uvs.assign(8, {0.0f, 0.0f});
-    for (size_t i = 4; i < 8; ++i) scene.uvs[i] = {scene.positions[i].x > 0.0f ? 1.0f : 0.0f, scene.positions[i].z > 0.0f ? 1.0f : 0.0f};
-    scene.textures = {plain_texture(0xFFFFFFFFu), make_texture(64, 64, [](const uint32_t x, uint32_t) { return x < 32 ? 0xFFFF0000u : 0xFF0000FFu; })};
-    scene.triangle_textures.assign(4, 0);
-    scene.surfaces.resize(2);
-    scene.surfaces[1].emissive = {3.0f, 3.0f, 2.0f};
-    scene.surfaces[1].emissive_map = 1;
-    scene.triangle_surfaces = {0, 0, 1, 1};
-
+    add_glowing_square(&scene);
     const soft_shadows_t soft = compute(scene, -INFINITY, pbr_settings(&no_light()), 512, 1);
-    CHECK(soft.bounced.size() == soft.points.size() / SOFT_POINT_NUMBERS * SOFT_BOUNCED_NUMBERS, "glowing square: there is no light");
-    const vec3d_t red[4] = {{-HALF, HEIGHT, -HALF}, {0.0, HEIGHT, -HALF}, {0.0, HEIGHT, HALF}, {-HALF, HEIGHT, HALF}};
-    const vec3d_t blue[4] = {{0.0, HEIGHT, -HALF}, {HALF, HEIGHT, -HALF}, {HALF, HEIGHT, HALF}, {0.0, HEIGHT, HALF}};
+    CHECK(soft.bounced.size() == soft.points.size() / SOFT_POINT_NUMBERS * SOFT_BOUNCED_NUMBERS && soft.ground_bounced.empty(), "glowing square: there is no light, or some on ground that isn't there");
     vec3d_t sum = {0.0, 0.0, 0.0};
     double squares = 0.0, all = 0.0, worst = 0.0;
     int count = 0;
     for (double x = -0.9; x <= 0.9; x += 0.1) {
         for (double z = -0.9; z <= 0.9; z += 0.1) {
-            const vec3d_t place = {x, 0.0, z}, up = {0.0, 1.0, 0.0};
-            const vec3d_t expected = {3.0 * polygon_share(place, up, red), 0.0, 2.0 * polygon_share(place, up, blue)};
+            const vec3d_t place = {x, 0.0, z}, up = {0.0, 1.0, 0.0}, expected = from_glowing_square(place);
             const vec3d_t off = look_up(soft, place, up).bounced - expected;
             sum = sum + off;
             squares += dot(off, off);
@@ -774,12 +841,320 @@ void test_glowing_square() {
             ++count;
         }
     }
-    const double most = 3.0 * polygon_share({-HALF / 2, 0.0, 0.0}, {0.0, 1.0, 0.0}, red), rms = std::sqrt(squares / count);
+    const double most = from_glowing_square({-SQUARE_HALF / 2, 0.0, 0.0}).x, rms = std::sqrt(squares / count);
     CHECK(all / count > 0.4 && std::fabs(sum.x) / count < 0.02 * most && std::fabs(sum.z) / count < 0.02 * most && std::fabs(sum.y) / count < 0.001 && rms < 0.06 * most && worst < 0.15 * most,
           "glowing square: red %.4f, green %.4f and blue %.4f off on average, rms %.4f, up to %.4f, the brightest place has %.4f", sum.x / count, sum.y / count, sum.z / count, rms, worst, most);
     // behind it, and with no bounces
     CHECK(difference(look_up(soft, {0.0, 0.0, 0.0}, {0.0, -1.0, 0.0}).bounced, {0.0, 0.0, 0.0}) < 0.03, "glowing square: the floor gets light from below");
     CHECK(compute(scene, -INFINITY, pbr_settings(&no_light()), 16, 0).bounced.empty(), "glowing square: there is light without a bounce");
+}
+
+/**
+ * @brief the glowing square above the ground: what gets there, close to it and far away, and the picture of render_background()
+ */
+void test_square_above_ground() {
+    mesh_t scene;
+    add_glowing_square(&scene);
+    const soft_shadows_t soft = compute(scene, 0.0f, pbr_settings(&no_light()), 64, 1);
+    CHECK(soft.ground_bounced.size() == size_t{SOFT_GROUND_BOUNCED_SIZE} * SOFT_GROUND_BOUNCED_SIZE * 4, "square above the ground: %zu values", soft.ground_bounced.size());
+    if (soft.ground_bounced.empty()) return;
+    CHECK(compute(scene, 0.0f, pbr_settings(&no_light()), 16, 0).ground_bounced.empty(), "square above the ground: there is light without a bounce");
+
+    vec3d_t sum = {0.0, 0.0, 0.0};
+    double squares = 0.0, worst = 0.0;
+    int count = 0;
+    for (double x = -1.5; x <= 1.5; x += 0.06) {
+        for (double z = -1.5; z <= 1.5; z += 0.06) {
+            const vec3d_t off = bounced_on_ground(soft, x, z) - from_glowing_square({x, 0.0, z});
+            sum = sum + off;
+            squares += dot(off, off);
+            worst = std::max(worst, difference(off, {0.0, 0.0, 0.0}));
+            ++count;
+        }
+    }
+    const double most = from_glowing_square({-SQUARE_HALF / 2, 0.0, 0.0}).x, average = difference(sum * (1.0 / count), {0.0, 0.0, 0.0}), rms = std::sqrt(squares / count);
+    CHECK(average < 0.002 * most && rms < 0.02 * most && worst < 0.08 * most, "square above the ground: %.4f off on average, rms %.4f, up to %.4f, the brightest place has %.4f", average, rms, worst, most);
+    // on circles around it, where the values are far apart
+    for (const double far : {2.0, 3.0, 5.0, 10.0, 50.0}) {
+        double expected = 0.0, found = 0.0, off = 0.0;
+        constexpr int PLACES = 64;
+        for (int i = 0; i < PLACES; ++i) {
+            const double x = far * std::cos(2.0 * PI * i / PLACES), z = far * std::sin(2.0 * PI * i / PLACES);
+            const vec3d_t e = from_glowing_square({x, 0.0, z}), f = bounced_on_ground(soft, x, z);
+            expected += e.x / PLACES;
+            found += f.x / PLACES;
+            off += difference(e, f) / PLACES;
+        }
+        CHECK(std::fabs(found - expected) < 0.05 * expected + 0.00001 && off < 0.07 * expected + 0.00001, "square above the ground: %.7f instead of %.7f at a distance of %.0f, each place %.7f off", found, expected,
+              far, off);
+    }
+    CHECK(difference(bounced_on_ground(soft, 1e9, -1e9), {0.0, 0.0, 0.0}) < 1e-6, "square above the ground: there is light at the end of the world");
+
+    // the picture: the ground looks as much brighter as it gets more light. it is seen from below the square too
+    constexpr uint32_t W = 160, H = 120;
+    render_settings_t lit = pbr_settings(&even_light());
+    lit.lighting.count = 1;
+    lit.lighting.lights[0] = {{0.0f, 1.0f, 0.0f}, {0.2f, 0.6f, 0.0f}, {0.0f, 0.0f, 0.0f}, false};
+    const vec3d_t color = {0.2, 0.3, 0.1}, all = {0.8, 1.2, 0.6}, around = {0.6 / 0.8, 0.6 / 1.2, 1.0};
+    const hdr_image_t panorama = panorama_build([&](vec3f_t) { return to_float(color); }, 8);
+    const soft_shadows_t with_light = compute(scene, 0.0f, lit, 256, 2);
+    lit.soft_shadows = &with_light;
+    camera_t camera;
+    camera.target = {0.2f, 0.3f, 0.0f};
+    camera.distance = 1.8f;
+    camera.pitch = 0.25f;
+    camera.yaw = 0.4f;
+    ground_t ground;
+    ground.height = 0.0f;
+    renderer_t renderer(2);
+    buffers_t buf(W, H), plain(W, H);
+    buf.clear();
+    renderer.render_background(buf.fb, buf.db, &panorama, &camera, &lit, &ground);
+    const view_t view(camera, W, H);
+    int off = 0, bright = 0;
+    for (uint32_t y = 0; y < H; ++y) {
+        for (uint32_t x = 0; x < W; ++x) {
+            const vec3d_t ray = view.ray(x, y), eye = view.eye();
+            vec3d_t share = {1.0, 1.0, 1.0};
+            if (ray.y < 0.0) {
+                const vec3d_t at = eye + ray * (-eye.y / ray.y), more = bounced_on_ground(with_light, at.x, at.z);
+                const double shadow = 1.0 - on_ground(with_light, with_light.ground_light, at.x, at.z);
+                share = {1.0 - shadow * around.x + more.x / all.x, 1.0 - shadow * around.y + more.y / all.y, 1.0 - shadow * around.z + more.z / all.z};
+            }
+            bright += share.x > 1.2 || share.z > 1.2;
+            off = std::max(off, color_difference(buf.fb->buffer[y * W + x], to_argb(color * share)));
+        }
+    }
+    CHECK(off <= 1 && bright > 1000, "square above the ground: the picture is up to %d of 255 off, %d bright pixels", off, bright);
+
+    // ground at another height gets none of it, and neither does the sky, even if the camera is so close to the ground that all
+    // of it seems to be right in front of it
+    const auto same = [&](const uint32_t rows) {
+        for (buffers_t *b : {&buf, &plain}) {
+            b->clear();
+            lit.soft_shadows = b == &buf ? &with_light : nullptr;
+            renderer.render_background(b->fb, b->db, &panorama, &camera, &lit, &ground);
+        }
+        return std::equal(buf.fb->buffer, buf.fb->buffer + size_t{W} * rows, plain.fb->buffer);
+    };
+    ground.height -= 0.1f;
+    CHECK(same(H), "square above the ground: light on ground it wasn't made for");
+    ground.height = 0.0f;
+    CHECK(!same(H), "square above the ground: no light on it");
+    camera.target.y = 1e-6f;
+    camera.pitch = 0.0f;
+    CHECK(same(H / 2), "square above the ground: light in the sky");
+}
+
+/**
+ * @brief a glowing strip, about two steps of the grid wide, in a scene that is much larger: few rays from the ground meet it, but
+ *        its light has to be even there nevertheless
+ */
+void test_narrow_lamp() {
+    constexpr double HEIGHT = 0.5, HALF_LENGTH = 1.0, HALF_WIDTH = 0.04;
+    mesh_t scene;
+    add_quad(&scene, {{-HALF_LENGTH, HEIGHT, -HALF_WIDTH}, {HALF_LENGTH, HEIGHT, -HALF_WIDTH}, {HALF_LENGTH, HEIGHT, HALF_WIDTH}, {-HALF_LENGTH, HEIGHT, HALF_WIDTH}}, {0.0f, 0.0f, 0.0f});
+    for (const double side : {-1.0, 1.0}) add_level(&scene, {0.9 * side, 1.5, 0.9 * side}, 0.1, false, {0.0f, 0.0f, 0.0f});
+    scene.surfaces.resize(2);
+    scene.surfaces[0].emissive = {1.0f, 1.0f, 1.0f};
+    scene.triangle_surfaces.assign(scene.triangle_count(), 1);
+    scene.triangle_surfaces[0] = scene.triangle_surfaces[1] = 0;
+    const soft_shadows_t soft = compute(scene, 0.0f, pbr_settings(&no_light()), 16, 1);
+
+    // how much too bright a place is
+    const auto off = [&](const double x, const double z) {
+        constexpr int PIECES = 60;
+        double sum = 0.0;
+        for (int i = 0; i < PIECES; ++i) {
+            const double u = ((i + 0.5) / PIECES * 2.0 - 1.0) * HALF_LENGTH - x, r2 = u * u + z * z + HEIGHT * HEIGHT;
+            sum += HEIGHT * HEIGHT / (PI * r2 * r2);
+        }
+        return bounced_on_ground(soft, x, z).x / (sum * 4.0 * HALF_LENGTH * HALF_WIDTH / PIECES) - 1.0;
+    };
+    // it is different from what is around it, some steps away
+    double squares = 0.0, sum = 0.0;
+    int count = 0;
+    const double around = 5.0 * static_cast<double>(soft.step);
+    for (double x = -0.9; x <= 0.9; x += 0.05) {
+        for (double z = -0.6; z <= 0.6; z += 0.05) {
+            const double here = off(x, z), noise = here - 0.25 * (off(x - around, z) + off(x + around, z) + off(x, z - around) + off(x, z + around));
+            squares += noise * noise;
+            sum += here;
+            ++count;
+        }
+    }
+    const double noise = std::sqrt(squares / count);
+    // a lamp counts as the whole cells it lies in, and this one isn't much wider than one of them
+    CHECK(std::fabs(sum / count) < 0.4 && noise < 0.06, "narrow lamp: %.3f of its light is too much on average, and it varies by %.3f of it from place to place", sum / count, noise);
+}
+
+/**
+ * @brief a plate that glows a little close above the ground. most of the light between them has gone back and forth, so it takes
+ *        all of the bounces
+ */
+void test_plate_above_ground() {
+    constexpr double HEIGHT = 0.4, HALF = 1.0, SIDE = 0.1;
+    mesh_t plate;
+    add_level(&plate, {0.0, HEIGHT, 0.0}, HALF, false, {0.9f, 0.5f, 0.9f});
+    plate.surfaces.resize(1);
+    plate.surfaces[0].emissive = {0.5f, 0.5f, 0.0f};
+    // the ground gives back 0.8 of the red and the green light
+    const environment_t dim = environment_build([](const vec3f_t d) { return d.y > 0.0f ? vec3f_t{1e-4f, 1e-4f, 1e-4f} : vec3f_t{0.8e-4f, 0.8e-4f, 0.8e-4f}; }, 64);
+    const soft_shadows_t soft = compute(plate, 0.0f, pbr_settings(&dim), 64, 4);
+
+    // both of them in squares, which give each other light until it doesn't get any more
+    constexpr int ON_PLATE = 20, AROUND = 10, ON_GROUND = ON_PLATE + 2 * AROUND;
+    const auto share = [&](const int plate_x, const int plate_z, const int x, const int z) {
+        const double u = (plate_x + AROUND - x) * SIDE, v = (plate_z + AROUND - z) * SIDE, r2 = u * u + v * v + HEIGHT * HEIGHT;
+        return HEIGHT * HEIGHT * SIDE * SIDE / (PI * r2 * r2);
+    };
+    const auto for_all = [&](const auto &what) {
+        for (int a = 0; a < ON_PLATE * ON_PLATE; ++a) {
+            for (int b = 0; b < ON_GROUND * ON_GROUND; ++b) what(static_cast<size_t>(a), static_cast<size_t>(b), share(a % ON_PLATE, a / ON_PLATE, b % ON_GROUND, b / ON_GROUND));
+        }
+    };
+    const double glow = 0.5;
+    const float colors[2] = {linear(0.9f), linear(0.5f)};
+    double squares = 0.0, most = 0.0, alone = 0.0, back = 0.0;
+    int count = 0;
+    for (int c = 0; c < 2; ++c) {
+        std::vector<double> on_plate(ON_PLATE * ON_PLATE, 0.0), on_ground(ON_GROUND * ON_GROUND, 0.0);
+        for (int bounce = 0; bounce < 25; ++bounce) {
+            std::fill(on_ground.begin(), on_ground.end(), 0.0);
+            for_all([&](const size_t a, const size_t b, const double part) { on_ground[b] += (glow + static_cast<double>(colors[c]) * on_plate[a]) * part; });
+            if (bounce == 0 && c == 0) alone = *std::max_element(on_ground.begin(), on_ground.end());
+            std::fill(on_plate.begin(), on_plate.end(), 0.0);
+            for_all([&](const size_t a, const size_t b, const double part) { on_plate[a] += 0.8 * on_ground[b] * part; });
+        }
+        const auto light = [c](const vec3d_t v) { return c == 0 ? v.x : v.y; };
+        const auto middle = [](const int i, const int all) { return (i + 0.5 - 0.5 * all) * SIDE; };
+        for (int b = 0; b < ON_GROUND * ON_GROUND; ++b) {
+            const double off = light(bounced_on_ground(soft, middle(b % ON_GROUND, ON_GROUND), middle(b / ON_GROUND, ON_GROUND))) - on_ground[static_cast<size_t>(b)];
+            squares += off * off;
+            ++count;
+        }
+        most = std::max(most, *std::max_element(on_ground.begin(), on_ground.end()));
+        for (int a = 0; a < ON_PLATE * ON_PLATE; ++a) {
+            const vec3d_t place = {middle(a % ON_PLATE, ON_PLATE), HEIGHT, middle(a / ON_PLATE, ON_PLATE)};
+            back = std::max(back, std::fabs(light(look_up(soft, place, {0.0, -1.0, 0.0}).bounced) - on_plate[static_cast<size_t>(a)]));
+        }
+    }
+    const double rms = std::sqrt(squares / count);
+    CHECK(most > 1.4 * alone && rms < 0.03 * most && back < 0.06 * most,
+          "plate above the ground: rms %.4f off on the ground and up to %.4f on the plate, the brightest place on the ground has %.4f, %.4f of it from the first bounce", rms, back, most, alone);
+}
+
+/**
+ * @brief what comes back to the glowing square from the ground: as much of the light that gets there as the ground seems to give
+ *        back of the light around it
+ */
+void test_light_from_ground() {
+    mesh_t scene;
+    add_glowing_square(&scene);
+    const auto light_of = [](const vec3f_t below) {
+        return environment_build([below](const vec3f_t d) { return d.y > 0.0f ? vec3f_t{1e-4f, 1e-4f, 1e-4f} : below; }, 64);
+    };
+    // there is almost no light but that of the square. level ground gets 2 of it from around and 1 from the lamp, and seems to
+    // give back a fifth of the red light and 0.8 of the blue. more than all of it is too much
+    const environment_t dim = light_of({0.3e-4f, 0.7e-4f, 1.2e-4f}), odd = light_of({5e-4f, 1e-4f, 0.0f});
+    render_settings_t settings[2] = {pbr_settings(&dim), pbr_settings(&odd)};
+    settings[0].environment_brightness = 2.0f;
+    settings[0].lighting.count = 1;
+    settings[0].lighting.lights[0] = {{0.0f, 2.0f, 0.0f}, {1e-4f, 1e-4f, 1e-4f}, {0.0f, 0.0f, 0.0f}, false};
+    const vec3d_t gives_back[2] = {{0.2, 0.0, 0.8}, {1.0, 0.0, 0.0}};
+    soft_shadows_t soft[2];
+    for (int i = 0; i < 2; ++i) soft[i] = compute(scene, 0.0f, settings[i], 64, 1);
+
+    double worst[2] = {}, most = 0.0;
+    for (double x = -0.5; x <= 0.5; x += 0.25) {
+        for (double z = -0.5; z <= 0.5; z += 0.25) {
+            vec3d_t all = {0.0, 0.0, 0.0};
+            constexpr double SIDE = 0.1;
+            for (double u = -5.95; u < 6.0; u += SIDE) {
+                for (double v = -5.95; v < 6.0; v += SIDE) {
+                    const double r2 = (u - x) * (u - x) + (v - z) * (v - z) + SQUARE_HEIGHT * SQUARE_HEIGHT;
+                    all = all + from_glowing_square({u, 0.0, v}) * (SQUARE_HEIGHT * SQUARE_HEIGHT * SIDE * SIDE / (PI * r2 * r2));
+                }
+            }
+            most = std::max(most, all.x);
+            for (int i = 0; i < 2; ++i) worst[i] = std::max(worst[i], difference(look_up(soft[i], {x, SQUARE_HEIGHT, z}, {0.0, -1.0, 0.0}).bounced, all * gives_back[i]));
+        }
+    }
+    CHECK(most > 0.2 && worst[0] < 0.04 * most && worst[1] < 0.04 * most, "light from the ground: up to %.4f and %.4f off, the brightest place would get %.4f from white ground", worst[0], worst[1], most);
+}
+
+/**
+ * @brief how far rays can go without meeting a surface, against the distance to each of them
+ */
+void test_free_ways() {
+    using namespace render_detail;
+    soft_shadows_t soft;
+    const uint32_t size[3] = {14, 11, 9};
+    std::copy(size, size + 3, soft.size);
+    soft.work.reset(new soft_shadows_work_t);
+    const soft_cells_t cells(soft);
+    const int row = 13, column = 10, layer = 8;
+    thread_pool_t pool(3);
+    std::mt19937 rng(41);
+    for (const size_t surfaces : {0u, 1u, 4u, 30u, 300u}) {
+        std::vector<uint8_t> &marks = soft.work->marks;
+        marks.assign(cells.count, SOFT_OUTSIDE);
+        const auto number = [&](const int x, const int y, const int z) { return cells.at(static_cast<uint32_t>(x), static_cast<uint32_t>(y), static_cast<uint32_t>(z)); };
+        const auto for_cells = [&](const auto &what) {
+            for (int i = 0; i < row * column * layer; ++i) what(i % row, i / row % column, i / row / column);
+        };
+        for_cells([&](const int x, const int y, const int z) { marks[number(x, y, z)] = 0; });
+        std::vector<std::array<int, 3>> places(surfaces);
+        for (std::array<int, 3> &p : places) {
+            p = {static_cast<int>(rng() % 13), static_cast<int>(rng() % 10), static_cast<int>(rng() % 8)};
+            marks[number(p[0], p[1], p[2])] = static_cast<uint8_t>(1 + rng() % 3);
+        }
+        const std::vector<uint8_t> ways = soft_free_ways(soft, &pool);
+        int wrong = 0;
+        for_cells([&](const int x, const int y, const int z) {
+            for (int way = 0; way < 4; ++way) {
+                int expected = 254;
+                for (const std::array<int, 3> &p : places) {
+                    const int off[3] = {(way & 1 ? -1 : 1) * (p[0] - x), p[1] - y, (way & 2 ? -1 : 1) * (p[2] - z)};
+                    if (std::min({off[0], off[1], off[2]}) >= 0) expected = std::min(expected, std::max({off[0], off[1], off[2]}));
+                }
+                wrong += ways[static_cast<size_t>(way) * cells.count + number(x, y, z)] != expected;
+            }
+        });
+        CHECK(wrong == 0 && ways.size() == size_t{cells.count} * 4 + 3, "free ways between %zu surfaces: %d of %zu are wrong", surfaces, wrong, ways.size());
+    }
+}
+
+/**
+ * @brief a wall that glows and stands on the ground: right next to it half of what the ground sees is the wall
+ */
+void test_wall_on_ground() {
+    constexpr double GLOW = 2.0, THICK = 0.13, LONG = 0.8, HIGH = 0.4;
+    mesh_t wall;
+    add_box(&wall, {-THICK, 0.0, -LONG}, {THICK, HIGH, LONG}, false, {0.0f, 0.0f, 0.0f});
+    wall.closed = true;
+    wall.surfaces.resize(1);
+    wall.surfaces[0].emissive = {static_cast<float>(GLOW), static_cast<float>(GLOW), static_cast<float>(GLOW)};
+    const soft_shadows_t soft = compute(wall, 0.0f, pbr_settings(&no_light()), 64, 1);
+    std::mt19937 rng(23);
+    std::uniform_real_distribution<double> uniform(0.0, 1.0);
+    constexpr int PLACES = 2000;
+    double squares = 0.0, worst = 0.0, most = 0.0;
+    for (int i = 0; i < PLACES; ++i) {
+        // more places close to the wall, but none where it ends: the light changes there from one step of the grid to the next
+        const double u = uniform(rng), away = 0.001 + 0.8 * u * u, along = (LONG - 0.1) * (2.0 * uniform(rng) - 1.0);
+        const vec3d_t place = i % 2 ? vec3d_t{THICK + away, 0.0, along} : vec3d_t{-THICK - away, 0.0, along};
+        double expected = 0.0;
+        for (size_t v = 0; v < wall.vertex_count(); v += 4) {
+            const vec3d_t corners[4] = {to_double(wall.positions[v]), to_double(wall.positions[v + 1]), to_double(wall.positions[v + 2]), to_double(wall.positions[v + 3])};
+            if (dot(place - corners[0], to_double(wall.normals[v])) > 1e-6) expected += GLOW * polygon_share(place, {0.0, 1.0, 0.0}, corners);
+        }
+        const double off = bounced_on_ground(soft, place.x, place.z).y - expected;
+        squares += off * off;
+        worst = std::max(worst, std::fabs(off));
+        most = std::max(most, expected);
+    }
+    CHECK(most > 0.99 && std::sqrt(squares / PLACES) < 0.03 && worst < 0.12, "wall on the ground: rms %.4f, up to %.4f off, the brightest place has %.4f", std::sqrt(squares / PLACES), worst, most);
 }
 
 /**
@@ -998,12 +1373,12 @@ void test_same_bits() {
         if (!expected.ready) {
             expected = std::move(soft);
             const auto any = [](const auto &v, const auto nothing) { return std::any_of(v.begin(), v.end(), [&](const auto n) { return n != nothing; }); };
-            CHECK(any(expected.points, 1.0f) && any(expected.bounced, 0.0f) && any(expected.ground_light, uint16_t{65535}), "same bits: something is missing");
+            CHECK(any(expected.points, 1.0f) && any(expected.bounced, 0.0f) && any(expected.ground_light, uint16_t{65535}) && any(expected.ground_bounced, 0.0f), "same bits: something is missing");
             continue;
         }
-        CHECK(soft.points == expected.points && soft.bounced == expected.bounced && soft.ground_light == expected.ground_light,
-              "same bits: %u threads, %u at a time: points %d, bounced %d, ground %d", run.threads, run.most, soft.points == expected.points, soft.bounced == expected.bounced,
-              soft.ground_light == expected.ground_light);
+        CHECK(soft.points == expected.points && soft.bounced == expected.bounced && soft.ground_light == expected.ground_light && soft.ground_bounced == expected.ground_bounced,
+              "same bits: %u threads, %u at a time: points %d, bounced %d, ground %d and %d", run.threads, run.most, soft.points == expected.points, soft.bounced == expected.bounced,
+              soft.ground_light == expected.ground_light, soft.ground_bounced == expected.ground_bounced);
         // there is nothing left to do
         CHECK(renderer.render_soft_shadows(&soft) && soft.ready && soft.points == expected.points, "same bits: finished soft shadows change");
     }
@@ -1020,6 +1395,9 @@ void test_broken_input() {
         const placed_mesh_t placed = {&mesh, matrix};
         const bool aimed = soft_shadows_aim(&soft, &placed, 1, ground, settings, directions, bounces);
         CHECK(renderer.render_soft_shadows(&soft) && soft.ready == aimed, "broken soft shadows: aimed %d, ready %d", aimed, soft.ready);
+        const auto all_numbers = [](const std::vector<float> &v) { return std::all_of(v.begin(), v.end(), [](const float n) { return std::isfinite(n); }); };
+        CHECK(all_numbers(soft.points) && all_numbers(soft.bounced) && all_numbers(soft.ground_bounced), "broken soft shadows: something isn't a number");
+        CHECK(std::all_of(soft.ground_bounced.begin(), soft.ground_bounced.end(), [](const float light) { return light >= 0.0f; }), "broken soft shadows: less light than none");
         render_settings_t with = settings;
         with.soft_shadows = &soft;
         buffers_t buf(40, 30);
@@ -1120,6 +1498,12 @@ void run_soft_shadow_tests() {
 
 void run_bounced_light_tests() {
     test_glowing_square();
+    test_square_above_ground();
+    test_light_from_ground();
+    test_narrow_lamp();
+    test_plate_above_ground();
+    test_free_ways();
+    test_wall_on_ground();
     test_lit_edge();
     test_sunlight();
     test_glowing_room(true);

@@ -24,6 +24,9 @@ constexpr float PI = 3.14159265f;
 constexpr size_t RAYS = 64;
 constexpr uint32_t SET_SIDE = 3;
 constexpr size_t SETS = size_t{SET_SIDE} * SET_SIDE * SET_SIDE;
+// the places on the ground lie in a plane. those around the grid send out half as many, they see less of what is on it
+constexpr size_t GROUND_RAYS = 64, GROUND_SETS = size_t{SET_SIDE} * SET_SIDE;
+constexpr size_t GROUND_SIZE = SOFT_GROUND_BOUNCED_SIZE, GROUND_PLACES = GROUND_SIZE * GROUND_SIZE;
 
 // the surfaces in a cell count as a piece of a plane. it goes this far beyond the cell, in steps of the grid, so that there are
 // no gaps to the next ones
@@ -42,6 +45,17 @@ constexpr uint32_t AVERAGES = 2;
 // neighbors count until they are so many times as far away as the things that the place sees: close to those the light is
 // another one a step further, far from them it isn't
 constexpr float REACH = 2.0f;
+
+// what is closer to the ground than this, in steps, lies on it: it doesn't see that
+constexpr float ON_GROUND = 0.1f;
+// a place on the ground counts less for its neighbors when more of its rays end in the dark behind a surface, and hardly at
+// all from this share of them on: then it lies in something, but its neighbors don't have to
+constexpr float MOST_BACKS = 0.25f;
+constexpr float HARDLY = 1e-3f;
+// the places on the ground take the average of those next to them, then of those 2 steps away. those count until they are half as
+// far away as the things that the place sees, so it doesn't get smoother right below them
+constexpr size_t GROUND_STRIDE = 2;
+constexpr float GROUND_REACH = 0.5f;
 
 // brighter surfaces count as this bright, so that no sum of them gets too big for a float
 constexpr float BRIGHTEST = 1e12f;
@@ -243,6 +257,21 @@ size_t set_of(const point_t p) {
     return p.x % SET_SIDE + (p.y % SET_SIDE) * SET_SIDE + (p.z % SET_SIDE) * SET_SIDE * SET_SIDE;
 }
 
+/**
+ * @param angle from -PI to PI
+ */
+__always_inline void sine_and_cosine(const __m256 angle, __m256 *sine, __m256 *cosine) {
+    // the series of half the angle get by with a few numbers
+    const __m256 half = _mm256_mul_ps(angle, _mm256_set1_ps(0.5f)), h2 = _mm256_mul_ps(half, half), one = _mm256_set1_ps(1.0f);
+    __m256 s = _mm256_set1_ps(1.0f / 362880.0f), c = _mm256_set1_ps(-1.0f / 3628800.0f);
+    for (const float n : {-1.0f / 5040.0f, 1.0f / 120.0f, -1.0f / 6.0f, 1.0f}) s = _mm256_fmadd_ps(s, h2, _mm256_set1_ps(n));
+    for (const float n : {1.0f / 40320.0f, -1.0f / 720.0f, 1.0f / 24.0f, -0.5f, 1.0f}) c = _mm256_fmadd_ps(c, h2, _mm256_set1_ps(n));
+    s = _mm256_mul_ps(s, half);
+    const __m256 twice = _mm256_add_ps(s, s);
+    *sine = _mm256_mul_ps(twice, c);
+    *cosine = _mm256_fnmadd_ps(twice, s, one);
+}
+
 float sum_of(const __m256 v) {
     const __m128 four = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
     const __m128 two = _mm_add_ps(four, _mm_movehl_ps(four, four));
@@ -265,12 +294,48 @@ __always_inline void ray_cosines(const float *rays, const vec3f_t normal, const 
     cosines[4] = _mm256_max_ps(_mm256_sub_ps(middle, second), zero);
 }
 
-// what a ray can hit besides a side, these come after the last one
+// what a ray can hit besides a side, these come after the last one. after them come the places on the ground
 enum other_hit_t : uint32_t {
-    HIT_NOTHING, // or the back of a closed mesh: then the place lies in it
-    HIT_GROUND,
+    HIT_NOTHING,
+    HIT_BACK,   // of a closed mesh: then the place lies in it
+    HIT_GROUND, // until it is known where
     OTHER_HITS,
 };
+
+/**
+ * @brief finds out which of the sides in a cell a ray meets first
+ * @param first, count the sides
+ * @param from where the ray starts, in points of the grid from the first one
+ * @param enter, leave how far away a side can be
+ * @param closest, hit how far away it is, and its number or that of HIT_BACK. nothing happens to them when there is none
+ */
+__always_inline void meet_sides(const soft_shadows_work_t &work, const uint32_t first, const uint32_t count, const vec3f_t from, const vec3f_t d, const float enter, const float leave,
+                                float *closest, uint32_t *hit) {
+    const auto dot = [](const __m128 *v, const vec3f_t w) {
+        return _mm_fmadd_ps(v[0], _mm_set1_ps(w.x), _mm_fmadd_ps(v[1], _mm_set1_ps(w.y), _mm_mul_ps(v[2], _mm_set1_ps(w.z))));
+    };
+    for (uint32_t i = 0; i < count; i += 4) {
+        // the normals and distances of 4 planes, from one after the other to all x, all y ...
+        const auto plane = [&](const size_t k) { return _mm_loadu_ps(&work.planes[(first + i + k) * 4]); };
+        __m128 v[4] = {plane(0), plane(1), plane(2), plane(3)};
+        _MM_TRANSPOSE4_PS(v[0], v[1], v[2], v[3]);
+        const __m128 towards = dot(v, d);
+        const __m128 far = _mm_div_ps(_mm_sub_ps(v[3], dot(v, from)), towards);
+        const __m128 is_back = _mm_cmpgt_ps(towards, _mm_setzero_ps());
+        const __m128 least = _mm_max_ps(_mm_set1_ps(enter), _mm_and_ps(is_back, _mm_set1_ps(BACK)));
+        int inside = _mm_movemask_ps(_mm_and_ps(_mm_cmpge_ps(far, least), _mm_cmple_ps(far, _mm_set1_ps(leave)))) & ((1 << std::min(count - i, 4u)) - 1);
+        if (inside == 0) continue;
+        const int backs = _mm_movemask_ps(is_back);
+        alignas(16) float distances[4];
+        _mm_store_ps(distances, _mm_add_ps(far, _mm_and_ps(is_back, _mm_set1_ps(SAME))));
+        for (; inside != 0; inside &= inside - 1) {
+            const auto lane = static_cast<uint32_t>(__builtin_ctz(static_cast<unsigned>(inside)));
+            if (!(distances[lane] < *closest)) continue;
+            *closest = distances[lane];
+            *hit = (backs >> lane) & 1 ? static_cast<uint32_t>(work.sides.size()) + HIT_BACK : first + i + lane;
+        }
+    }
+}
 
 /**
  * @brief sends out the rays of some places
@@ -297,9 +362,6 @@ void send_rays(soft_shadows_t *soft, const size_t first_place, const size_t last
         senders[set_of(at)].push_back({cells.at(at.x, at.y, at.z), {static_cast<float>(at.x), static_cast<float>(at.y), static_cast<float>(at.z)}, soft_normal(work, p), p, 0.0f, 0.0f});
     }
 
-    const auto dot = [](const __m128 *v, const vec3f_t w) {
-        return _mm_fmadd_ps(v[0], _mm_set1_ps(w.x), _mm_fmadd_ps(v[1], _mm_set1_ps(w.y), _mm_mul_ps(v[2], _mm_set1_ps(w.z))));
-    };
     for (size_t set = 0; set < SETS; ++set) {
         // one ray after the other from all places, they go through cells next to each other
         for (size_t r = 0; r < RAYS; ++r) {
@@ -317,28 +379,7 @@ void send_rays(soft_shadows_t *soft, const size_t first_place, const size_t last
                     const uint32_t count = marks[ray.cells[s]];
                     if (count == SOFT_OUTSIDE) break;
                     const uint32_t first = work.cells[from.cell + static_cast<uint32_t>(ray.cells[s])];
-                    const __m128 enter = _mm_set1_ps(ray.enter[s] - SLACK), leave = _mm_set1_ps(ray.enter[s + 1] + SLACK);
-                    for (uint32_t i = 0; i < count; i += 4) {
-                        // the normals and distances of 4 planes, from one after the other to all x, all y ...
-                        const auto plane = [&](const size_t k) { return _mm_loadu_ps(&work.planes[(first + i + k) * 4]); };
-                        __m128 v[4] = {plane(0), plane(1), plane(2), plane(3)};
-                        _MM_TRANSPOSE4_PS(v[0], v[1], v[2], v[3]);
-                        const __m128 towards = dot(v, d);
-                        const __m128 far = _mm_div_ps(_mm_sub_ps(v[3], dot(v, from.place)), towards);
-                        const __m128 is_back = _mm_cmpgt_ps(towards, _mm_setzero_ps());
-                        const __m128 least = _mm_max_ps(enter, _mm_and_ps(is_back, _mm_set1_ps(BACK)));
-                        int inside = _mm_movemask_ps(_mm_and_ps(_mm_cmpge_ps(far, least), _mm_cmple_ps(far, leave))) & ((1 << std::min(count - i, 4u)) - 1);
-                        if (inside == 0) continue;
-                        const int backs = _mm_movemask_ps(is_back);
-                        alignas(16) float distances[4];
-                        _mm_store_ps(distances, _mm_add_ps(far, _mm_and_ps(is_back, _mm_set1_ps(SAME))));
-                        for (; inside != 0; inside &= inside - 1) {
-                            const auto lane = static_cast<uint32_t>(__builtin_ctz(static_cast<unsigned>(inside)));
-                            if (!(distances[lane] < closest)) continue;
-                            closest = distances[lane];
-                            hit = (backs >> lane) & 1 ? sides + HIT_NOTHING : first + i + lane;
-                        }
-                    }
+                    meet_sides(work, first, count, from.place, d, std::max(ray.enter[s] - SLACK, 0.0f), ray.enter[s + 1] + SLACK, &closest, &hit);
                 }
                 if (has_ground && d.y < -1e-3f) {
                     const float down = std::max(from.place.y - ground, 0.0f) / -d.y;
@@ -357,7 +398,7 @@ void send_rays(soft_shadows_t *soft, const size_t first_place, const size_t last
         const float *directions = &work.ray_directions[set * RAYS * 3];
         for (const sender_t &from : senders[set]) {
             const soft_along_t along = soft_along(from.normal);
-            const uint32_t *hits = &work.hits[from.number * RAYS];
+            uint32_t *hits = &work.hits[from.number * RAYS];
             __m256 sums[SOFT_NORMALS];
             std::fill(std::begin(sums), std::end(sums), _mm256_setzero_ps());
             for (size_t r = 0; r < RAYS; r += 8) {
@@ -369,8 +410,13 @@ void send_rays(soft_shadows_t *soft, const size_t first_place, const size_t last
                     const auto axis = [&](const size_t a) { return _mm256_and_ps(_mm256_loadu_ps(directions + a * RAYS + r), there); };
                     const __m256 down = _mm256_max_ps(_mm256_sub_ps(_mm256_setzero_ps(), axis(1)), _mm256_set1_ps(1e-3f));
                     const __m256 far = _mm256_div_ps(_mm256_set1_ps(std::max(from.place.y - ground, 0.0f)), down);
-                    const __m256 given = soft_shadows_on_ground(lookup, lookup.ground, _mm256_fmadd_ps(axis(0), far, _mm256_set1_ps(from.place.x)), _mm256_fmadd_ps(axis(2), far, _mm256_set1_ps(from.place.z)));
+                    const __m256 x = _mm256_fmadd_ps(axis(0), far, _mm256_set1_ps(from.place.x)), z = _mm256_fmadd_ps(axis(2), far, _mm256_set1_ps(from.place.z));
+                    const __m256 given = soft_shadows_on_ground(lookup, lookup.ground, x, z);
                     count = _mm256_blendv_ps(count, _mm256_sub_ps(_mm256_set1_ps(1.0f), given), there);
+                    // and what it gives back besides comes from the closest of its places
+                    const auto closest = [](const __m256 v) { return _mm256_cvtps_epi32(v); };
+                    const __m256i place = _mm256_add_epi32(_mm256_mullo_epi32(closest(soft_spread_at(lookup.spread[1], z)), _mm256_set1_epi32(static_cast<int>(GROUND_SIZE))), closest(soft_spread_at(lookup.spread[0], x)));
+                    _mm256_maskstore_epi32(reinterpret_cast<int *>(hits + r), _mm256_castps_si256(there), _mm256_add_epi32(place, _mm256_set1_epi32(static_cast<int>(sides + OTHER_HITS))));
                 }
                 __m256 cosines[SOFT_NORMALS];
                 ray_cosines(directions + r, from.normal, along, cosines);
@@ -383,17 +429,296 @@ void send_rays(soft_shadows_t *soft, const size_t first_place, const size_t last
 }
 
 /**
- * @brief numbers for the 5 normals of a place: red, green and blue light, and how much of what is around them gives it
+ * @brief where the rays from a place on the ground go. a set has x of all its rays, from side to side of what the place looks at,
+ *        and then y, from the top of it to its bottom, both from 0 to 1. they are spread evenly, and so are those of all sets
+ *        together: the area of discs comes out half as much off as with other steps from set to set
+ * @param count how many rays a set has
  */
-struct seen_t {
-    alignas(16) float numbers[SOFT_NORMALS][4];
+std::vector<float> make_ground_rays(const size_t count) {
+    std::vector<float> out(GROUND_SETS * count * 2);
+    for (size_t set = 0; set < GROUND_SETS; ++set) {
+        for (size_t i = 0; i < count; ++i) {
+            const double x = 0.4142135624 * static_cast<double>(i) + 0.2708 * static_cast<double>(set);
+            const double y = (static_cast<double>(i) + (static_cast<double>(set) + 0.5) / static_cast<double>(GROUND_SETS)) / static_cast<double>(count);
+            out[set * count * 2 + i] = static_cast<float>(x - std::floor(x));
+            out[set * count * 2 + count + i] = static_cast<float>(y);
+        }
+    }
+    return out;
+}
+
+/**
+ * @brief the part of the half sphere above a place on the ground in which it sees a box
+ */
+struct ground_view_t {
+    float middle, turns; // where its middle is, and how far it goes around the y axis, 2 * PI is all around
+    // the same from top to bottom, as the squared distance to that axis: 0 is straight up, 1 is the horizon. everything counts
+    // as much as it covers of the disc that the half sphere is from above
+    float area, areas;
+
+    ground_view_t(const vec3f_t from, const vec3f_t low, const vec3f_t high) : middle(0.0f), turns(0.0f), area(0.0f), areas(0.0f) {
+        const float x[2] = {low.x - from.x, high.x - from.x}, z[2] = {low.z - from.z, high.z - from.z};
+        const float top = high.y - from.y, bottom = std::max(low.y - from.y, 0.0f);
+        if (!(top > 0.0f) || !std::isfinite(x[0]) || !std::isfinite(z[0])) return;
+        const float near_x = std::max({x[0], -x[1], 0.0f}), near_z = std::max({z[0], -z[1], 0.0f}), near = near_x * near_x + near_z * near_z;
+        const float far_x = std::max(-x[0], x[1]), far_z = std::max(-z[0], z[1]), far = far_x * far_x + far_z * far_z;
+        area = near / (near + top * top);
+        areas = (bottom > 0.0f ? far / (far + bottom * bottom) : 1.0f) - area;
+        if (near == 0.0f) {
+            turns = 2.0f * PI;
+            return;
+        }
+        // from outside it is less than half of the way around, and the middle of the box is in it
+        const float middle_x = x[0] + x[1], middle_z = z[0] + z[1];
+        float first = 0.0f, last = 0.0f;
+        for (int corner = 0; corner < 4; ++corner) {
+            const float corner_x = x[corner & 1], corner_z = z[corner >> 1];
+            const float angle = std::atan2(middle_x * corner_z - middle_z * corner_x, middle_x * corner_x + middle_z * corner_z);
+            first = std::min(first, angle);
+            last = std::max(last, angle);
+        }
+        middle = std::atan2(middle_z, middle_x) + 0.5f * (first + last);
+        turns = last - first;
+    }
+
+    /**
+     * @brief how much of the light on the ground comes from there when everything is equally bright
+     */
+    float share() const { return turns * areas * (0.5f / PI); }
 };
 
 /**
- * @brief the same for all normals: start and slope of each of the 4, see soft_fit()
+ * @brief finds out what 8 rays from a place on the ground hit. they jump over the cells in which there is nothing
+ * @param from anywhere, in points of the grid from the first one
+ * @param d their directions: x, y and z
+ * @param hits for each of them the number of a side, or that of HIT_BACK or HIT_NOTHING
+ * @param distances how far away that is, INFINITY for nothing
+ */
+void look_up(const soft_shadows_t &soft, const soft_cells_t &cells, const vec3f_t from, const __m256 (&d)[3], uint32_t *hits, float *distances) {
+    const soft_shadows_work_t &work = *soft.work;
+    const uint32_t nothing = static_cast<uint32_t>(work.sides.size()) + HIT_NOTHING;
+    const __m256 sign = _mm256_set1_ps(-0.0f), zero = _mm256_setzero_ps(), one = _mm256_set1_ps(1.0f);
+    const float start[3] = {from.x, from.y, from.z};
+    const uint32_t cell_steps[3] = {1, cells.row, cells.layer};
+    __m256 per[3], sizes[3]; // how far a ray goes from one point of the grid to the next one along an axis, below 0 when it goes back
+    __m256i steps[3];        // to the next cell along the axis
+    __m256 enter = zero, leave = _mm256_set1_ps(INFINITY); // the box
+    for (size_t a = 0; a < 3; ++a) {
+        sizes[a] = _mm256_div_ps(one, _mm256_max_ps(_mm256_andnot_ps(sign, d[a]), _mm256_set1_ps(1e-6f)));
+        per[a] = _mm256_or_ps(sizes[a], _mm256_and_ps(sign, d[a]));
+        const __m256i back = _mm256_srai_epi32(_mm256_castps_si256(d[a]), 31);
+        steps[a] = _mm256_sub_epi32(_mm256_xor_si256(_mm256_set1_epi32(static_cast<int>(cell_steps[a])), back), back);
+        const __m256 first = _mm256_mul_ps(_mm256_set1_ps(-start[a]), per[a]), last = _mm256_mul_ps(_mm256_set1_ps(static_cast<float>(soft.size[a] - 1) - start[a]), per[a]);
+        enter = _mm256_max_ps(enter, _mm256_min_ps(first, last));
+        leave = _mm256_min_ps(leave, _mm256_max_ps(first, last));
+    }
+    const __m256 step = _mm256_min_ps(_mm256_min_ps(sizes[0], sizes[1]), sizes[2]); // to another cell along any of them
+    const auto count_when = [&](const __m256 v, const uint32_t count) { return _mm256_and_si256(_mm256_srai_epi32(_mm256_castps_si256(v), 31), _mm256_set1_epi32(static_cast<int>(count))); };
+    const __m256i way = _mm256_add_epi32(count_when(d[0], cells.count), count_when(d[2], 2 * cells.count)); // see soft_free_ways()
+
+    __m256i cell = _mm256_setzero_si256();
+    __m256 next[3] = {zero, zero, zero}; // how far away the next cell along an axis begins
+    const auto go_to = [&](const __m256 far, const __m256 lanes) {
+        __m256 number = _mm256_set1_ps(static_cast<float>(cells.at(0, 0, 0)));
+        for (size_t a = 0; a < 3; ++a) {
+            const __m256 place = _mm256_fmadd_ps(d[a], far, _mm256_set1_ps(start[a]));
+            const __m256 at = _mm256_floor_ps(_mm256_min_ps(_mm256_max_ps(place, zero), _mm256_set1_ps(static_cast<float>(soft.size[a] - 2))));
+            number = _mm256_fmadd_ps(at, _mm256_set1_ps(static_cast<float>(cell_steps[a])), number);
+            const __m256 ends = _mm256_blendv_ps(_mm256_add_ps(at, one), at, d[a]);
+            next[a] = _mm256_blendv_ps(next[a], _mm256_mul_ps(_mm256_sub_ps(ends, _mm256_set1_ps(start[a])), per[a]), lanes);
+        }
+        cell = _mm256_blendv_epi8(cell, _mm256_cvttps_epi32(number), _mm256_castps_si256(lanes));
+        enter = _mm256_blendv_ps(enter, far, lanes);
+    };
+    go_to(enter, _mm256_castsi256_ps(_mm256_set1_epi32(-1)));
+
+    alignas(32) float directions[3][8];
+    for (size_t a = 0; a < 3; ++a) _mm256_store_ps(directions[a], d[a]);
+    std::fill(hits, hits + 8, nothing);
+    std::fill(distances, distances + 8, INFINITY);
+    __m256 on_way = _mm256_cmp_ps(enter, leave, _CMP_LT_OQ);
+    while (_mm256_movemask_ps(on_way) != 0) {
+        const __m256i free = _mm256_and_si256(simd::load8<1>(work.free_ways.data(), _mm256_add_epi32(cell, way)), _mm256_set1_epi32(0xFF));
+        // where the cell ends, and along which axis
+        const __m256 second = _mm256_cmp_ps(next[1], next[0], _CMP_LT_OQ), two = _mm256_min_ps(next[1], next[0]);
+        const __m256 third = _mm256_cmp_ps(next[2], two, _CMP_LT_OQ), end = _mm256_min_ps(next[2], two);
+        const __m256 axes[3] = {_mm256_andnot_ps(_mm256_or_ps(second, third), on_way), _mm256_andnot_ps(third, _mm256_and_ps(second, on_way)), _mm256_and_ps(third, on_way)};
+
+        int surfaces = _mm256_movemask_ps(_mm256_and_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(free, _mm256_setzero_si256())), on_way));
+        if (surfaces != 0) {
+            alignas(32) uint32_t numbers[8];
+            alignas(32) float enters[8], ends[8];
+            _mm256_store_si256(reinterpret_cast<__m256i *>(numbers), cell);
+            _mm256_store_ps(enters, enter);
+            _mm256_store_ps(ends, end);
+            alignas(32) int32_t goes_on[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+            for (; surfaces != 0; surfaces &= surfaces - 1) {
+                const auto lane = static_cast<size_t>(__builtin_ctz(static_cast<unsigned>(surfaces)));
+                meet_sides(work, work.cells[numbers[lane]], work.marks[numbers[lane]], from, {directions[0][lane], directions[1][lane], directions[2][lane]}, std::max(enters[lane] - SLACK, ON_GROUND),
+                           ends[lane] + SLACK, &distances[lane], &hits[lane]);
+                if (hits[lane] != nothing) goes_on[lane] = 0;
+            }
+            on_way = _mm256_and_ps(on_way, _mm256_load_ps(reinterpret_cast<const float *>(goes_on)));
+        }
+
+        const __m256 jumps = _mm256_and_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(free, _mm256_set1_epi32(2))), on_way);
+        const __m256 to = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(free, _mm256_set1_epi32(1))), step, enter);
+        for (size_t a = 0; a < 3; ++a) {
+            next[a] = _mm256_add_ps(next[a], _mm256_and_ps(axes[a], sizes[a]));
+            cell = _mm256_add_epi32(cell, _mm256_and_si256(_mm256_castps_si256(axes[a]), steps[a]));
+        }
+        enter = _mm256_blendv_ps(enter, end, on_way);
+        if (_mm256_movemask_ps(jumps) != 0) go_to(to, jumps);
+        on_way = _mm256_and_ps(on_way, _mm256_cmp_ps(enter, leave, _CMP_LT_OQ));
+    }
+}
+
+/**
+ * @brief where the place with a number lies along an axis, in points of the grid from the first one: the way back from
+ *        soft_spread_at()
+ */
+float ground_place(const soft_spread_t &spread, const size_t number) {
+    const float off = static_cast<float>(number) - 0.5f * static_cast<float>(GROUND_SIZE - 1), far = std::max(std::fabs(off) - spread.near, 0.0f);
+    return spread.middle + std::copysign(std::min(std::fabs(off), spread.near) + far * spread.room / (spread.room - far), off);
+}
+
+/**
+ * @brief sends out the rays of some places on the ground
+ */
+void send_ground_rays(soft_shadows_t *soft, const size_t first_place, const size_t last_place) {
+    soft_shadows_work_t &work = *soft->work;
+    const soft_cells_t cells(*soft);
+    const auto sides = static_cast<uint32_t>(work.sides.size()), nothing = sides + HIT_NOTHING;
+    const soft_lookup_t lookup = soft_lookup(*soft, 0.0f);
+    const vec3f_t middle = scaled(vec3f_sub(work.center, soft->low), 1.0f / soft->step), half = scaled(work.half, 1.0f / soft->step);
+    for (size_t place = first_place; place < last_place; ++place) {
+        const size_t x = place % GROUND_SIZE, z = place / GROUND_SIZE;
+        const vec3f_t from = {ground_place(lookup.spread[0], x), lookup.height, ground_place(lookup.spread[1], z)};
+        const ground_view_t view(from, vec3f_sub(middle, half), vec3f_add(middle, half));
+        const auto near = [](const soft_spread_t &spread, const float v) { return std::fabs(v - spread.middle) < spread.near; };
+        const bool around = !(near(lookup.spread[0], from.x) && near(lookup.spread[1], from.z));
+        const size_t count = around ? GROUND_RAYS / 2 : GROUND_RAYS;
+        const float *rays = &work.ground_rays[around][(z % SET_SIDE * SET_SIDE + x % SET_SIDE) * count * 2];
+        uint32_t *hits = &work.ground_hits[place * GROUND_RAYS];
+        size_t kept = 0;
+        float found = 0.0f, counts = 0.0f, nearness = 0.0f; // how many rays hit something, how much of that is known, and the sum of 1 / distance
+        if (view.share() > 0.0f) {
+            const __m256 turns = _mm256_set1_ps(view.turns), middle_cos = _mm256_set1_ps(std::cos(view.middle)), middle_sin = _mm256_set1_ps(std::sin(view.middle));
+            for (size_t r = 0; r < count; r += 8) {
+                __m256 sine, cosine;
+                sine_and_cosine(_mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(rays + r), _mm256_set1_ps(0.5f)), turns), &sine, &cosine);
+                const __m256 one = _mm256_set1_ps(1.0f), a = _mm256_min_ps(_mm256_fmadd_ps(_mm256_loadu_ps(rays + count + r), _mm256_set1_ps(view.areas), _mm256_set1_ps(view.area)), one);
+                const __m256 level = _mm256_sqrt_ps(a);
+                const __m256 d[3] = {_mm256_mul_ps(level, _mm256_fmsub_ps(middle_cos, cosine, _mm256_mul_ps(middle_sin, sine))), _mm256_sqrt_ps(_mm256_sub_ps(one, a)),
+                                     _mm256_mul_ps(level, _mm256_fmadd_ps(middle_sin, cosine, _mm256_mul_ps(middle_cos, sine)))};
+                uint32_t met[8];
+                float distances[8];
+                look_up(*soft, cells, from, d, met, distances);
+                for (size_t i = 0; i < 8; ++i) {
+                    found += met[i] == nothing ? 0.0f : 1.0f;
+                    counts += work.counts[met[i]];
+                    nearness += 1.0f / std::max(distances[i], 0.5f);
+                    hits[kept] = met[i];
+                    kept += met[i] < sides;
+                }
+            }
+        }
+        if (kept < GROUND_RAYS) hits[kept] = nothing;
+        // the light of what they hit stands for that of the backs too
+        const auto all = static_cast<float>(count);
+        const bool known = counts > 0.0f || found < all;
+        float *weights = &work.ground_weights[place * 4];
+        weights[0] = counts > 0.0f ? view.share() * found / (counts * all) : 0.0f;
+        weights[1] = known ? std::max(1.0f - (found - counts) / (MOST_BACKS * all), HARDLY) : 0.0f;
+        weights[2] = nearness;
+        weights[3] = found;
+    }
+}
+
+/**
+ * @brief the light that the ground gets from the sides
+ * @param given what they give back, 4 numbers for each
+ * @return like soft_shadows_t::ground_bounced
+ */
+std::vector<float> light_on_ground(const soft_shadows_t &soft, const std::vector<float> &given, thread_pool_t *pool) {
+    const soft_shadows_work_t &work = *soft.work;
+    const uint32_t nothing = static_cast<uint32_t>(work.sides.size()) + HIT_NOTHING;
+    const soft_lookup_t lookup = soft_lookup(soft, 0.0f);
+    const vec3f_t middle = scaled(vec3f_sub(work.center, soft.low), 1.0f / soft.step);
+    const float size2 = vec3f_dot(work.half, work.half) / (soft.step * soft.step);
+    std::array<float, GROUND_SIZE> places[2];
+    for (size_t i = 0; i < GROUND_SIZE; ++i) places[0][i] = ground_place(lookup.spread[0], i), places[1][i] = ground_place(lookup.spread[1], i);
+    // the light gets weaker with the 4th power of the distance from the meshes. where the places are far apart, an average of it
+    // would be too much, so the averages are those of what it would be without that
+    const auto falloff = [&](const size_t x, const size_t z) {
+        const float off_x = places[0][x] - middle.x, off_z = places[1][z] - middle.z, distance2 = 1.0f + (off_x * off_x + off_z * off_z) / size2;
+        return distance2 * distance2;
+    };
+
+    // the last of the 4 numbers is how much the others count. infinitely far away, at the border, there is no light, and it
+    // doesn't count
+    std::vector<float> seen(GROUND_PLACES * 4), smooth(GROUND_PLACES * 4), nearness(GROUND_PLACES), out(GROUND_PLACES * 4);
+    const auto for_places = [&](const auto &what) {
+        pool->parallel_for(GROUND_SIZE - 2, [&](const size_t row, unsigned) {
+            for (size_t x = 1; x + 1 < GROUND_SIZE; ++x) what(x, row + 1);
+        });
+    };
+    for_places([&](const size_t x, const size_t z) {
+        const size_t place = z * GROUND_SIZE + x;
+        const uint32_t *hits = &work.ground_hits[place * GROUND_RAYS];
+        __m128 sum = _mm_setzero_ps();
+        for (size_t r = 0; r < GROUND_RAYS && hits[r] != nothing; ++r) sum = _mm_add_ps(sum, _mm_loadu_ps(&given[size_t{hits[r]} * 4]));
+        const float *weights = &work.ground_weights[place * 4];
+        _mm_storeu_ps(&seen[place * 4], _mm_mul_ps(sum, _mm_set1_ps(weights[0] * weights[1] * falloff(x, z))));
+        seen[place * 4 + 3] = weights[1];
+    });
+    // the rays of 3 x 3 places next to each other all go in other directions
+    for_places([&](const size_t x, const size_t z) {
+        __m128 sum = _mm_setzero_ps(), weights = _mm_setzero_ps();
+        for (size_t i = 0; i < 9; ++i) {
+            const size_t there = (z - 1 + i / 3) * GROUND_SIZE + x - 1 + i % 3;
+            sum = _mm_add_ps(sum, _mm_loadu_ps(&seen[there * 4]));
+            weights = _mm_add_ps(weights, _mm_loadu_ps(&work.ground_weights[there * 4]));
+        }
+        _mm_storeu_ps(&smooth[(z * GROUND_SIZE + x) * 4], sum);
+        alignas(16) float w[4];
+        _mm_store_ps(w, weights);
+        nearness[z * GROUND_SIZE + x] = w[2] / std::max(w[3], 1.0f);
+    });
+    for_places([&](const size_t x, const size_t z) {
+        const float fade = nearness[z * GROUND_SIZE + x] * (1.0f / GROUND_REACH);
+        __m128 sum = _mm_setzero_ps();
+        for (size_t i = 0; i < 9; ++i) {
+            // below 0 it wraps around to a big number
+            const size_t there_x = x + (i % 3) * GROUND_STRIDE - GROUND_STRIDE, there_z = z + (i / 3) * GROUND_STRIDE - GROUND_STRIDE;
+            if (there_x >= GROUND_SIZE || there_z >= GROUND_SIZE) continue;
+            const float off_x = places[0][there_x] - places[0][x], off_z = places[1][there_z] - places[1][z];
+            const float counts = 1.0f - std::sqrt(off_x * off_x + off_z * off_z) * fade;
+            if (counts > 0.0f) sum = _mm_fmadd_ps(_mm_loadu_ps(&smooth[(there_z * GROUND_SIZE + there_x) * 4]), _mm_set1_ps(counts), sum);
+        }
+        const float counts = _mm_cvtss_f32(_mm_permute_ps(sum, _MM_SHUFFLE(3, 3, 3, 3)));
+        if (!(counts > 0.0f)) return;
+        float *light = &out[(z * GROUND_SIZE + x) * 4];
+        _mm_storeu_ps(light, _mm_div_ps(sum, _mm_set1_ps(counts * falloff(x, z))));
+        light[3] = 0.0f;
+    });
+    return out;
+}
+
+/**
+ * @brief numbers for the 5 normals of a place: the red, green and blue light of the sides, how much of what is around them
+ *        gives it, and the light that the ground gives back of what it gets from the sides
+ */
+struct seen_t {
+    float numbers[SOFT_NORMALS][8];
+};
+constexpr size_t SEEN = 7; // the last one isn't used
+
+/**
+ * @brief the same for all normals: start and slope of each of the numbers, see soft_fit()
  */
 struct seen_form_t {
-    alignas(32) float numbers[4][4];
+    alignas(32) float numbers[8][4];
 };
 
 /**
@@ -406,14 +731,14 @@ struct bounced_light_t {
 /**
  * @brief the light every side gives back: what it has of its own, and its color times what it gets from the environment and
  *        from other sides so far
- * @return 4 numbers per side, multiplied with how much it counts. there are some more for the other hits, they are black
+ * @return 4 numbers per side, multiplied with how much it counts. there are some more for what else rays hit, they are black
  */
 std::vector<float> light_of_sides(const soft_shadows_t &soft, thread_pool_t *pool) {
     const soft_shadows_work_t &work = *soft.work;
     const size_t sides = work.sides.size();
     const soft_lookup_t lookup = soft_lookup(soft, 0.0f);
     const __m256 turn_cos = _mm256_set1_ps(std::cos(work.turn)), turn_sin = _mm256_set1_ps(std::sin(work.turn));
-    std::vector<float> given((sides + OTHER_HITS) * 4, 0.0f);
+    std::vector<float> given((sides + OTHER_HITS + (work.ground_hits ? GROUND_PLACES : 0)) * 4, 0.0f);
     constexpr size_t BLOCK = 512;
     pool->parallel_for((sides + BLOCK - 1) / BLOCK, [&](const size_t block, unsigned) {
         for (size_t first = block * BLOCK; first < std::min((block + 1) * BLOCK, sides); first += 8) {
@@ -483,36 +808,43 @@ seen_t gather(const soft_shadows_t &soft, const std::vector<float> &given, const
     const soft_along_t along = soft_along(normal);
     const float *directions = &work.ray_directions[set_of(point_of(soft, place)) * RAYS * 3];
     const uint32_t *hits = &work.hits[place * RAYS];
-    const __m256i sides = _mm256_set1_epi32(static_cast<int>(work.sides.size()));
-    __m256 sums[SOFT_NORMALS][3];
-    for (auto &colors : sums) std::fill(std::begin(colors), std::end(colors), _mm256_setzero_ps());
+    const __m256i sides = _mm256_set1_epi32(static_cast<int>(work.sides.size())), others = _mm256_set1_epi32(static_cast<int>(work.sides.size() + OTHER_HITS - 1));
+    __m256 sums[2][SOFT_NORMALS][3]; // of the sides and of the ground
+    std::fill(&sums[0][0][0], &sums[0][0][0] + 2 * SOFT_NORMALS * 3, _mm256_setzero_ps());
     for (size_t r = 0; r < RAYS; r += 8) {
-        if (_mm256_movemask_epi8(_mm256_cmpgt_epi32(sides, _mm256_loadu_si256(reinterpret_cast<const __m256i *>(hits + r)))) == 0) continue;
-        // red, green and blue of two at a time, then all of each
-        const auto two = [&](const size_t i) {
-            return _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(&given[size_t{hits[r + i]} * 4])), _mm_loadu_ps(&given[size_t{hits[r + i + 4]} * 4]), 1);
-        };
-        const __m256 c0 = two(0), c1 = two(1), c2 = two(2), c3 = two(3);
-        const __m256 low01 = _mm256_unpacklo_ps(c0, c1), low23 = _mm256_unpacklo_ps(c2, c3);
-        const __m256 colors[3] = {_mm256_shuffle_ps(low01, low23, _MM_SHUFFLE(1, 0, 1, 0)), _mm256_shuffle_ps(low01, low23, _MM_SHUFFLE(3, 2, 3, 2)),
-                                  _mm256_shuffle_ps(_mm256_unpackhi_ps(c0, c1), _mm256_unpackhi_ps(c2, c3), _MM_SHUFFLE(1, 0, 1, 0))};
+        const __m256i hit = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(hits + r));
+        const __m256 there[2] = {_mm256_castsi256_ps(_mm256_cmpgt_epi32(sides, hit)), _mm256_castsi256_ps(_mm256_cmpgt_epi32(hit, others))};
+        const int any[2] = {_mm256_movemask_ps(there[0]), _mm256_movemask_ps(there[1])};
+        if ((any[0] | any[1]) == 0) continue;
+        __m256 two[4], colors[4];
+        for (size_t i = 0; i < 4; ++i) two[i] = _mm256_set_m128(_mm_loadu_ps(&given[size_t{hits[r + i + 4]} * 4]), _mm_loadu_ps(&given[size_t{hits[r + i]} * 4]));
+        soft_turn_fours(two, colors);
         __m256 cosines[SOFT_NORMALS];
         ray_cosines(directions + r, normal, along, cosines);
-        for (size_t n = 0; n < SOFT_NORMALS; ++n) {
-            for (size_t c = 0; c < 3; ++c) sums[n][c] = _mm256_fmadd_ps(cosines[n], colors[c], sums[n][c]);
+        for (size_t k = 0; k < 2; ++k) {
+            if (any[k] == 0) continue;
+            for (size_t n = 0; n < SOFT_NORMALS; ++n) {
+                const __m256 counts = _mm256_and_ps(cosines[n], there[k]);
+                for (size_t c = 0; c < 3; ++c) sums[k][n][c] = _mm256_fmadd_ps(counts, colors[c], sums[k][n][c]);
+            }
         }
     }
+    // a quarter of the rays would be the sum of the cosines of all of them
+    constexpr float PER_RAY = 4.0f / static_cast<float>(RAYS);
     seen_t out;
     for (size_t n = 0; n < SOFT_NORMALS; ++n) {
-        for (size_t c = 0; c < 3; ++c) out.numbers[n][c] = sum_of(sums[n][c]);
+        for (size_t c = 0; c < 3; ++c) {
+            out.numbers[n][c] = sum_of(sums[0][n][c]);
+            out.numbers[n][4 + c] = sum_of(sums[1][n][c]) * PER_RAY;
+        }
         out.numbers[n][3] = work.weights[place * 8 + n];
     }
     return out;
 }
 
 seen_form_t to_form(const vec3f_t normal, const seen_t &seen) {
-    seen_form_t out;
-    for (size_t c = 0; c < 4; ++c) {
+    seen_form_t out{};
+    for (size_t c = 0; c < SEEN; ++c) {
         float v[SOFT_NORMALS];
         for (size_t n = 0; n < SOFT_NORMALS; ++n) v[n] = seen.numbers[n][c];
         const float most = 1.5f * *std::max_element(v, v + SOFT_NORMALS);
@@ -529,7 +861,7 @@ seen_t from_form(const vec3f_t normal, const seen_form_t &form) {
     const vec3f_t normals[SOFT_NORMALS] = {normal, vec3f_add(middle, first), vec3f_sub(middle, first), vec3f_add(middle, second), vec3f_sub(middle, second)};
     seen_t out;
     for (size_t n = 0; n < SOFT_NORMALS; ++n) {
-        for (size_t c = 0; c < 4; ++c) {
+        for (size_t c = 0; c < SEEN; ++c) {
             const float *f = form.numbers[c];
             out.numbers[n][c] = std::max(f[0] + f[1] * normals[n].x + f[2] * normals[n].y + f[3] * normals[n].z, 0.0f);
         }
@@ -543,7 +875,7 @@ seen_t from_form(const vec3f_t normal, const seen_form_t &form) {
 
 /**
  * @brief the light for all normals of a place: what is in the way of the light from around them gives the average of what the
- *        rays hit instead. so with nothing in the way it is 0
+ *        rays hit instead. so with nothing in the way there is only what the ground gives back
  * @param shares the first of its 5 numbers in soft_shadows_work_t::shares
  */
 bounced_light_t to_light(const vec3f_t normal, const seen_t &seen, const float *shares) {
@@ -552,7 +884,7 @@ bounced_light_t to_light(const vec3f_t normal, const seen_t &seen, const float *
     bounced_light_t out;
     for (size_t c = 0; c < 3; ++c) {
         float v[SOFT_NORMALS];
-        for (size_t n = 0; n < SOFT_NORMALS; ++n) v[n] = seen.numbers[n][c] * scales[n];
+        for (size_t n = 0; n < SOFT_NORMALS; ++n) v[n] = seen.numbers[n][c] * scales[n] + seen.numbers[n][4 + c];
         const float most = 1.5f * *std::max_element(v, v + SOFT_NORMALS);
         out.colors[c] = soft_fit(normal, v, -most, most);
     }
@@ -569,7 +901,8 @@ seen_form_t average_around(const soft_shadows_t &soft, const std::vector<seen_fo
     const vec3f_t normal = soft_normal(work, place);
     const float fade = work.weights[place * 8 + SOFT_NORMALS] * static_cast<float>(stride) * (1.0f / REACH);
     const point_t at = point_of(soft, place);
-    __m256 sums[2] = {_mm256_setzero_ps(), _mm256_setzero_ps()};
+    __m256 sums[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+    float weights = 0.0f;
     for (uint32_t i = 0; i < 27; ++i) {
         // -1, 0 or 1 strides along every axis. below 0 it wraps around to a big number
         const uint32_t to[3] = {i % 3, i / 3 % 3, i / 9};
@@ -582,12 +915,16 @@ seen_form_t average_around(const soft_shadows_t &soft, const std::vector<seen_fo
         for (size_t other = numbers[there]; other < work.place_points.size() && work.place_points[other] == there; ++other) {
             const float along = vec3f_dot(normal, soft_normal(work, other));
             if (!(along > 0.0f)) continue;
-            const __m256 weight = _mm256_set1_ps(along * near * static_cast<float>(8 >> axes));
-            for (size_t k = 0; k < 2; ++k) sums[k] = _mm256_fmadd_ps(_mm256_load_ps(forms[other].numbers[k * 2]), weight, sums[k]);
+            const float counts = along * near * static_cast<float>(8 >> axes);
+            const __m256 weight = _mm256_set1_ps(counts);
+            for (size_t k = 0; k < 4; ++k) sums[k] = _mm256_fmadd_ps(_mm256_load_ps(forms[other].numbers[k * 2]), weight, sums[k]);
+            weights += counts;
         }
     }
     seen_form_t out;
-    for (size_t k = 0; k < 2; ++k) _mm256_store_ps(out.numbers[k * 2], sums[k]);
+    // the light of the sides gets divided by how much of them there is, which has the same weights in it
+    for (size_t k = 2; k < 4; ++k) sums[k] = _mm256_mul_ps(sums[k], _mm256_set1_ps(1.0f / weights));
+    for (size_t k = 0; k < 4; ++k) _mm256_store_ps(out.numbers[k * 2], sums[k]);
     return out;
 }
 
@@ -668,9 +1005,39 @@ size_t soft_find_sides(soft_shadows_t *soft, thread_pool_t *pool, const size_t m
     return parts / SOFT_PARTS + 1;
 }
 
+std::vector<uint8_t> soft_free_ways(const soft_shadows_t &soft, thread_pool_t *pool) {
+    const soft_cells_t cells(soft);
+    constexpr uint8_t FAR = 254;
+    std::vector<uint8_t> out(size_t{cells.count} * 4 + 3, FAR); // look_up() reads 4 of them at a time
+    const ptrdiff_t row = cells.row, layer = cells.layer, last = row - 2;
+    const uint32_t rows = soft.size[1] - 1, layers = soft.size[2] - 1;
+    pool->parallel_for(4, [&](const size_t way, unsigned) {
+        uint8_t *free = &out[way * cells.count];
+        for (size_t i = 0; i < cells.count; ++i) {
+            if (const uint8_t mark = soft.work->marks[i]; mark != 0 && mark != SOFT_OUTSIDE) free[i] = 0;
+        }
+        // a cube is as big as the smallest of those that begin at the 7 cells ahead, and one more
+        const ptrdiff_t along_x = way & 1 ? -1 : 1, along_z = way & 2 ? -layer : layer;
+        for (uint32_t i = 0; i < rows * layers; ++i) {
+            const uint32_t z = i / rows;
+            uint8_t *cell = &free[cells.at(0, rows - 1 - i % rows, way & 2 ? z : layers - 1 - z)];
+            for (const ptrdiff_t ahead : {row, along_z, row + along_z}) {
+                const uint8_t *there = cell + ahead;
+                for (ptrdiff_t x = 0; x < last; ++x) cell[x] = std::min<uint8_t>(cell[x], static_cast<uint8_t>(std::min(there[x], there[x + along_x]) + 1));
+            }
+            for (ptrdiff_t n = 0; n < last; ++n) {
+                const ptrdiff_t x = way & 1 ? n : last - 1 - n;
+                cell[x] = std::min<uint8_t>(cell[x], static_cast<uint8_t>(cell[x + along_x] + 1));
+            }
+        }
+    });
+    return out;
+}
+
 size_t soft_find_hits(soft_shadows_t *soft, thread_pool_t *pool, const size_t most) {
     soft_shadows_work_t &work = *soft->work;
-    const size_t places = work.place_points.size();
+    // those of the grid, then those on the ground
+    const size_t places = work.place_points.size(), ground_places = std::isfinite(soft->ground) ? GROUND_PLACES : 0, all = places + ground_places;
     if (work.done == 0) {
         work.rays = make_rays(soft_cells_t(*soft));
         work.ray_directions.resize(work.rays.size() * 3);
@@ -689,21 +1056,30 @@ size_t soft_find_hits(soft_shadows_t *soft, thread_pool_t *pool, const size_t mo
         work.counts.resize(work.sides.size() + OTHER_HITS, 0.0f);
         work.hits.reset(new uint32_t[places * RAYS]);
         work.weights.assign(places * 8, 0.0f);
+        if (ground_places > 0) {
+            for (size_t i = 0; i < 2; ++i) work.ground_rays[i] = make_ground_rays(GROUND_RAYS >> i);
+            work.ground_hits.reset(new uint32_t[ground_places * GROUND_RAYS]);
+            work.ground_weights.resize(ground_places * 4);
+            work.free_ways = soft_free_ways(*soft, pool);
+        }
     }
     constexpr size_t BLOCK = 512; // about as much as a direction
-    const size_t blocks = std::min(most, (places - work.done + BLOCK - 1) / BLOCK);
+    const size_t blocks = std::min(most, (all - work.done + BLOCK - 1) / BLOCK);
     pool->parallel_for(blocks, [&](const size_t block, unsigned) {
-        const size_t first = work.done + block * BLOCK;
-        send_rays(soft, first, std::min(first + BLOCK, places));
+        const size_t first = work.done + block * BLOCK, last = std::min(first + BLOCK, all);
+        if (first < places) send_rays(soft, first, std::min(last, places));
+        if (last > places) send_ground_rays(soft, std::max(first, places) - places, last - places);
     });
-    work.done = std::min(work.done + blocks * BLOCK, places);
-    if (work.done < places) return blocks;
+    work.done = std::min(work.done + blocks * BLOCK, all);
+    if (work.done < all) return blocks;
 
     work.rays = {};
+    for (std::vector<float> &rays : work.ground_rays) rays = {};
     work.planes = {};
     work.counts = {};
     work.marks = {};
     work.cells = {};
+    work.free_ways = {};
     work.stage = SOFT_BOUNCES;
     work.done = 0;
     return blocks;
@@ -715,6 +1091,13 @@ size_t soft_bounce(soft_shadows_t *soft, thread_pool_t *pool) {
     std::vector<float> given = light_of_sides(*soft, pool);
     if (work.given.empty()) work.given.assign(given.size(), 0.0f);
     add_rest(&work, &given);
+    if (work.ground_hits) {
+        std::vector<float> light = light_on_ground(*soft, given, pool);
+        const float colors[4] = {work.ground_color.x, work.ground_color.y, work.ground_color.z, 0.0f};
+        float *back = &given[(work.sides.size() + OTHER_HITS) * 4];
+        for (size_t i = 0; i < light.size(); ++i) back[i] = light[i] * colors[i % 4];
+        if (work.bounces == 1) soft->ground_bounced.swap(light);
+    }
 
     constexpr size_t BLOCK = 256;
     const size_t blocks = (places + BLOCK - 1) / BLOCK;

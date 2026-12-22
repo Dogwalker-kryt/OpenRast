@@ -616,15 +616,33 @@ that is bright for surfaces facing up doesn't light up the wall next to it.
   panorama. A floor that is a mesh finds them too: triangles that lie on the ground and face up are a part of it, whichever
   mesh they are in. Light that comes from below comes from the ground, so there is less of it above its shadow. That is
   why the directions from above come first.
+- **Light on the ground** comes from the same sides. 128 × 128 places on it send out rays, and only to the part of what is
+  above them that the box around the scene covers: 64 each below the grid, 32 around it. They lie a step of the grid apart
+  below the scene and further and further apart beyond that, the last ones infinitely far away, so there is no border to be
+  seen.
+  Each place takes the average with the 8 around it, which have other rays, and then with those 2 steps away while they are
+  much closer than what it sees. That takes the noise out of the light of thin tubes and small lamps, which only few of the
+  rays hit. Far away the light falls off with the 4th power of the distance, and the average of places far apart would be too
+  bright, so it is the average of the light without that falloff. A place under a box that stands on the ground only sees the
+  backs of its walls, and counts next to nothing there, so the ground is as bright right next to a wall as a step away from
+  it.
+  These rays start between the points of the grid and go anywhere, so the cells on their way aren't known beforehand. But
+  they all go up, in one of four directions. For each of these every cell knows how far it is free, as the biggest cube
+  without a surface that begins there (`soft_free_ways()`), and 8 rays at a time jump from cube to cube (`look_up()`).
+- **Light from the ground**: it gives back what it gets from the sides too, from the place a ray meets: as large a part of
+  it as the light from the lower half of the environment is of all the light on level ground. The ground of a panorama gets
+  as much brighter as it gets more light.
 - **The same bits**: threads add up whole numbers, and lists of what they found are put together in the order of the
   triangles. So the result doesn't depend on how many threads there are and how the work is split over frames.
 
 It is not exact. Compared with a path tracer, which follows hundreds of random light paths from every pixel, the light from
-around is up to 1.5 % off on average for models that stand in the open, and what surfaces give each other 2 to 6 % in rooms
-with colored walls. Folds much smaller than the cells of the grid get no soft shadow, that is what occlusion maps are for.
-Where walls without any thickness meet, a little light gets around their edges, because the light is tested some way off the
-surface. Deep in a building, where less than a hundredth of the light gets to, that can be half as much again. A floor on
-the ground only gets the light from around, nothing from the surfaces above it.
+around is up to 1.5 % off on average for models that stand in the open, what surfaces give each other 2 to 6 % in rooms
+with colored walls, and what they give the ground up to 6 %. A lamp counts as the whole cells it lies in, so the light of one
+that is only two or three cells wide can be a third too bright on the ground. Folds much smaller than the cells of the grid
+get no soft shadow, that is what occlusion maps are for. Where walls without any thickness meet, a little light gets around
+their edges, because the light is tested some way off the surface. Deep in a building, where less than a hundredth of the
+light gets to, that can be half as much again. A floor on the ground gives back light in the color of the ground, not in its
+own.
 
 ### The background
 
@@ -643,10 +661,11 @@ subtracts the 4 % every surface mirrors: the sky isn't a surface.
 - **The ground** (`ground_t`): below the horizon a pixel shows the level ground. Where the view hits it is known, so the
   shadow map can tell whether that place lies in a shadow. How much darker it is there follows from the lights: the part of
   the light on level ground that comes from the one with the shadow is missing (`light_on_level()`), and of the light from
-  around the part that [soft shadows](#soft-shadows-and-bounced-light) take. The panorama itself is infinitely far away at
-  first, its ground slides along under the model when the camera moves. With `ground_t::eye`, how high above the ground it was
-  taken, a pixel shows what the panorama has in the direction of the place it hits, seen from there, and the ground stays
-  under the model. What stands upright in the picture gets laid flat on that ground, which can only be seen close by.
+  around the part that [soft shadows](#soft-shadows-and-bounced-light) take. The light of the surfaces around it comes on top
+  of that in the same way, so there is a pool of light under a lamp. The panorama itself is infinitely far away at first, its
+  ground slides along under the model when the camera moves. With `ground_t::eye`, how high above the ground it was taken, a
+  pixel shows what the panorama has in the direction of the place it hits, seen from there, and the ground stays under the
+  model. What stands upright in the picture gets laid flat on that ground, which can only be seen close by.
 - **A sun in a photo** is a few pixels in the panorama. As a part of the light from all around it lights the model but
   can't cast a shadow, so `panorama_take_sun()` (`src/render/panorama.cpp`) looks for it: it adds up the light of the
   panorama in 18,000 parts about 1.5° wide, takes the strongest, and finds the middle of the light in the circle of 3°

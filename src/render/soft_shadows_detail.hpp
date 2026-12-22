@@ -293,11 +293,13 @@ struct soft_shadows_work_t {
     soft_view_t sun_view = {};      // from the light with the shadow map
     std::vector<float> sun_depth;   // and what it sees, like soft_looker_t::depth
     std::vector<float> shares;      // how much of the light from everywhere is blocked, 5 times 8 numbers per group of places
+    vec3f_t ground_color = {};      // how much of its light the ground gives back
 
     // the cells between the points, and one more on every side of the grid: x goes first
     std::vector<uint32_t> first_found;    // see soft_sums()
     std::vector<soft_found_t<soft_side_t>> found;
     std::vector<uint8_t> marks;     // how many sides there are, SOFT_OUTSIDE = that is outside of the grid
+    std::vector<uint8_t> free_ways; // how far rays from the ground can go without meeting any, see soft_free_ways()
     std::vector<uint32_t> cells;    // the first of them
     std::vector<soft_side_t> sides; // one cell after the other
 
@@ -307,6 +309,12 @@ struct soft_shadows_work_t {
     std::vector<float> counts;        // soft_side_t::counts of all sides, and more for what else rays hit
     std::unique_ptr<uint32_t[]> hits; // per place what its rays hit, an index into sides, or their number and more for nothing
     std::vector<float> weights;       // and 8 numbers per place: how much they hit, seen from each of the 5 normals, and 1 / distance of it
+    // the same for the places of soft_shadows_t::ground_bounced. they have 4 numbers each: what the sum of the light that its
+    // rays bring gets multiplied with, how much it counts for its neighbors, the sum of 1 / distance of what the rays hit, and
+    // how many of them hit something
+    std::vector<float> ground_rays[2]; // see make_ground_rays(): of the places below the grid, and of those around it
+    std::unique_ptr<uint32_t[]> ground_hits;
+    std::vector<float> ground_weights;
     std::vector<float> given;         // the light the sides gave back in the last bounce, 4 numbers for each
     vec3f_t change = {};              // how much more than in the one before that
 };
@@ -324,6 +332,14 @@ struct soft_cells_t {
      */
     uint32_t at(const uint32_t x, const uint32_t y, const uint32_t z) const { return (x + 1) + (y + 1) * row + (z + 1) * layer; }
 };
+
+/**
+ * @brief how far a ray can go from every cell without meeting a surface: the side of the biggest cube without any that begins there,
+ *        in cells, 0 when there are some in the cell itself. it needs soft_shadows_work_t::marks
+ * @return soft_cells_t::count numbers for rays along x and z, then those for back along x, back along z, and back along both. all
+ *         of them go up. 3 more bytes come after the last one, so that 4 of them can be loaded at once
+ */
+std::vector<uint8_t> soft_free_ways(const soft_shadows_t &soft, thread_pool_t *pool);
 
 soft_view_t soft_view(const soft_shadows_work_t &work, vec3f_t direction, float radius);
 

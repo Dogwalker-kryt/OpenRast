@@ -662,10 +662,19 @@ bool soft_shadows_aim(soft_shadows_t *soft, const placed_mesh_t *meshes, const s
         square = {work.center.x - half, work.center.z - half, 2.0f * half / static_cast<float>(SOFT_SQUARE_SIZES[i] - 1)};
     }
 
+    // the light from below is what level ground makes of all the light that there is for it
+    const level_light_t level = light_on_level(environment, settings.environment_brightness, settings.lighting, mat4f_identity());
+    const __m256 zero = _mm256_setzero_ps();
+    const rgb8_t below_it = environment_irradiance(environment, zero, _mm256_set1_ps(-1.0f), zero);
+    const auto color = [&](const __m256 light, const float all) {
+        const float share = _mm256_cvtss_f32(light) * settings.environment_brightness / all;
+        return share > 0.0f ? std::min(share, 1.0f) : 0.0f; // nan too
+    };
+    work.ground_color = {color(below_it.r, level.all.x), color(below_it.g, level.all.y), color(below_it.b, level.all.z)};
+
     // the ground gives back less light where the light with the shadow map doesn't get to
     const shadow_map_t *map = settings.shadows;
     if (!shadow_map_ready(map) || map->light >= std::min(settings.lighting.count, MAX_LIGHTS) || settings.lighting.lights[map->light].follow_camera) return true;
-    const level_light_t level = light_on_level(environment, settings.environment_brightness, settings.lighting, mat4f_identity());
     const auto gray = [](const vec3f_t c) { return 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z; };
     const float all = gray(level.all), sun = gray(level.lights[map->light]);
     if (!(sun > 0.0f) || !std::isfinite(all)) return true;
@@ -1170,10 +1179,16 @@ soft_lookup_t soft_lookup(const soft_shadows_t &soft, const float turn) {
     out.layer = static_cast<int>(soft.size[0] * soft.size[1]);
     if (soft.ground_light.empty()) return out;
     out.ground = soft.ground_light.data();
+    if (out.bounced && soft.ground_bounced.size() == size_t{SOFT_GROUND_BOUNCED_SIZE} * SOFT_GROUND_BOUNCED_SIZE * 4) out.ground_bounced = soft.ground_bounced.data();
     out.height = (soft.ground - soft.low.y) / soft.step;
     for (int i = 0; i < SOFT_SQUARES; ++i) {
         const soft_square_t &square = soft.squares[i];
         out.squares[i] = {soft.step / square.step, (soft.low.x - square.x) / square.step, (soft.low.z - square.z) / square.step};
+    }
+    for (int i = 0; i < 2; ++i) {
+        // some more steps than the grid has, so that the light changes slowly where the values get farther apart
+        const float half = 0.5f * (i == 0 ? out.last.x : out.last.z), near = half + 2.0f;
+        out.spread[i] = {std::floor(half + 0.5f), near, 0.5f * static_cast<float>(SOFT_GROUND_BOUNCED_SIZE - 1) - near};
     }
     return out;
 }

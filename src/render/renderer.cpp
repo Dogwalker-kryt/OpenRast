@@ -187,6 +187,8 @@ void add_ground(const ground_t &ground, const camera_t *camera, const render_set
     const auto around_of = [&](const float around, const float rest, const float gone) { return std::max(1.0f - gone, 0.0f) * share(around, rest); };
     out->around_share = {around_of(level.around.x, level.all.x - sun.x, missing.x), around_of(level.around.y, level.all.y - sun.y, missing.y),
                          around_of(level.around.z, level.all.z - sun.z, missing.z)};
+    const auto per_light = [](const float all) { return all > 1e-20f ? 1.0f / all : 0.0f; };
+    out->per_light = {per_light(level.all.x), per_light(level.all.y), per_light(level.all.z)};
     if (!(missing.x > 0.0f || missing.y > 0.0f || missing.z > 0.0f)) return;
     const mat4f_t to_texel = mat4f_mul(map->world_to_texel, turn);
     const auto along = [&to_texel](const vec3f_t v, const float w) -> vec3f_t {

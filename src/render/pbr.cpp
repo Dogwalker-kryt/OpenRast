@@ -139,12 +139,16 @@ __always_inline open8_t soft_shadows_open(const soft_lookup_t &soft, const pbr_p
     // a floor that lies on the ground is a part of it
     const __m256 sign = _mm256_set1_ps(-0.0f);
     __m256 floor = zero, on_ground = zero;
+    rgb8_t floor_bounced = {zero, zero, zero};
     if (soft.ground) {
         const __m256 height = _mm256_andnot_ps(sign, _mm256_sub_ps(y, _mm256_set1_ps(soft.height)));
         floor = _mm256_and_ps(_mm256_cmp_ps(height, _mm256_set1_ps(SOFT_FLOOR_HEIGHT), _CMP_LT_OQ), _mm256_cmp_ps(off[1], _mm256_set1_ps(SOFT_FLOOR_UP), _CMP_GT_OQ));
         const int lanes = _mm256_movemask_ps(floor);
-        if (lanes != 0) on_ground = soft_shadows_on_ground(soft, soft.ground, x, z);
-        if (lanes == 0xFF) return {on_ground, on_ground, {zero, zero, zero}, {zero, zero, zero}};
+        if (lanes != 0) {
+            on_ground = soft_shadows_on_ground(soft, soft.ground, x, z);
+            if (soft.ground_bounced) floor_bounced = soft_bounced_on_ground(soft, x, z);
+        }
+        if (lanes == 0xFF) return {on_ground, on_ground, floor_bounced, floor_bounced};
     }
 
     // looked up so far off the surface that none of the points around the place lies behind it
@@ -166,8 +170,8 @@ __always_inline open8_t soft_shadows_open(const soft_lookup_t &soft, const pbr_p
     if (soft.bounced) {
         const soft_bounced8_t bounced = soft_bounced_at(soft, places);
         const auto light_for = [&](const __m256 *n) -> rgb8_t {
-            const auto of = [&](const int c) { return _mm256_andnot_ps(floor, _mm256_max_ps(towards(bounced.colors[c], n), zero)); };
-            return {of(0), of(1), of(2)};
+            const auto of = [&](const int c, const __m256 on_floor) { return _mm256_blendv_ps(_mm256_max_ps(towards(bounced.colors[c], n), zero), on_floor, floor); };
+            return {of(0, floor_bounced.r), of(1, floor_bounced.g), of(2, floor_bounced.b)};
         };
         out.to_scatter = light_for(bumped);
         out.to_mirror = light_for(middle);
@@ -354,6 +358,7 @@ __m256i pbr_background(const background_frame_t &frame, const int32_t first_x, c
     __m256 look[3] = {view[0], view[1], view[2]};
     __m256 on_ground = _mm256_setzero_ps();
     __m256 in_shadow = _mm256_setzero_ps(), in_soft_shadow = _mm256_setzero_ps();
+    rgb8_t bounced = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
     if (frame.ground) {
         // where the view hits the ground. close to the horizon that is far away, but never infinitely far
         on_ground = _mm256_cmp_ps(view[1], _mm256_setzero_ps(), _CMP_LT_OQ);
@@ -381,19 +386,23 @@ __m256i pbr_background(const background_frame_t &frame, const int32_t first_x, c
         if (frame.soft.ground) {
             __m256 back[3];
             at_pixels(frame.soft.view, x, y, back);
-            const __m256 open = soft_shadows_on_ground(frame.soft, frame.soft.ground, _mm256_fnmadd_ps(back[0], far, _mm256_set1_ps(frame.soft.camera.x)),
-                                                       _mm256_fnmadd_ps(back[2], far, _mm256_set1_ps(frame.soft.camera.z)));
+            const __m256 place_x = _mm256_fnmadd_ps(back[0], far, _mm256_set1_ps(frame.soft.camera.x)), place_z = _mm256_fnmadd_ps(back[2], far, _mm256_set1_ps(frame.soft.camera.z));
+            const __m256 open = soft_shadows_on_ground(frame.soft, frame.soft.ground, place_x, place_z);
             in_soft_shadow = _mm256_and_ps(_mm256_sub_ps(one, open), on_ground);
+            if (frame.soft.ground_bounced) bounced = soft_bounced_on_ground(frame.soft, place_x, place_z);
         }
     }
 
     const rgb8_t light = panorama_sample(*frame.panorama, look[0], look[1], look[2]);
-    const auto dim = [&](const __m256 c, const float share, const float around) {
+    // the ground gets less light in the shadows, and more where there are surfaces around it
+    const auto light_up = [&](const __m256 c, const float share, const float around, const __m256 more, const float per_light) {
         const __m256 rest = _mm256_fnmadd_ps(in_soft_shadow, _mm256_set1_ps(around), _mm256_fnmadd_ps(in_shadow, _mm256_set1_ps(share), one));
-        return _mm256_mul_ps(_mm256_mul_ps(c, rest), _mm256_set1_ps(frame.brightness));
+        const __m256 all = _mm256_fmadd_ps(_mm256_and_ps(more, on_ground), _mm256_set1_ps(per_light), rest);
+        return _mm256_mul_ps(_mm256_mul_ps(c, all), _mm256_set1_ps(frame.brightness));
     };
-    __m256 color[3] = {dim(light.r, frame.shadow_share.x, frame.around_share.x), dim(light.g, frame.shadow_share.y, frame.around_share.y),
-                       dim(light.b, frame.shadow_share.z, frame.around_share.z)};
+    __m256 color[3] = {light_up(light.r, frame.shadow_share.x, frame.around_share.x, bounced.r, frame.per_light.x),
+                       light_up(light.g, frame.shadow_share.y, frame.around_share.y, bounced.g, frame.per_light.y),
+                       light_up(light.b, frame.shadow_share.z, frame.around_share.z, bounced.b, frame.per_light.z)};
 
     if (frame.disc_count > 0) {
         normalize(view);

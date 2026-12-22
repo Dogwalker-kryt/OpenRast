@@ -46,6 +46,7 @@ struct soft_square_t {
 constexpr int SOFT_SQUARES = 2; // a fine one around the meshes and a wide one
 constexpr uint32_t SOFT_SQUARE_SIZES[SOFT_SQUARES] = {256, 128};
 constexpr size_t SOFT_GROUND_VALUES = size_t{SOFT_SQUARE_SIZES[0]} * SOFT_SQUARE_SIZES[0] + size_t{SOFT_SQUARE_SIZES[1]} * SOFT_SQUARE_SIZES[1];
+constexpr uint32_t SOFT_GROUND_BOUNCED_SIZE = 128; // values per side of soft_shadows_t::ground_bounced
 
 namespace render_detail {
 struct soft_shadows_work_t; // what is only needed until they are done
@@ -82,6 +83,10 @@ struct soft_shadows_t {
     float ground = -INFINITY; // its y in world space, -INFINITY = there is none
     soft_square_t squares[SOFT_SQUARES];
     std::vector<uint16_t> ground_light;
+    // the light it gets from the surfaces, like bounced: red, green, blue and an unused number for each of
+    // SOFT_GROUND_BOUNCED_SIZE * SOFT_GROUND_BOUNCED_SIZE places, row by row. empty = none. below the grid they are a step
+    // apart, further away they get farther and farther apart, and those at the border are infinitely far away
+    std::vector<float> ground_bounced;
 
     std::unique_ptr<render_detail::soft_shadows_work_t, soft_shadows_work_deleter_t> work; // null = there is nothing to do
 };
@@ -92,9 +97,9 @@ constexpr size_t SOFT_POINT_NUMBERS = 8, SOFT_BOUNCED_NUMBERS = 12;
  * @brief puts soft around the meshes and picks the directions to look at them from: more where more light comes from
  * @param meshes everything that casts soft shadows. they are read until renderer_t::render_soft_shadows() is done, so they
  *        have to stay as they are until then
- * @param ground the height (y, world space) of level ground the meshes stand on. it gets their shadows, and where it does
- *        it gives less light back. -INFINITY = there is none. a floor at that height finds its shadows there, whether it is
- *        one of the meshes, a part of them or only gets drawn
+ * @param ground the height (y, world space) of level ground the meshes stand on. it gets their shadows and their light, and
+ *        gives less or more light back there. -INFINITY = there is none. a floor at that height finds both there, whether it
+ *        is one of the meshes, a part of them or only gets drawn
  * @param settings its environment and environment_turn say where the light comes from. where the light with the shadow map
  *        doesn't reach the ground, the ground gives less light back too: the map has to be drawn already for that
  * @param directions from SOFT_SHADOWS_MIN_DIRECTIONS to SOFT_SHADOWS_MAX_DIRECTIONS. the time grows with them, half as many
