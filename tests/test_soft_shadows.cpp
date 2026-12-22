@@ -672,8 +672,8 @@ void test_nothing_in_the_way() {
 }
 
 /**
- * @brief a floor looks the same whether it only gets drawn, is another mesh or a part of the model. with an occlusion map the
- *        darker one of both counts
+ * @brief a floor looks the same whether it only gets drawn, is another mesh or a part of the model, also when it lies a hair
+ *        below the ground. with an occlusion map the darker one of both counts
  */
 void test_floor() {
     constexpr float GROUND = -0.6f;
@@ -736,6 +736,18 @@ void test_floor() {
             const double most = bounced_on_ground(soft[0], 0.0, 0.0).y;
             CHECK(most > 0.2 && light < 0.1 * most, "floor: the light from the surfaces is up to %.4f different when there is a floor, the brightest place has %.4f", light, most);
         }
+        // the program draws it a bit lower, all of its pixels have to get the light of the ground there
+        picture_t lower[2];
+        for (int i = 0; i < 2; ++i) {
+            mesh_t below;
+            add_level(&below, {0.0, static_cast<double>(GROUND - (i == 0 ? 0.03f : 0.06f) * soft[0].step), 0.0}, 0.9, true, gray);
+            settings.soft_shadows = &soft[0];
+            lower[i] = render({&body, &below}, near, settings);
+            settings.soft_shadows = nullptr;
+        }
+        // some of those that lie right on it can be too high from rounding
+        CHECK(far_off(lower[0], lower[1], 4) < 10 && far_off(lower[0], pictures[0], 4) < 60, "floor, %u bounces: %d and %d pixels look different when it is a bit lower", bounces,
+              far_off(lower[0], lower[1], 4), far_off(lower[0], pictures[0], 4));
         before = pictures[0];
     }
 

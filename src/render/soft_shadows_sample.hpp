@@ -14,8 +14,9 @@
 
 namespace openrast {
 
-// surfaces this close to the ground (in steps of the grid) that face up are a part of it
-constexpr float SOFT_FLOOR_HEIGHT = 0.02f;
+// surfaces that face up and are this close above the ground (in steps of the grid) are a part of it, and those below it to this depth:
+// a floor can lie a hair below what stands on it, so that the two don't show through each other
+constexpr float SOFT_FLOOR_HEIGHT = 0.02f, SOFT_FLOOR_DEPTH = 0.15f;
 constexpr float SOFT_FLOOR_UP = 0.99f; // the least y of their normal
 
 /**

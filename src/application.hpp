@@ -35,6 +35,8 @@ using namespace openrast;
 
 // half the side of the -floor square, the model fits into a sphere with radius 1
 constexpr float FLOOR_HALF_SIZE = 3.0f;
+// how far it lies below the model. some have a floor of their own, both would show through each other at the same height
+constexpr float FLOOR_GAP = 1e-3f;
 constexpr vec3f_t FLOOR_COLOR = {0.72f, 0.72f, 0.72f};
 
 constexpr float MIN_EXPOSURE = 0.001f, MAX_EXPOSURE = 1000.0f;
@@ -118,6 +120,7 @@ struct application_t {
     bool shadows = false;    // -shadows: the first light casts shadows
     bool show_floor = false; // -floor: a floor under the model
     shadow_map_t shadow_map;
+    float ground_height = -1.0f; // the lowest point of the model
     mesh_t floor_mesh;
     bool soft = true;        // -softshadows: those in the light of the environment
     uint32_t soft_directions = SOFT_SHADOWS_DIRECTIONS;
@@ -395,12 +398,12 @@ inline bool load_model(application_t *state) {
     state->has_model = true;
     state->model_matrix = fit_model_matrix(&state->mesh);
 
-    // the floor touches the lowest point of the model
     float lowest = state->mesh.positions.empty() ? -1.0f : INFINITY;
     for (const vec3f_t &p : state->mesh.positions) {
         lowest = std::min(lowest, mat4f_mul_vec4f(&state->model_matrix, {p.x, p.y, p.z, 1.0f}).y);
     }
-    state->floor_mesh = make_floor(lowest, FLOOR_HALF_SIZE, FLOOR_COLOR);
+    state->ground_height = lowest;
+    state->floor_mesh = make_floor(lowest - FLOOR_GAP, FLOOR_HALF_SIZE, FLOOR_COLOR);
     state->camera.distance = fit_camera_distance(&state->camera, static_cast<float>(state->width) / static_cast<float>(state->height));
     state->home_camera = state->camera;
 
@@ -484,7 +487,7 @@ inline void update_soft_shadows(application_t *state, render_settings_t *setting
     const auto start = std::chrono::steady_clock::now();
     if (state->next_soft_scene.directions == 0 && !(scene == state->soft_scene)) {
         const placed_mesh_t mesh = {&state->mesh, state->model_matrix};
-        soft_shadows_aim(&state->next_soft_shadows, &mesh, 1, scene.ground ? state->floor_mesh.positions[0].y : -INFINITY, *settings, scene.directions, scene.bounces);
+        soft_shadows_aim(&state->next_soft_shadows, &mesh, 1, scene.ground ? state->ground_height : -INFINITY, *settings, scene.directions, scene.bounces);
         state->next_soft_scene = scene;
     }
     if (state->next_soft_scene.directions != 0) {
@@ -533,7 +536,7 @@ inline void rasterize_frame(application_t *state) {
         if (background_visible(state)) {
             // the model stands on the ground of the panorama then, no other floor is needed
             ground_t ground;
-            ground.height = state->floor_mesh.positions[0].y;
+            ground.height = state->ground_height;
             // the other two look the same from everywhere on their ground
             if (state->environment_kind == ENVIRONMENT_FILE) ground.eye = PANORAMA_EYE;
             state->renderer->render_background(state->frame_buffer_, state->depth_buffer, background_panorama(state), &state->camera, &settings,

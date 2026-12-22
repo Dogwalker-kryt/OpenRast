@@ -137,12 +137,12 @@ __always_inline open8_t soft_shadows_open(const soft_lookup_t &soft, const pbr_p
     to_world(mirror, mirrored);
 
     // a floor that lies on the ground is a part of it
-    const __m256 sign = _mm256_set1_ps(-0.0f);
     __m256 floor = zero, on_ground = zero;
     rgb8_t floor_bounced = {zero, zero, zero};
     if (soft.ground) {
-        const __m256 height = _mm256_andnot_ps(sign, _mm256_sub_ps(y, _mm256_set1_ps(soft.height)));
-        floor = _mm256_and_ps(_mm256_cmp_ps(height, _mm256_set1_ps(SOFT_FLOOR_HEIGHT), _CMP_LT_OQ), _mm256_cmp_ps(off[1], _mm256_set1_ps(SOFT_FLOOR_UP), _CMP_GT_OQ));
+        const __m256 height = _mm256_sub_ps(y, _mm256_set1_ps(soft.height));
+        const __m256 close = _mm256_and_ps(_mm256_cmp_ps(height, _mm256_set1_ps(SOFT_FLOOR_HEIGHT), _CMP_LT_OQ), _mm256_cmp_ps(height, _mm256_set1_ps(-SOFT_FLOOR_DEPTH), _CMP_GT_OQ));
+        floor = _mm256_and_ps(close, _mm256_cmp_ps(off[1], _mm256_set1_ps(SOFT_FLOOR_UP), _CMP_GT_OQ));
         const int lanes = _mm256_movemask_ps(floor);
         if (lanes != 0) {
             on_ground = soft_shadows_on_ground(soft, soft.ground, x, z);
@@ -152,6 +152,7 @@ __always_inline open8_t soft_shadows_open(const soft_lookup_t &soft, const pbr_p
     }
 
     // looked up so far off the surface that none of the points around the place lies behind it
+    const __m256 sign = _mm256_set1_ps(-0.0f);
     const __m256 far = _mm256_add_ps(_mm256_andnot_ps(sign, off[0]), _mm256_add_ps(_mm256_andnot_ps(sign, off[1]), _mm256_andnot_ps(sign, off[2])));
     const soft_places8_t places = soft_places(soft, _mm256_fmadd_ps(off[0], far, x), _mm256_fmadd_ps(off[1], far, y), _mm256_fmadd_ps(off[2], far, z));
     const soft_light8_t light = soft_shadows_at(soft, places);

@@ -620,8 +620,9 @@ that is bright for surfaces facing up doesn't light up the wall next to it.
 - **The ground** has two squares of values instead, a fine one around the scene and a wide one with the far ends of the
   shadow, which fade into each other and into the open ground. `render_background()` takes them away from the ground of a
   panorama. A floor that is a mesh finds them too: triangles that lie on the ground and face up are a part of it, whichever
-  mesh they are in. Light that comes from below comes from the ground, so there is less of it above its shadow. That is
-  why the directions from above come first.
+  mesh they are in. It can lie a bit lower than that, as the program's own does: corners are rounded to 1/16 pixel, so two
+  surfaces at the same height would show through each other. Light that comes from below comes from the ground, so there is
+  less of it above its shadow. That is why the directions from above come first.
 - **Light on the ground** comes from the same sides. 128 × 128 places on it send out rays, and only to the part of what is
   above them that the box around the scene covers: 64 each below the grid, 32 around it. They lie a step of the grid apart
   below the scene and further and further apart beyond that, the last ones infinitely far away, so there is no border to be
