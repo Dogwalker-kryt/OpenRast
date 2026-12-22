@@ -7,6 +7,7 @@
  *        which is world space unless render_settings_t::environment_turn turns it
  */
 
+#include "../rasterizer/simd/loads.hpp"
 #include "../rasterizer/vector/vec.h"
 #include "environment_sample.hpp"
 #include "lighting.hpp"
@@ -112,15 +113,17 @@ __always_inline reflectance8_t reflectance_lookup(const reflectance_table_t &tab
     const __m256 fy = _mm256_sub_ps(y, y0);
     const __m256i index = _mm256_cvttps_epi32(_mm256_fmadd_ps(y0, _mm256_set1_ps(static_cast<float>(SIZE)), x0));
 
-    const int *entries = reinterpret_cast<const int *>(table.entries);
-    const auto fetch = [&](const int offset) -> reflectance8_t {
-        const __m256i e = _mm256_i32gather_epi32(entries + offset, index, 4);
+    const auto unpack = [](const __m256i e) -> reflectance8_t {
         return {_mm256_cvtepi32_ps(_mm256_srli_epi32(e, 16)), _mm256_cvtepi32_ps(_mm256_and_si256(e, _mm256_set1_epi32(0xFFFF)))};
     };
     const auto blend = [](const reflectance8_t &a, const reflectance8_t &b, const __m256 f) -> reflectance8_t {
         return {_mm256_fmadd_ps(_mm256_sub_ps(b.all, a.all), f, a.all), _mm256_fmadd_ps(_mm256_sub_ps(b.edge, a.edge), f, a.edge)};
     };
-    const reflectance8_t r = blend(blend(fetch(0), fetch(1), fx), blend(fetch(SIZE), fetch(SIZE + 1), fx), fy);
+    const auto row = [&](const int first) {
+        const openrast::simd::two8_t two = openrast::simd::load8_twice(table.entries + first, index);
+        return blend(unpack(two.first), unpack(two.second), fx);
+    };
+    const reflectance8_t r = blend(row(0), row(SIZE), fy);
     const __m256 scale = _mm256_set1_ps(1.0f / 65535.0f);
     return {_mm256_mul_ps(r.all, scale), _mm256_mul_ps(r.edge, scale)};
 }

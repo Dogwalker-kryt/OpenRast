@@ -5,6 +5,7 @@
  * @brief looking up 8 directions at a time in an environment
  */
 
+#include "../rasterizer/simd/loads.hpp"
 #include "environment.hpp"
 #include <immintrin.h>
 
@@ -87,12 +88,11 @@ __always_inline rgb8_t octahedral_sample_level(const octahedral_map_t &map, cons
     const __m256i i00 = _mm256_add_epi32(_mm256_add_epi32(offset, _mm256_mullo_epi32(_mm256_cvttps_epi32(y_floor), stride)),
                                          _mm256_cvttps_epi32(x_floor));
     const __m256i i01 = _mm256_add_epi32(i00, stride);
-    const int *texels = reinterpret_cast<const int *>(map.texels.data());
-    const rgb8_t t00 = rgb9e5_unpack8(_mm256_i32gather_epi32(texels, i00, 4));
-    const rgb8_t t10 = rgb9e5_unpack8(_mm256_i32gather_epi32(texels + 1, i00, 4));
-    const rgb8_t t01 = rgb9e5_unpack8(_mm256_i32gather_epi32(texels, i01, 4));
-    const rgb8_t t11 = rgb9e5_unpack8(_mm256_i32gather_epi32(texels + 1, i01, 4));
-    return rgb_lerp(rgb_lerp(t00, t10, fx), rgb_lerp(t01, t11, fx), fy);
+    const auto row = [&](const __m256i index) {
+        const openrast::simd::two8_t two = openrast::simd::load8_twice(map.texels.data(), index);
+        return rgb_lerp(rgb9e5_unpack8(two.first), rgb9e5_unpack8(two.second), fx);
+    };
+    return rgb_lerp(row(i00), row(i01), fy);
 }
 
 /**

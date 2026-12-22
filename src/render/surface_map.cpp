@@ -4,6 +4,7 @@
  */
 
 #include "surface_map.hpp"
+#include "../rasterizer/simd/loads.hpp"
 #include "lanes.hpp"
 #include "srgb.hpp"
 #include <immintrin.h>
@@ -68,7 +69,7 @@ public:
         }
         const __m256i left = load(&x_.first[x], lanes), right = load(&x_.second[x], lanes);
         const auto row = [this](const uint32_t i, const __m256i columns) {
-            return _mm256_i32gather_epi32(reinterpret_cast<const int *>(&image_->pixels[static_cast<size_t>(i) * image_->width]), columns, 4);
+            return openrast::simd::load8(&image_->pixels[static_cast<size_t>(i) * image_->width], columns);
         };
         t.above_left = row(y_.first[y], left);
         t.above_right = row(y_.first[y], right);

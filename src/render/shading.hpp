@@ -6,6 +6,7 @@
  */
 
 #include "../rasterizer/math/mat4.h"
+#include "../rasterizer/simd/loads.hpp"
 #include "../rasterizer/vector/vec.h"
 #include "lighting.hpp"
 #include "texture_sample.hpp"
@@ -256,25 +257,40 @@ struct shadow8_t {
         const __m256i iy = _mm256_cvttps_epi32(y0);
         const __m256 reference = _mm256_sub_ps(z, bias);
         const __m256 one = _mm256_set1_ps(1.0f);
-        const __m256 far = _mm256_set1_ps(INFINITY);
         const __m256i minus_one = _mm256_set1_epi32(-1);
+        const __m256i jx = _mm256_sub_epi32(ix, minus_one);
+        const __m256i jy = _mm256_sub_epi32(iy, minus_one);
 
-        const auto texel = [&](const int dx, const int dy) {
-            const __m256i cx = _mm256_add_epi32(ix, _mm256_set1_epi32(dx));
-            const __m256i cy = _mm256_add_epi32(iy, _mm256_set1_epi32(dy));
-            const __m256i inside = _mm256_and_si256(
-                _mm256_and_si256(_mm256_cmpgt_epi32(cx, minus_one), _mm256_cmpgt_epi32(size, cx)),
-                _mm256_and_si256(_mm256_cmpgt_epi32(cy, minus_one), _mm256_cmpgt_epi32(size, cy)));
-            const __m256i index = _mm256_add_epi32(_mm256_mullo_epi32(cy, size), cx);
-            // only texels inside get loaded, the others count as nothing in the way
-            const __m256 stored = _mm256_mask_i32gather_ps(far, depth, index, _mm256_castsi256_ps(inside), 4);
-            return _mm256_and_ps(_mm256_cmp_ps(reference, stored, _CMP_LE_OQ), one);
+        const auto within = [&](const __m256i cx, const __m256i cy) {
+            return _mm256_and_si256(_mm256_and_si256(_mm256_cmpgt_epi32(cx, minus_one), _mm256_cmpgt_epi32(size, cx)),
+                                    _mm256_and_si256(_mm256_cmpgt_epi32(cy, minus_one), _mm256_cmpgt_epi32(size, cy)));
         };
-
-        const __m256 t00 = texel(0, 0);
-        const __m256 t10 = texel(1, 0);
-        const __m256 t01 = texel(0, 1);
-        const __m256 t11 = texel(1, 1);
+        // the 4 texels around the place: mostly all of them are inside, or none. outside nothing is in the way
+        const __m256i far = _mm256_castps_si256(_mm256_set1_ps(INFINITY));
+        openrast::simd::two8_t near_row = {far, far}, next_row = {far, far};
+        const __m256i first = within(ix, iy), last = within(jx, jy);
+        if (openrast::simd::all_lanes(_mm256_and_si256(first, last))) {
+            const __m256i index = _mm256_add_epi32(_mm256_mullo_epi32(iy, size), ix);
+            near_row = openrast::simd::load8_twice(depth, index);
+            next_row = openrast::simd::load8_twice(depth, _mm256_add_epi32(index, size));
+        } else {
+            const __m256i others = _mm256_or_si256(within(jx, iy), within(ix, jy));
+            if (_mm256_movemask_epi8(_mm256_or_si256(_mm256_or_si256(first, last), others)) != 0) {
+                // only texels inside get looked at, the others load the first one
+                const auto texel = [&](const __m256i cx, const __m256i cy) {
+                    const __m256i inside = within(cx, cy);
+                    const __m256i index = _mm256_and_si256(_mm256_add_epi32(_mm256_mullo_epi32(cy, size), cx), inside);
+                    return _mm256_blendv_epi8(far, openrast::simd::load8(depth, index), inside);
+                };
+                near_row = {texel(ix, iy), texel(jx, iy)};
+                next_row = {texel(ix, jy), texel(jx, jy)};
+            }
+        }
+        const auto free = [&](const __m256i stored) { return _mm256_and_ps(_mm256_cmp_ps(reference, _mm256_castsi256_ps(stored), _CMP_LE_OQ), one); };
+        const __m256 t00 = free(near_row.first);
+        const __m256 t10 = free(near_row.second);
+        const __m256 t01 = free(next_row.first);
+        const __m256 t11 = free(next_row.second);
         const __m256 top = _mm256_fmadd_ps(fx, _mm256_sub_ps(t10, t00), t00);
         const __m256 bottom = _mm256_fmadd_ps(fx, _mm256_sub_ps(t11, t01), t01);
         // max(nan, 0) is 0: a nan coordinate ends up in shadow instead of making the color nan

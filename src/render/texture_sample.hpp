@@ -5,6 +5,7 @@
  * @brief avx2 texture sampling: nearest, bilinear, trilinear, anisotropic, and the mip level from the derivatives
  */
 
+#include "../rasterizer/simd/loads.hpp"
 #include "texture.hpp"
 #include <immintrin.h>
 #include <cmath>
@@ -150,8 +151,19 @@ __always_inline void set_zero(alpha_slope8_t *t) {
     t->a = t->da_du = t->da_dv = _mm256_setzero_ps();
 }
 
-__always_inline __m256i gather(const texture_t &t, const __m256i index) {
-    return _mm256_i32gather_epi32(reinterpret_cast<const int *>(t.texels.data()), index, 4);
+/**
+ * @brief unpacks the texels first and second in a row, after is first + 1 or wraps around the edge
+ */
+template <typename Texel>
+__always_inline void fetch_two(const texture_t &t, const __m256i row, const __m256i first, const __m256i second, const bool wraps, Texel *a, Texel *b) {
+    if (wraps) {
+        *a = unpack<Texel>(openrast::simd::load8(t.texels.data(), _mm256_add_epi32(row, first)));
+        *b = unpack<Texel>(openrast::simd::load8(t.texels.data(), _mm256_add_epi32(row, second)));
+    } else {
+        const openrast::simd::two8_t two = openrast::simd::load8_twice(t.texels.data(), _mm256_add_epi32(row, first));
+        *a = unpack<Texel>(two.first);
+        *b = unpack<Texel>(two.second);
+    }
 }
 
 } // namespace texture_detail
@@ -178,7 +190,7 @@ __always_inline Texel texture_sample_nearest(const texture_t &t, const __m256 u,
     // u = 1 can come out of the wrap, the clamp keeps it on the last texel
     const __m256i x = clamp_index(_mm256_cvttps_epi32(_mm256_mul_ps(u, _mm256_cvtepi32_ps(w))), _mm256_sub_epi32(w, one));
     const __m256i y = clamp_index(_mm256_cvttps_epi32(_mm256_mul_ps(v, _mm256_cvtepi32_ps(h))), _mm256_sub_epi32(h, one));
-    return unpack<Texel>(gather(t, _mm256_add_epi32(_mm256_mullo_epi32(y, w), x)));
+    return unpack<Texel>(openrast::simd::load8(t.texels.data(), _mm256_add_epi32(_mm256_mullo_epi32(y, w), x)));
 }
 
 /**
@@ -226,11 +238,11 @@ __always_inline Texel texture_sample_bilinear(const texture_t &t, const __m256 u
 
     const __m256i row0 = _mm256_add_epi32(offset, _mm256_mullo_epi32(y0, w));
     const __m256i row1 = _mm256_add_epi32(offset, _mm256_mullo_epi32(y1, w));
-    const Texel t00 = unpack<Texel>(gather(t, _mm256_add_epi32(row0, x0)));
-    const Texel t10 = unpack<Texel>(gather(t, _mm256_add_epi32(row0, x1)));
-    const Texel t01 = unpack<Texel>(gather(t, _mm256_add_epi32(row1, x0)));
-    const Texel t11 = unpack<Texel>(gather(t, _mm256_add_epi32(row1, x1)));
-
+    // two texels next to each other are one load, which is what all lanes have nearly everywhere
+    const bool wraps = !openrast::simd::all_lanes(_mm256_cmpgt_epi32(x1, x0));
+    Texel t00, t10, t01, t11;
+    fetch_two(t, row0, x0, x1, wraps, &t00, &t10);
+    fetch_two(t, row1, x0, x1, wraps, &t01, &t11);
     return blend4(t00, t10, t01, t11, fx, fy, w_float, h_float);
 }
 

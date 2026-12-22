@@ -6,8 +6,10 @@
  */
 
 #include "../image/image.hpp"
+#include "../rasterizer/simd/loads.hpp"
 #include "environment_sample.hpp"
 #include <immintrin.h>
+#include <cstdint>
 
 namespace openrast {
 
@@ -84,13 +86,19 @@ __always_inline rgb8_t panorama_sample(const hdr_image_t &panorama, const __m256
     const __m256 high_right = _mm256_sub_ps(fx, low_right);
     const __m256 high_left = _mm256_sub_ps(_mm256_sub_ps(_mm256_set1_ps(1.0f), fy), high_right);
     rgb8_t sum = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
-    const auto add = [&](const __m256i start, const __m256i offset, const __m256 share) {
-        add_rgbe(&sum, _mm256_i32gather_epi32(reinterpret_cast<const int *>(panorama.pixels.data()), _mm256_add_epi32(start, offset), 4), share);
+    // two pixels next to each other are one load, which is what all lanes have nearly everywhere
+    const bool wraps = !openrast::simd::all_lanes(_mm256_cmpgt_epi32(right, left));
+    const auto add = [&](const __m256i start, const __m256 left_share, const __m256 right_share) {
+        const uint32_t *pixels = panorama.pixels.data();
+        const __m256i first = _mm256_add_epi32(start, left);
+        openrast::simd::two8_t two;
+        if (wraps) two = {openrast::simd::load8(pixels, first), openrast::simd::load8(pixels, _mm256_add_epi32(start, right))};
+        else two = openrast::simd::load8_twice(pixels, first);
+        add_rgbe(&sum, two.first, left_share);
+        add_rgbe(&sum, two.second, right_share);
     };
-    add(top, left, high_left);
-    add(top, right, high_right);
-    add(bottom, left, low_left);
-    add(bottom, right, low_right);
+    add(top, high_left, high_right);
+    add(bottom, low_left, low_right);
     return sum;
 }
 
