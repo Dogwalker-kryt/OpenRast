@@ -78,6 +78,7 @@ set(OPENRAST_CORE_SOURCES
     src/render/shadow_map.cpp
     src/render/environment.cpp
     src/render/panorama.cpp
+    src/render/sky.cpp
     src/render/thread_pool.cpp
     src/render/cpus.cpp
     src/render/material.cpp
@@ -149,6 +150,7 @@ if(OPENRAST_BUILD_TESTS)
         tests/test_environment.cpp
         tests/test_pbr.cpp
         tests/test_background.cpp
+        tests/test_sky.cpp
         tests/test_materials.cpp
         tests/test_thread_pool.cpp
     )

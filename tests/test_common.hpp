@@ -72,5 +72,6 @@ void run_gltf_tests();
 void run_environment_tests();
 void run_pbr_tests();
 void run_background_tests();
+void run_sky_tests();
 void run_material_tests();
 void run_thread_pool_tests();
