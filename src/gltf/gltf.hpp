@@ -24,6 +24,7 @@ namespace openrast {
  *       KHR_materials_pbrSpecularGlossiness are converted; images as PNG or JPEG, inside the file or next to it; the
  *       instances of EXT_mesh_gpu_instancing. primitives without normals get flat ones, as the glTF specification says.
  *       animations, skins and morph targets are left out: a model shows as it is without them
+ * @note several images are decoded side by side, on threads that end before this returns
  * @param model gets zeroed and filled, must be freed with obj_free() even on failure
  * @param warnings what was left out, each once and at most about a hundred: points and lines, images that can't be
  *        read, a normal or occlusion map read with other texture coordinates than the texture, lights, ...

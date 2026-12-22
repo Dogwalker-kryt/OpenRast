@@ -5,10 +5,12 @@
  * @brief persistent worker threads that run one job at a time on all threads
  */
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <mutex>
 #include <thread>
 #include <type_traits>
@@ -25,6 +27,7 @@ class thread_pool_t {
 public:
     /**
      * @param thread_count threads including the one calling run(), 0 = one per physical core
+     * @note where the system doesn't let the program start that many, the pool gets by with fewer: size() says how many
      */
     explicit thread_pool_t(unsigned thread_count);
     ~thread_pool_t();
@@ -36,7 +39,8 @@ public:
 
     /**
      * @brief calls job(thread_index) once on every thread, the caller is thread 0. returns when all calls returned
-     * @note not reentrant, job must not call run() itself
+     * @note not reentrant, job must not call run() itself. when calls throw, the first exception is thrown again here,
+     *       after all of them ended
      */
     template <typename Job>
     void run(Job &&job) {
@@ -52,6 +56,7 @@ public:
      * @brief calls body(item, thread_index) for every item in [0, count), threads take the next free item
      *        when they are done with one, so items may take very different time. a single item runs on the
      *        calling thread (thread_index 0) without waking the others
+     * @note after an exception the items nobody took yet are left out, run() throws it again
      */
     template <typename Body>
     void parallel_for(const size_t count, Body &&body) {
@@ -63,9 +68,14 @@ public:
         }
         std::atomic<size_t> next{0};
         run([&](const unsigned thread) {
-            for (size_t item = next.fetch_add(1, std::memory_order_relaxed); item < count;
-                 item = next.fetch_add(1, std::memory_order_relaxed)) {
-                body(item, thread);
+            try {
+                for (size_t item = next.fetch_add(1, std::memory_order_relaxed); item < count;
+                     item = next.fetch_add(1, std::memory_order_relaxed)) {
+                    body(item, thread);
+                }
+            } catch (...) {
+                next.store(count, std::memory_order_relaxed);
+                throw;
             }
         });
     }
@@ -86,9 +96,10 @@ private:
     using job_fn_t = void (*)(void *, unsigned);
 
     void run_erased(job_fn_t fn, void *context);
+    void call_job(unsigned thread) noexcept;
     void worker_loop(unsigned index);
 
-    unsigned thread_count_;
+    unsigned thread_count_ = 1;
     std::vector<std::thread> workers_;
 
     std::mutex mutex_;
@@ -102,6 +113,24 @@ private:
 
     job_fn_t job_fn_ = nullptr;
     void *job_context_ = nullptr;
+    std::exception_ptr error_; // the first one a job threw
 };
+
+/**
+ * @brief calls body(item) for every item in [0, count) on threads started just for this. for a few items that take
+ *        milliseconds each, the images of a model for example: a pool that is there already starts them much faster
+ * @param threads at most, 0 = one per physical core. there are never more than items
+ * @note an exception of a body is thrown again here, like thread_pool_t::parallel_for() does
+ */
+template <typename Body>
+void parallel_for(const size_t count, const unsigned threads, Body &&body) {
+    if (count <= 1 || threads == 1) {
+        for (size_t item = 0; item < count; ++item) body(item);
+        return;
+    }
+    const size_t most = threads == 0 ? thread_pool_t::physical_cores() : threads;
+    thread_pool_t pool(static_cast<unsigned>(std::min(count, most)));
+    pool.parallel_for(count, [&body](const size_t item, unsigned) { body(item); });
+}
 
 } // namespace openrast

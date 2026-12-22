@@ -76,6 +76,7 @@ struct mesh_t {
 
 /**
  * @brief fan triangulates the faces, picks a normal for every corner and merges equal corners into shared vertices
+ * @note the textures are built side by side, on threads that end before this returns
  * @param library materials of the model from materials_load(), can be null. textures of all kinds come from its images
  * @param crease_angle radians, corners without a vn from the file average the normals of the faces around them
  *        that are within this angle of their own face, so a cube keeps hard edges and a sphere gets smooth

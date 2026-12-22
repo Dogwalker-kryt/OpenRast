@@ -8,6 +8,7 @@
 #include "gltf.hpp"
 #include "json.hpp"
 #include "../image/image.hpp"
+#include "../render/image_jobs.hpp"
 #include "../render/normal_map.hpp"
 #include "../render/surface_map.hpp"
 #include <algorithm>
@@ -20,6 +21,7 @@
 #include <new>
 #include <set>
 #include <stdexcept>
+#include <utility>
 
 namespace openrast {
 
@@ -930,96 +932,170 @@ struct reader_t {
     }
 
     /**
-     * @brief an image of the file, decoded when the first material asks for it
+     * @brief what a material says about itself
+     */
+    struct description_t {
+        std::string name;
+        std::string label; // in warnings
+        bool convert;      // it only has the older specular and glossiness model
+        // the textures it is drawn with, in the order they say which texture coordinates count. null values for those it
+        // doesn't have and those that would change nothing
+        const json_t *color;
+        const json_t *normal;
+        const json_t *shine;
+        const json_t *occlusion;
+        const json_t *emissive;
+        float occlusion_strength;
+        vec3f_t emitted; // the light it gives off, linear
+    };
+
+    static description_t describe(const json_t &json, const size_t index) {
+        static const json_t none;
+        const bool named = json["name"].is_string() && !json["name"].string.empty();
+        const json_t &pbr = json["pbrMetallicRoughness"];
+        const json_t &glossy = json["extensions"]["KHR_materials_pbrSpecularGlossiness"];
+
+        description_t d;
+        d.name = named ? json["name"].string : "material " + number_text(index);
+        d.label = named ? "material " + d.name : d.name;
+        d.convert = glossy.is_object() && pbr["baseColorFactor"].is_null() && pbr["baseColorTexture"].is_null();
+        d.color = &(d.convert ? glossy["diffuseTexture"] : pbr["baseColorTexture"]);
+        d.normal = &json["normalTexture"];
+        d.shine = &(d.convert ? glossy["specularGlossinessTexture"] : pbr["metallicRoughnessTexture"]);
+        d.occlusion_strength = share_of(json["occlusionTexture"]["strength"], 1.0);
+        d.occlusion = d.occlusion_strength > 0.0f ? &json["occlusionTexture"] : &none;
+
+        double factor[3] = {0.0, 0.0, 0.0};
+        get_numbers(json["emissiveFactor"], 3, factor);
+        const double strength = json["extensions"]["KHR_materials_emissive_strength"]["emissiveStrength"].number_or(1.0);
+        const auto light = [&](const double c) { return static_cast<float>(std::max(0.0, std::min(c * (std::isfinite(strength) ? strength : 1.0), 1e6))); };
+        d.emitted = {light(factor[0]), light(factor[1]), light(factor[2])};
+        // without a color it gives off no light, whatever the texture says
+        d.emissive = d.emitted.x > 0.0f || d.emitted.y > 0.0f || d.emitted.z > 0.0f ? &json["emissiveTexture"] : &none;
+        return d;
+    }
+
+    /**
+     * @brief an image of the file
      */
     struct source_t {
-        bool tried = false;
-        image_t image;    // empty when it couldn't be read
-        std::string name; // the path when it came from a file
+        image_t image;    // empty when it can't be read
+        std::string name; // the path when it came from a file, empty when no material uses it
+        std::string why;  // it can't be read
     };
     std::vector<source_t> sources;
 
     /**
-     * @return null when it couldn't be read
+     * @brief decodes the images the materials use, side by side
      */
-    const image_t *source(const size_t index) {
-        source_t &s = sources[index];
-        if (s.tried) return s.image.pixels.empty() ? nullptr : &s.image;
-        s.tried = true;
-        s.name = "image " + number_text(index);
-
-        const json_t &json = doc["images"][index];
-        std::vector<uint8_t> bytes;
-        std::string why;
-        bool ok = false;
-        if (json["uri"].is_string()) {
-            ok = load_uri(json["uri"].string, &bytes, &why, &s.name);
-        } else if (!json["bufferView"].is_null()) {
+    void decode_images(const std::vector<description_t> &descriptions) {
+        struct encoded_t {
+            source_t *source;
+            const std::string *uri; // null when it is in a buffer
             const uint8_t *data;
             size_t size;
-            size_t stride;
-            std::string earlier;
-            std::swap(earlier, *error);
-            ok = view(json["bufferView"], &data, &size, &stride);
-            if (ok) bytes.assign(data, data + size);
-            // a broken image only costs the texture, not the model
-            if (!ok) why = *error;
-            std::swap(earlier, *error);
-        } else {
-            why = "it has neither uri nor bufferView";
+        };
+        std::vector<encoded_t> encoded;
+        size_t bytes_to_decode = 0;
+
+        // where they are, one after the other: view() reads the buffers when they are asked for the first time
+        sources.resize(doc["images"].size());
+        for (const description_t &d : descriptions) {
+            for (const json_t *info : {d.color, d.normal, d.shine, d.occlusion, d.emissive}) {
+                size_t texture;
+                size_t index;
+                if (!get_index((*info)["index"], doc["textures"].size(), &texture) ||
+                    !get_index(doc["textures"][texture]["source"], doc["images"].size(), &index) || !sources[index].name.empty()) {
+                    continue;
+                }
+                source_t &s = sources[index];
+                s.name = "image " + number_text(index);
+                const json_t &json = doc["images"][index];
+                if (json["uri"].is_string()) {
+                    const std::string &uri = json["uri"].string;
+                    encoded.push_back({&s, &uri, nullptr, 0});
+                    // files get opened by the threads too, it takes their size to be worth it
+                    bytes_to_decode += uri.compare(0, 5, "data:") == 0 ? uri.size() : PARALLEL_IMAGE_BYTES;
+                } else if (!json["bufferView"].is_null()) {
+                    const uint8_t *data;
+                    size_t size;
+                    size_t stride;
+                    std::string earlier;
+                    std::swap(earlier, *error);
+                    if (view(json["bufferView"], &data, &size, &stride)) {
+                        encoded.push_back({&s, nullptr, data, size});
+                        bytes_to_decode += size;
+                    } else {
+                        // a broken image only costs the texture, not the model
+                        s.why = *error;
+                    }
+                    std::swap(earlier, *error);
+                } else {
+                    s.why = "it has neither uri nor bufferView";
+                }
+            }
         }
 
-        if (!ok || !image_decode(bytes.data(), bytes.size(), s.name.c_str(), &s.image, &why)) {
-            warn(s.name + ": " + why + ", its materials get no texture");
-            s.image = {};
-            return nullptr;
-        }
-        return &s.image;
-    }
-
-    /**
-     * @brief which images the ones in library->images were made from, how and with which numbers, to make each once
-     */
-    enum recipe_t : uint32_t { FROM_COLOR, FROM_NORMALS, FROM_SURFACE, CONVERTED_COLOR, CONVERTED_SURFACE };
-    std::map<std::vector<uint32_t>, int> made;
-
-    template <typename Make>
-    int add_image(const std::vector<uint32_t> &recipe, const size_t first_source, material_library_t *library, const Make &make) {
-        const auto entry = made.try_emplace(recipe, static_cast<int>(library->images.size()));
-        if (entry.second) {
-            library->images.push_back(make());
-            library->image_paths.push_back(sources[first_source].name);
-        }
-        return entry.first->second;
-    }
-
-    /**
-     * @brief an image as it is
-     */
-    int add_plain_image(const int source_index, material_library_t *library) {
-        const size_t index = static_cast<size_t>(source_index);
-        return add_image({FROM_COLOR, static_cast<uint32_t>(index)}, index, library, [&] { return sources[index].image; });
-    }
-
-    /**
-     * @brief a surface map of the occlusion and the roughness and metallic image of a material, -1 for none
-     */
-    int add_surface_image(const int occlusion, const float occlusion_strength, const int roughness, material_library_t *library) {
-        if (occlusion < 0 && roughness < 0) return -1;
-        // most files have the occlusion in the red channel of the other image, which has nothing else there. then it is
-        // what the shader wants already
-        if (occlusion == roughness && occlusion_strength == 1.0f) return add_plain_image(roughness, library);
-
-        const float strength = occlusion >= 0 ? occlusion_strength : 1.0f;
-        return add_image({FROM_SURFACE, static_cast<uint32_t>(roughness), static_cast<uint32_t>(occlusion), bits_of(strength)},
-                         static_cast<size_t>(roughness >= 0 ? roughness : occlusion), library,
-                         [&] { return surface_map_build({decoded(occlusion), 16}, strength, {decoded(roughness), 8}, {decoded(roughness), 0}); });
+        parallel_for(encoded.size(), bytes_to_decode < PARALLEL_IMAGE_BYTES ? 1 : 0, [&](const size_t i) {
+            const encoded_t &e = encoded[i];
+            source_t &s = *e.source;
+            std::vector<uint8_t> bytes;
+            if (e.uri && !load_uri(*e.uri, &bytes, &s.why, &s.name)) return;
+            if (!image_decode(e.uri ? bytes.data() : e.data, e.uri ? bytes.size() : e.size, s.name.c_str(), &s.image, &s.why)) s.image = {};
+        });
     }
 
     /**
      * @brief the image of a source, null for -1
      */
     const image_t *decoded(const int source_index) const { return source_index >= 0 ? &sources[static_cast<size_t>(source_index)].image : nullptr; }
+
+    /**
+     * @brief which images the ones in the library are made from, how and with which numbers, to make each once
+     */
+    enum recipe_t : uint32_t { FROM_COLOR, FROM_NORMALS, FROM_SURFACE, CONVERTED_COLOR, CONVERTED_SURFACE };
+    std::map<std::vector<uint32_t>, int> made;
+
+    /**
+     * @brief the index of the image a recipe makes
+     * @param from the source that gives it its name
+     * @return true when it is new, the caller then adds the job that makes it
+     */
+    bool index_for(const std::vector<uint32_t> &recipe, const int from, image_jobs_t *jobs, int *index) {
+        const auto entry = made.try_emplace(recipe, 0);
+        if (entry.second) entry.first->second = jobs->reserve(sources[static_cast<size_t>(from)].name);
+        *index = entry.first->second;
+        return entry.second;
+    }
+
+    /**
+     * @brief an image as it is
+     */
+    int add_plain_image(const int source, image_jobs_t *jobs) {
+        int index;
+        if (index_for({FROM_COLOR, static_cast<uint32_t>(source)}, source, jobs, &index)) jobs->add_move(index, &sources[static_cast<size_t>(source)].image);
+        return index;
+    }
+
+    /**
+     * @brief a surface map of the occlusion and the roughness and metallic image of a material, -1 for none
+     */
+    int add_surface_image(const int occlusion, const float occlusion_strength, const int roughness, image_jobs_t *jobs) {
+        if (occlusion < 0 && roughness < 0) return -1;
+        // most files have the occlusion in the red channel of the other image, which has nothing else there. then it is
+        // what the shader wants already
+        if (occlusion == roughness && occlusion_strength == 1.0f) return add_plain_image(roughness, jobs);
+
+        const float strength = occlusion >= 0 ? occlusion_strength : 1.0f;
+        int index;
+        if (index_for({FROM_SURFACE, static_cast<uint32_t>(roughness), static_cast<uint32_t>(occlusion), bits_of(strength)},
+                      roughness >= 0 ? roughness : occlusion, jobs, &index)) {
+            jobs->add([this, index, occlusion, strength, roughness](std::vector<image_t> &images) {
+                images[static_cast<size_t>(index)] = surface_map_build({decoded(occlusion), 16}, strength, {decoded(roughness), 8}, {decoded(roughness), 0});
+            });
+        }
+        return index;
+    }
 
     static uint32_t bits_of(const float v) {
         uint32_t bits;
@@ -1060,7 +1136,12 @@ struct reader_t {
             warn("texture " + number_text(texture) + " has no PNG or JPEG image (KTX2 and WebP are not supported), its materials get no texture");
             return false;
         }
-        return source(*image) != nullptr;
+        const source_t &source = sources[*image];
+        if (source.image.pixels.empty()) {
+            warn(source.name + ": " + source.why + ", its materials get no texture");
+            return false;
+        }
+        return true;
     }
 
     /**
@@ -1076,14 +1157,18 @@ struct reader_t {
         library->default_surface.metallic = 1.0f;
         library->default_surface.roughness = 1.0f;
 
-        sources.resize(doc["images"].size());
         const json_t &materials = doc["materials"];
+        std::vector<description_t> descriptions;
+        descriptions.reserve(materials.size());
+        for (size_t i = 0; i < materials.size(); ++i) descriptions.push_back(describe(materials[i], i));
+        decode_images(descriptions);
+
+        image_jobs_t jobs(library);
         for (size_t i = 0; i < materials.size(); ++i) {
             const json_t &json = materials[i];
-            const bool named = json["name"].is_string() && !json["name"].string.empty();
-            const std::string name = named ? json["name"].string : "material " + number_text(i);
-            const std::string label = named ? "material " + name : name; // in warnings
-            names->push_back(name);
+            const description_t &d = descriptions[i];
+            const std::string &label = d.label;
+            names->push_back(d.name);
 
             // the image of a texture the material has, -1 when there is none or it can't be used. all of them are read
             // with the texture coordinates of the first one
@@ -1109,47 +1194,40 @@ struct reader_t {
             material_t material;
             const json_t &pbr = json["pbrMetallicRoughness"];
             const json_t &glossy = json["extensions"]["KHR_materials_pbrSpecularGlossiness"];
-            const bool convert = glossy.is_object() && pbr["baseColorFactor"].is_null() && pbr["baseColorTexture"].is_null();
             double factor[4] = {1.0, 1.0, 1.0, 1.0};
-            const bool has_factor = get_numbers(convert ? glossy["diffuseFactor"] : pbr["baseColorFactor"], 4, factor);
-            const int color = image_of(convert ? glossy["diffuseTexture"] : pbr["baseColorTexture"], "texture");
-            if (!convert && has_factor) material.diffuse = {linear_to_srgb(factor[0]), linear_to_srgb(factor[1]), linear_to_srgb(factor[2])};
-            if (!convert && color >= 0) material.image = add_plain_image(color, library);
+            const bool has_factor = get_numbers(d.convert ? glossy["diffuseFactor"] : pbr["baseColorFactor"], 4, factor);
+            const int color = image_of(*d.color, "texture");
+            if (!d.convert && has_factor) material.diffuse = {linear_to_srgb(factor[0]), linear_to_srgb(factor[1]), linear_to_srgb(factor[2])};
+            if (!d.convert && color >= 0) material.image = add_plain_image(color, &jobs);
 
-            const json_t &normal = json["normalTexture"];
-            const int normals = image_of(normal, "normal map");
+            const int normals = image_of(*d.normal, "normal map");
             if (normals >= 0) {
-                const float number = static_cast<float>(normal["scale"].number_or(1.0));
+                const float number = static_cast<float>((*d.normal)["scale"].number_or(1.0));
                 const float scale = std::isfinite(number) ? number : 1.0f;
-                material.normal_image = add_image({FROM_NORMALS, static_cast<uint32_t>(normals), bits_of(scale)}, static_cast<size_t>(normals), library,
-                                                  [&] { return normal_map_from_normals(*decoded(normals), scale); });
+                int index;
+                if (index_for({FROM_NORMALS, static_cast<uint32_t>(normals), bits_of(scale)}, normals, &jobs, &index)) {
+                    jobs.add([this, index, normals, scale](std::vector<image_t> &images) {
+                        images[static_cast<size_t>(index)] = normal_map_from_normals(*decoded(normals), scale);
+                    });
+                }
+                material.normal_image = index;
             }
 
             // the first map says which texture coordinates count, so the order of these lines matters
-            const int shine = image_of(convert ? glossy["specularGlossinessTexture"] : pbr["metallicRoughnessTexture"], convert ? "specular map" : "roughness map");
-            const float occlusion_strength = share_of(json["occlusionTexture"]["strength"], 1.0);
-            const int occlusion = occlusion_strength > 0.0f ? image_of(json["occlusionTexture"], "occlusion map") : -1;
-            if (convert) {
-                add_specular_glossiness(glossy, factor, color, shine, occlusion, occlusion_strength, library, &material);
+            const int shine = image_of(*d.shine, d.convert ? "specular map" : "roughness map");
+            const int occlusion = image_of(*d.occlusion, "occlusion map");
+            if (d.convert) {
+                add_specular_glossiness(glossy, factor, color, shine, occlusion, d.occlusion_strength, &jobs, &material);
             } else {
                 material.surface.metallic = share_of(pbr["metallicFactor"], 1.0);
                 material.surface.roughness = share_of(pbr["roughnessFactor"], 1.0);
-                material.surface.surface_map = add_surface_image(occlusion, occlusion_strength, shine, library);
+                material.surface.surface_map = add_surface_image(occlusion, d.occlusion_strength, shine, &jobs);
             }
 
-            // the light it gives off. without a color there is none, whatever the texture says
-            double emissive[3] = {0.0, 0.0, 0.0};
-            get_numbers(json["emissiveFactor"], 3, emissive);
-            const double strength = json["extensions"]["KHR_materials_emissive_strength"]["emissiveStrength"].number_or(1.0);
-            const auto light = [&](const double c) { return static_cast<float>(std::max(0.0, std::min(c * (std::isfinite(strength) ? strength : 1.0), 1e6))); };
-            const vec3f_t emitted = {light(emissive[0]), light(emissive[1]), light(emissive[2])};
-            if (emitted.x > 0.0f || emitted.y > 0.0f || emitted.z > 0.0f) {
-                const json_t &emissive_json = json["emissiveTexture"];
-                const int image = image_of(emissive_json, "emissive map");
-                if (image >= 0) material.surface.emissive_map = add_plain_image(image, library);
-                // a map that is missing only had some places shine, not everything
-                if (image >= 0 || !emissive_json.is_object()) material.surface.emissive = emitted;
-            }
+            const int emissive = image_of(*d.emissive, "emissive map");
+            if (emissive >= 0) material.surface.emissive_map = add_plain_image(emissive, &jobs);
+            // a map that is missing only had some places shine, not everything
+            if (emissive >= 0 || !d.emissive->is_object()) material.surface.emissive = d.emitted;
 
             // a cutout: solid where the alpha of the factor times the texture is at least alphaCutoff. the
             // factor moves into the cutoff the texture's alpha gets, without a texture it decides alone
@@ -1172,6 +1250,10 @@ struct reader_t {
             library->materials.push_back(material);
             material_uses.push_back(use);
         }
+
+        size_t texels = 0;
+        for (const source_t &s : sources) texels += s.image.pixels.size();
+        jobs.run(texels);
         sources = {}; // what the materials need of them is in the library now
     }
 
@@ -1181,7 +1263,7 @@ struct reader_t {
      * @param color, specular, occlusion its images, -1 for none
      */
     void add_specular_glossiness(const json_t &json, const double (&diffuse)[4], const int color, const int specular, const int occlusion,
-                                 const float occlusion_strength, material_library_t *library, material_t *material) {
+                                 const float occlusion_strength, image_jobs_t *jobs, material_t *material) {
         const auto linear = [](const double v) { return static_cast<float>(std::max(0.0, std::min(v, 1.0))); };
         double mirrored[3] = {1.0, 1.0, 1.0};
         get_numbers(json["specularFactor"], 3, mirrored);
@@ -1198,31 +1280,34 @@ struct reader_t {
         if (specular < 0 && (color < 0 || surface.metallic == 0.0f)) {
             // one specular color for all of it: either there are no images, or it is no metal whatever the diffuse color is
             material->diffuse = {linear_to_srgb(base.x), linear_to_srgb(base.y), linear_to_srgb(base.z)};
-            if (color >= 0) material->image = add_plain_image(color, library);
-            surface.surface_map = add_surface_image(occlusion, occlusion_strength, -1, library);
+            if (color >= 0) material->image = add_plain_image(color, jobs);
+            surface.surface_map = add_surface_image(occlusion, occlusion_strength, -1, jobs);
             return;
         }
 
         // the images get the numbers of the material too
-        image_t base_image, surface_image;
-        const auto convert = [&] {
-            if (base_image.pixels.empty()) metallic_from_specular(s, &base_image, &surface_image);
-        };
         std::vector<uint32_t> recipe = {CONVERTED_COLOR, static_cast<uint32_t>(color), static_cast<uint32_t>(specular), bits_of(s.diffuse.x),
                                         bits_of(s.diffuse.y), bits_of(s.diffuse.z), bits_of(s.specular.x), bits_of(s.specular.y), bits_of(s.specular.z),
                                         bits_of(s.glossiness)};
-        const size_t first = static_cast<size_t>(color >= 0 ? color : specular);
-        material->image = add_image(recipe, first, library, [&] {
-            convert();
-            return base_image;
-        });
+        const int from = color >= 0 ? color : specular;
+        int base_index;
+        int surface_index;
+        const bool new_base = index_for(recipe, from, jobs, &base_index);
         recipe[0] = CONVERTED_SURFACE;
         recipe.push_back(static_cast<uint32_t>(occlusion));
         recipe.push_back(bits_of(occlusion_strength));
-        surface.surface_map = add_image(recipe, first, library, [&] {
-            convert();
-            return occlusion >= 0 ? surface_map_build({decoded(occlusion), 16}, occlusion_strength, {&surface_image, 8}, {&surface_image, 0}) : surface_image;
-        });
+        const bool new_surface = index_for(recipe, from, jobs, &surface_index);
+        if (new_base || new_surface) {
+            jobs->add([this, s, occlusion, occlusion_strength, new_base, base_index, new_surface, surface_index](std::vector<image_t> &images) {
+                image_t base_image, surface_image;
+                metallic_from_specular(s, &base_image, &surface_image);
+                if (occlusion >= 0) surface_image = surface_map_build({decoded(occlusion), 16}, occlusion_strength, {&surface_image, 8}, {&surface_image, 0});
+                if (new_base) images[static_cast<size_t>(base_index)] = std::move(base_image);
+                if (new_surface) images[static_cast<size_t>(surface_index)] = std::move(surface_image);
+            });
+        }
+        material->image = base_index;
+        surface.surface_map = surface_index;
         surface.metallic = 1.0f;
         surface.roughness = 1.0f;
     }

@@ -122,6 +122,7 @@ bool read_file(const std::string &path, std::vector<uint8_t> *bytes);
  *       statements with normal_map_from_normals(). map_Pr and map_Pm become one image with surface_map_build(): the
  *       channel is the one -imfchan names (r, g, b or m), without it green for roughness and blue for metallic, where
  *       images with both of them have it. a gray image is the same in every channel
+ * @note several images are read side by side, on threads that end before this returns
  * @param warnings missing or broken files, the materials affected fall back to white without texture (or without
  *        normal map, ...)
  * @return false only when out of memory

@@ -5,6 +5,7 @@
 
 #include "material.hpp"
 #include "c_numbers.hpp"
+#include "image_jobs.hpp"
 #include "normal_map.hpp"
 #include "surface_map.hpp"
 #include <dirent.h>
@@ -16,10 +17,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
+#include <map>
 #include <memory>
 #include <new>
+#include <set>
 #include <sstream>
 #include <strings.h>
+#include <tuple>
+#include <utility>
 
 namespace openrast {
 
@@ -375,167 +380,62 @@ bool materials_load(const char *obj_path, const obj_model *model, material_libra
         }
     }
 
-    // every image once: textures by path, normal maps by path, kind and multiplier
-    struct loaded_t {
-        std::string path;
-        bool normal_map;
-        bool forced_normal_map;
-        float multiplier;
-        int image;
+    // what the materials of the model say, and where the files of their maps are
+    struct description_t {
+        const mtl_material_t *mtl = nullptr; // null when no mtllib has the material
+        std::string diffuse, alpha, bump, roughness, metallic, emissive; // empty when there is no such file
     };
-    std::vector<loaded_t> loaded;
-
-    // the index in library->images of the file, as a texture or turned into a normal map, -1 when it can't be read
-    const auto load_texture = [&](const std::string &directory, const std::string &file, const char *material_name, const bool normal_map,
-                                  const bool forced_normal_map, const float multiplier) {
-        const std::string path = locate(directory, file);
-        if (path.empty()) {
-            warnings->push_back(std::string(normal_map ? "bump map " : "texture ") + file + " of material " + material_name + " not found");
-            return -1;
-        }
-        for (const loaded_t &l : loaded) {
-            if (l.path == path && l.normal_map == normal_map &&
-                (!normal_map || (l.forced_normal_map == forced_normal_map && std::memcmp(&l.multiplier, &multiplier, sizeof(float)) == 0))) {
-                return l.image;
-            }
-        }
-
+    std::vector<description_t> descriptions(model->material_name_count);
+    struct file_t {
         image_t image;
         std::string error;
-        int index = -1;
-        if (!image_load(path.c_str(), &image, &error)) {
-            warnings->push_back(std::string(normal_map ? "bump map " : "texture ") + path + ": " + error);
-        } else {
-            if (normal_map) {
-                image = !forced_normal_map && image_is_gray(image) ? normal_map_from_heights(image, multiplier)
-                                                                   : normal_map_from_normals(image, multiplier);
-            }
-            index = static_cast<int>(library->images.size());
-            library->images.push_back(std::move(image));
-            library->image_paths.push_back(path);
-        }
-        // a broken file gets its warning only once too
-        loaded.push_back({path, normal_map, forced_normal_map, multiplier, index});
-        return index;
+        bool ok = false;
     };
-
-    // roughness and metallic maps, each combination once
-    struct surface_maps_t {
-        std::string roughness_path;
-        std::string metallic_path;
-        char roughness_channel;
-        char metallic_channel;
-        int image;
-        bool has_roughness; // the file could be read
-        bool has_metallic;
-    };
-    std::vector<surface_maps_t> surface_maps;
-
-    // puts them into one image in library->images
-    const auto load_surface_map = [&](const std::string &directory, const mtl_material_t &mtl, const char *material_name) -> surface_maps_t {
-        const auto locate_map = [&](const mtl_map_t &map, const char *kind) {
-            const std::string path = locate(directory, map.file);
-            if (path.empty() && !map.file.empty()) warnings->push_back(std::string(kind) + " map " + map.file + " of material " + material_name + " not found");
+    std::map<std::string, file_t> files; // by path
+    for (size_t i = 0; i < model->material_name_count; ++i) {
+        const auto found = std::find_if(parsed.begin(), parsed.end(), [&](const parsed_t &p) { return p.material.name == model->material_names[i]; });
+        if (found == parsed.end()) continue;
+        const auto path_of = [&](const mtl_map_t &map) {
+            std::string path = locate(found->directory, map.file);
+            if (!path.empty()) files.try_emplace(path);
             return path;
         };
-        surface_maps_t maps = {locate_map(mtl.roughness_map, "roughness"), locate_map(mtl.metallic_map, "metallic"), mtl.roughness_map.channel,
-                               mtl.metallic_map.channel, -1, false, false};
-        for (const surface_maps_t &m : surface_maps) {
-            if (m.roughness_path == maps.roughness_path && m.metallic_path == maps.metallic_path && m.roughness_channel == maps.roughness_channel &&
-                m.metallic_channel == maps.metallic_channel) {
-                return m;
-            }
-        }
+        const mtl_material_t &mtl = found->material;
+        descriptions[i] = {&mtl, path_of(mtl.diffuse_map), path_of(mtl.alpha_map), path_of(mtl.bump_map), path_of(mtl.roughness_map), path_of(mtl.metallic_map),
+                           path_of(mtl.emissive_map)};
+    }
 
-        image_t images[2];
-        const auto load_map = [&](const std::string &path, const char *kind, image_t *image) {
-            std::string error;
-            if (path.empty()) return false;
-            if (image_load(path.c_str(), image, &error)) return true;
-            warnings->push_back(std::string(kind) + " map " + path + ": " + error);
-            return false;
-        };
-        const bool same_file = maps.roughness_path == maps.metallic_path;
-        maps.has_roughness = load_map(maps.roughness_path, "roughness", &images[0]);
-        maps.has_metallic = same_file ? maps.has_roughness : load_map(maps.metallic_path, "metallic", &images[1]);
-        if (maps.has_roughness || maps.has_metallic) {
-            const image_t &metallic = images[same_file ? 0 : 1];
-            maps.image = static_cast<int>(library->images.size());
-            library->images.push_back(surface_map_build({}, 0.0f, maps.has_roughness ? map_channel(images[0], maps.roughness_channel, 8) : image_channel_t{},
-                                                        maps.has_metallic ? map_channel(metallic, maps.metallic_channel, 0) : image_channel_t{}));
-            library->image_paths.push_back(maps.has_roughness ? maps.roughness_path : maps.metallic_path);
-        }
-        surface_maps.push_back(maps);
-        return maps;
-    };
+    // each of them once, side by side
+    std::vector<std::pair<const std::string, file_t> *> to_decode;
+    to_decode.reserve(files.size());
+    for (auto &file : files) to_decode.push_back(&file);
+    parallel_for(to_decode.size(), 0, [&](const size_t i) {
+        file_t &file = to_decode[i]->second;
+        file.ok = image_load(to_decode[i]->first.c_str(), &file.image, &file.error);
+    });
 
-    // cutout textures, each combination once: the color of map_Kd (white without one) and the alpha of map_d
-    struct cutout_t {
-        std::string color_path;
-        std::string alpha_path;
-        char channel;
-        int image;
-    };
-    std::vector<cutout_t> cutouts;
+    // which files the images in the library are made from, how and with which numbers, to make each once
+    enum recipe_t { PLAIN, NORMAL_MAP, CUTOUT, SURFACE };
+    std::map<std::tuple<recipe_t, std::string, std::string, char, char, uint32_t>, int> made;
+    image_jobs_t jobs(library);
 
-    // the index in library->images, -1 when a file is missing or broken: then the material gets its plain texture
-    const auto cutout_texture = [&](const std::string &directory, const std::string &color_file, const std::string &alpha_file,
-                                    const char channel, const char *material_name) {
-        const std::string alpha_path = locate(directory, alpha_file);
-        if (alpha_path.empty()) {
-            warnings->push_back("alpha map " + alpha_file + " of material " + material_name + " not found");
-            return -1;
-        }
-        // a missing map_Kd gets its warning from load_texture()
-        const std::string color_path = color_file.empty() ? std::string() : locate(directory, color_file);
-        if (!color_file.empty() && color_path.empty()) return -1;
-        for (const cutout_t &c : cutouts) {
-            if (c.color_path == color_path && c.alpha_path == alpha_path && c.channel == channel) return c.image;
-        }
-
-        image_t mask;
-        image_t color;
-        std::string error;
-        int index = -1;
-        if (!image_load(alpha_path.c_str(), &mask, &error)) {
-            warnings->push_back("alpha map " + alpha_path + ": " + error);
-        } else if (color_path.empty() || image_load(color_path.c_str(), &color, &error)) {
-            if (color_path.empty()) {
-                color.width = mask.width;
-                color.height = mask.height;
-                color.pixels.assign(mask.pixels.size(), 0xFFFFFFFFu);
-            }
-            put_alpha(&color, mask, channel);
-            index = static_cast<int>(library->images.size());
-            library->images.push_back(std::move(color));
-            library->image_paths.push_back(color_path.empty() ? alpha_path : color_path);
-        }
-        cutouts.push_back({color_path, alpha_path, channel, index});
-        return index;
-    };
-
+    std::set<std::string> broken; // a broken file gets its warning only once
     for (size_t i = 0; i < model->material_name_count; ++i) {
         const char *name = model->material_names[i];
-        const parsed_t *source = nullptr;
-        for (const parsed_t &p : parsed) {
-            if (p.material.name == name) {
-                source = &p;
-                break;
-            }
-        }
-        if (!source) {
+        const description_t &d = descriptions[i];
+        if (!d.mtl) {
             warnings->push_back(std::string("material ") + name + " is not defined in any mtllib, it gets white");
             continue;
         }
 
         material_t &material = library->materials[i];
-        const mtl_material_t &mtl = source->material;
+        const mtl_material_t &mtl = *d.mtl;
         material.diffuse = mtl.diffuse;
 
         // the -s and -o of the first map a material has count for all of them
         const mtl_map_t *first = nullptr;
         const char *first_name = nullptr;
-        const auto use = [&](const mtl_map_t &map, const char *map_name, const char *statement) {
+        const auto use = [&](const mtl_map_t &map, const char *kind, const char *statement) {
             if (map.file.empty()) return false;
             if (!first) {
                 first = &map;
@@ -543,25 +443,68 @@ bool materials_load(const char *obj_path, const obj_model *model, material_libra
                 material.uv_scale = map.uv_scale;
                 material.uv_offset = map.uv_offset;
             } else if (!same_transform(map, *first)) {
-                warnings->push_back(std::string("the ") + map_name + " of material " + name + " has other -s or -o options than its " + first_name +
+                warnings->push_back(std::string("the ") + kind + " of material " + name + " has other -s or -o options than its " + first_name +
                                     ", it uses those of " + first_name);
             }
             return true;
         };
+        // the image in the file of a map, null and a warning when there is none
+        const auto image_of = [&](const mtl_map_t &map, const std::string &path, const char *kind) -> image_t * {
+            if (path.empty()) {
+                warnings->push_back(std::string(kind) + " " + map.file + " of material " + name + " not found");
+                return nullptr;
+            }
+            file_t &file = files.at(path);
+            if (file.ok) return &file.image;
+            const std::string why = std::string(kind) + " " + path + ": " + file.error;
+            if (broken.insert(why).second) warnings->push_back(why);
+            return nullptr;
+        };
+        // the index of an image in the library. add_job gets the index of a new one
+        const auto index_for = [&](const recipe_t recipe, const std::string &path, const std::string &second_path, const char channel, const char second_channel,
+                                   const float number, const auto &add_job) {
+            uint32_t bits;
+            std::memcpy(&bits, &number, sizeof(bits));
+            const auto entry = made.try_emplace({recipe, path, second_path, channel, second_channel, bits}, 0);
+            if (entry.second) {
+                entry.first->second = jobs.reserve(path.empty() ? second_path : path);
+                add_job(static_cast<size_t>(entry.first->second));
+            }
+            return entry.first->second;
+        };
+        const auto plain_image = [&](const std::string &path, image_t *image) {
+            return index_for(PLAIN, path, "", 0, 0, 0.0f, [&](const size_t index) { jobs.add_move(static_cast<int>(index), image); });
+        };
 
         // the texture: map_Kd, for a cutout with the alpha of map_d, which also makes one on its own (white)
         const bool textured = use(mtl.diffuse_map, "texture", "map_Kd");
-        if (use(mtl.alpha_map, "alpha map", "map_d")) {
-            const int image = cutout_texture(source->directory, mtl.diffuse_map.file, mtl.alpha_map.file, mtl.alpha_map.channel, name);
-            if (image >= 0) {
-                material.image = image;
-                material.alpha_cutoff = 0.5f;
-            }
+        const bool cutout = use(mtl.alpha_map, "alpha map", "map_d");
+        image_t *color = textured ? image_of(mtl.diffuse_map, d.diffuse, "texture") : nullptr;
+        const image_t *mask = cutout ? image_of(mtl.alpha_map, d.alpha, "alpha map") : nullptr;
+        if (mask && (color || !textured)) {
+            const char channel = mtl.alpha_map.channel;
+            material.image = index_for(CUTOUT, d.diffuse, d.alpha, channel, 0, 0.0f, [&](const size_t index) {
+                jobs.add([index, color, mask, channel](std::vector<image_t> &images) {
+                    image_t &image = images[index];
+                    image = color ? *color : image_t{mask->width, mask->height, std::vector<uint32_t>(mask->pixels.size(), 0xFFFFFFFFu)};
+                    put_alpha(&image, *mask, channel);
+                });
+            });
+            material.alpha_cutoff = 0.5f;
+        } else if (color) {
+            material.image = plain_image(d.diffuse, color);
         }
-        if (textured && material.image < 0) material.image = load_texture(source->directory, mtl.diffuse_map.file, name, false, false, 1.0f);
 
         if (use(mtl.bump_map, "bump map", "bump map")) {
-            material.normal_image = load_texture(source->directory, mtl.bump_map.file, name, true, mtl.bump_is_normal_map, mtl.bump_multiplier);
+            if (const image_t *image = image_of(mtl.bump_map, d.bump, "bump map")) {
+                const float multiplier = mtl.bump_multiplier;
+                const bool normals = mtl.bump_is_normal_map;
+                material.normal_image = index_for(NORMAL_MAP, d.bump, "", normals, 0, multiplier, [&](const size_t index) {
+                    jobs.add([index, image, normals, multiplier](std::vector<image_t> &images) {
+                        images[index] = !normals && image_is_gray(*image) ? normal_map_from_heights(*image, multiplier) : normal_map_from_normals(*image, multiplier);
+                    });
+                });
+            }
         }
 
         // how it reflects light, a map takes the place of its number
@@ -571,19 +514,30 @@ bool materials_load(const char *obj_path, const obj_model *model, material_libra
         surface.emissive = emissive_light(mtl.emissive);
         const bool rough_map = use(mtl.roughness_map, "roughness map", "map_Pr");
         const bool metal_map = use(mtl.metallic_map, "metallic map", "map_Pm");
-        if (rough_map || metal_map) {
-            const surface_maps_t maps = load_surface_map(source->directory, mtl, name);
-            surface.surface_map = maps.image;
-            if (maps.has_roughness) surface.roughness = 1.0f;
-            if (maps.has_metallic) surface.metallic = 1.0f;
+        const image_t *rough = rough_map ? image_of(mtl.roughness_map, d.roughness, "roughness map") : nullptr;
+        const bool same_file = rough_map && metal_map && !d.metallic.empty() && d.metallic == d.roughness;
+        const image_t *metal = same_file ? rough : metal_map ? image_of(mtl.metallic_map, d.metallic, "metallic map") : nullptr;
+        if (rough || metal) {
+            const image_channel_t roughness = rough ? map_channel(*rough, mtl.roughness_map.channel, 8) : image_channel_t{};
+            const image_channel_t metallic = metal ? map_channel(*metal, mtl.metallic_map.channel, 0) : image_channel_t{};
+            surface.surface_map = index_for(SURFACE, rough ? d.roughness : "", metal ? d.metallic : "", static_cast<char>(roughness.shift),
+                                            static_cast<char>(metallic.shift), 0.0f, [&](const size_t index) {
+                jobs.add([index, roughness, metallic](std::vector<image_t> &images) { images[index] = surface_map_build({}, 0.0f, roughness, metallic); });
+            });
+            if (rough) surface.roughness = 1.0f;
+            if (metal) surface.metallic = 1.0f;
         }
         if (use(mtl.emissive_map, "emissive map", "map_Ke")) {
-            surface.emissive_map = load_texture(source->directory, mtl.emissive_map.file, name, false, false, 1.0f);
+            image_t *image = image_of(mtl.emissive_map, d.emissive, "emissive map");
             // without its map a material would shine all over
-            if (surface.emissive_map < 0) surface.emissive = {0.0f, 0.0f, 0.0f};
+            if (image) surface.emissive_map = plain_image(d.emissive, image);
+            else surface.emissive = {0.0f, 0.0f, 0.0f};
         }
     }
 
+    size_t texels = 0;
+    for (const auto &file : files) texels += file.second.image.pixels.size();
+    jobs.run(texels);
     return true;
 
 } catch (const std::bad_alloc &) {

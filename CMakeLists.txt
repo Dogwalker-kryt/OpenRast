@@ -147,6 +147,7 @@ if(OPENRAST_BUILD_TESTS)
         tests/test_environment.cpp
         tests/test_pbr.cpp
         tests/test_materials.cpp
+        tests/test_thread_pool.cpp
     )
     target_compile_options(openrast_tests PRIVATE ${OPENRAST_COMPILE_OPTIONS})
     target_link_libraries(openrast_tests PRIVATE openrast::core)

@@ -6,6 +6,7 @@
 
 #include "mesh.hpp"
 #include "../gltf/gltf.hpp"
+#include "image_jobs.hpp"
 #include <strings.h>
 #include <algorithm>
 #include <array>
@@ -507,9 +508,13 @@ bool mesh_build(const obj_model *model, const material_library_t *library, const
     }
 
     if (textured) {
-        mesh->textures.reserve(library->images.size() + 1);
-        mesh->textures.push_back(texture_white());
-        for (const image_t &image : library->images) mesh->textures.push_back(texture_build(image));
+        const std::vector<image_t> &images = library->images;
+        size_t texels = 0;
+        for (const image_t &image : images) texels += image.pixels.size();
+        const unsigned threads = texels < PARALLEL_IMAGE_TEXELS ? 1 : 0;
+        mesh->textures.resize(images.size() + 1);
+        mesh->textures[0] = texture_white();
+        parallel_for(images.size(), threads, [&](const size_t i) { mesh->textures[i + 1] = texture_build(images[i]); });
 
         // textures[image + 1] is the image's, with the alpha cutoff of the first triangle that uses it (normal maps
         // have none). an image used with another cutoff as well gets a copy with that one
@@ -543,7 +548,7 @@ bool mesh_build(const obj_model *model, const material_library_t *library, const
             }
             mesh->triangle_textures[t] = texture;
         }
-        for (texture_t &texture : mesh->textures) texture_keep_coverage(&texture);
+        parallel_for(mesh->textures.size(), threads, [&](const size_t i) { texture_keep_coverage(&mesh->textures[i]); });
     }
 
     if (normal_mapped) {
