@@ -258,7 +258,7 @@ Without `-model` the built-in triangle demo is drawn instead.
 | `-lights <preset>` | — | `camera` (one light that moves with the camera, the default), `sun` (one white light high up in the world) or `studio` (a warm key, a cool fill and a rim light). |
 | `-shadows` | — | The first light casts shadows, in flat and smooth shading. |
 | `-floor` | — | A floor under the model that catches the shadows. |
-| `-threads <n>` | — | Render threads, 0 = one per CPU core (default 0). |
+| `-threads <n>` | — | Render threads, 0 = one per CPU core the program may use (default 0): with `taskset` or in a container with a CPU limit that can be fewer than the machine has. |
 | `-bench <frames>` | — | Render the given number of frames headlessly while the camera turns once, then print frame-time statistics. |
 | `-yaw <degrees>` | — | Turn the camera around the model (default 34.4). |
 | `-pitch <degrees>` | — | Look from above (positive) or below (negative), up to 88.8 (default 20.1). |
@@ -401,7 +401,8 @@ src/
 │   ├── renderer.*                  # renderer_t: setting up a frame, picking the shader
 │   ├── renderer_detail.hpp         # Vertex stage, clipping, tile binning and drawing
 │   ├── renderer_textured*.cpp      # The textured draws, compiled in parallel with renderer.cpp
-│   └── thread_pool.*               # Persistent worker threads
+│   ├── thread_pool.*               # Persistent worker threads
+│   └── cpus.*                      # How many CPUs the process may use
 └── rasterizer/
     ├── Framebuffer/                # Framebuffer, depth buffer and PPM writing
     ├── simd/                       # AVX2 triangle fill (exact edge functions, depth, varyings)

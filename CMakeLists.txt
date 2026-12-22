@@ -78,6 +78,7 @@ set(OPENRAST_CORE_SOURCES
     src/render/shadow_map.cpp
     src/render/environment.cpp
     src/render/thread_pool.cpp
+    src/render/cpus.cpp
     src/render/material.cpp
     src/render/surface_map.cpp
     src/render/texture.cpp

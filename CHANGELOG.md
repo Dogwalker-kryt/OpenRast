@@ -35,6 +35,10 @@ Each version's section is also the text of its GitHub release.
 
 ### Changed
 
+- The default number of threads counts only the CPU cores the program may use: those `taskset` or `docker --cpuset-cpus`
+  leave it, and no more than the time a control group gives it (`docker --cpus`, `CPUQuota=` of systemd; versions 1 and
+  2). It used to start a thread for every core of the machine. With time for 2 of 4 CPUs the picture stood still for
+  about 50 ms ten times a second; now the slowest frame of the 100k triangle knot takes 11 ms
 - Models load about twice as fast with less than half the memory: the 400k triangle knot in 150 instead of 280 ms,
   and the program peaks at 100 instead of 230 MB. The OBJ parser is 4 to 5 times as fast: it reads the file in blocks,
   numbers such as `-12.375` or `1.5e-05` without `strtof()` (to exactly the float it gives), and puts the corners of

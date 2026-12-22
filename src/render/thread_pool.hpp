@@ -26,7 +26,7 @@ namespace openrast {
 class thread_pool_t {
 public:
     /**
-     * @param thread_count threads including the one calling run(), 0 = one per physical core
+     * @param thread_count threads including the one calling run(), 0 = one per physical core this process may use
      * @note where the system doesn't let the program start that many, the pool gets by with fewer: size() says how many
      */
     explicit thread_pool_t(unsigned thread_count);
@@ -81,12 +81,13 @@ public:
     }
 
     /**
-     * @return number of hardware threads, at least 1
+     * @return number of hardware threads this process may use, at least 1. less than the machine has with taskset or in a
+     *         container with a limit
      */
     static unsigned hardware_threads();
 
     /**
-     * @return cpu cores without counting SMT siblings twice, hardware_threads() where that can't be found out
+     * @return cpu cores this process may use, at least 1: hardware_threads() without counting SMT siblings twice
      * @note the second thread of a core barely helps rasterizing, it makes small frames slower because
      *       every phase waits for the slowest thread
      */

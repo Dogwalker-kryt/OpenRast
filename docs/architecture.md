@@ -67,6 +67,7 @@ flowchart TD
 | `src/render/shadow_map.*` | Shadow maps: aiming one at the scene from a light |
 | `src/render/shading.hpp` | Lights in view space, Blinn-Phong, shadow lookups and the per-pixel shaders |
 | `src/render/thread_pool.*` | Persistent worker threads |
+| `src/render/cpus.*` | How many CPUs and cores the process may use |
 | `src/rasterizer/simd/triangle_shaded_avx2.hpp` | The rasterizer: exact edge functions, depth test, interpolation |
 | `src/rasterizer/Framebuffer/` | `FB2` color buffer, `DB` depth buffer, PPM output |
 | `src/gtkui/` | The GTK4 window |
@@ -410,7 +411,14 @@ are shadows, so a frame without them runs the same code as before.
 workers spin for about 50 to 100 µs before they sleep, because a frame starts several jobs right after each other and
 waking a sleeping thread costs tens of microseconds. `parallel_for()` hands out items through an atomic counter, so
 items may take very different time; a single item runs right away on the calling thread, which saves waking the
-others and waiting for them. With `-threads 0` there is one thread per physical core.
+others and waiting for them. When a job throws, the first exception is thrown again on the calling thread once all
+others are done.
+
+With `-threads 0` there is one thread per physical core the process may use (`count_cpus()`): only the CPUs in its
+affinity mask count (`taskset`, `docker --cpuset-cpus`), the two threads of a core once, and no more than the CPU time
+its control groups allow (`docker --cpus`, `CPUQuota=` of systemd). That last one matters more than it looks: with time
+for 2 CPUs and a thread on each of 4, the time is used up after half of every tenth of a second, and then all threads
+stand still for the other half. A limit of 2.5 counts as 2 for the same reason.
 
 With one thread and without MSAA, `direct_sink_t` draws every triangle as soon as the walk reaches it. With more
 threads, or with MSAA:

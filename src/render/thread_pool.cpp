@@ -4,10 +4,8 @@
  */
 
 #include "thread_pool.hpp"
+#include "cpus.hpp"
 #include <immintrin.h>
-#include <cstdio>
-#include <set>
-#include <string>
 #include <utility>
 
 namespace openrast {
@@ -20,25 +18,11 @@ constexpr int SPIN_ITERATIONS = 1 << 12;
 } // namespace
 
 unsigned thread_pool_t::hardware_threads() {
-    const unsigned count = std::thread::hardware_concurrency();
-    return count == 0 ? 1 : count;
+    return count_cpus(allowed_cpus()).threads;
 }
 
 unsigned thread_pool_t::physical_cores() {
-    const unsigned threads = hardware_threads();
-    // linux: every cpu lists the cpus sharing its core, count the distinct lists
-    std::set<std::string> cores;
-    for (unsigned cpu = 0; cpu < threads; ++cpu) {
-        char path[96];
-        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/topology/thread_siblings_list", cpu);
-        FILE *file = fopen(path, "r");
-        if (!file) continue; // offline cpu, or not linux
-        char siblings[256] = {};
-        const bool ok = fgets(siblings, sizeof(siblings), file) != nullptr;
-        fclose(file);
-        if (ok) cores.insert(siblings);
-    }
-    return cores.empty() ? threads : static_cast<unsigned>(cores.size());
+    return count_cpus(allowed_cpus()).cores;
 }
 
 thread_pool_t::thread_pool_t(const unsigned thread_count) {

@@ -1,23 +1,26 @@
 /**
  * @file
- * @brief the thread pool: every item once, exceptions of any thread, threads the system won't start. and models with
- *        many images, which get decoded side by side
+ * @brief the thread pool: every item once, exceptions of any thread, threads the system won't start, how many cpus there
+ *        are to use. and models with many images, which get decoded side by side
  */
 
 #include "test_common.hpp"
 #include "../src/gltf/gltf.hpp"
 #include "../src/image/image.hpp"
+#include "../src/render/cpus.hpp"
 #include "../src/render/image_jobs.hpp"
 #include "../src/render/material.hpp"
 #include "../src/render/mesh.hpp"
 #include "../src/render/normal_map.hpp"
 #include "../src/render/thread_pool.hpp"
+#include <sched.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <new>
 #include <random>
@@ -167,6 +170,144 @@ void test_pool_without_threads() {
 }
 
 /**
+ * @brief the files of a machine that isn't there, in a directory of its own
+ */
+struct machine_t {
+    std::string root;
+
+    machine_t() {
+        char name[] = "/tmp/openrast_cpus_XXXXXX";
+        root = mkdtemp(name) ? name : "";
+    }
+    ~machine_t() {
+        std::error_code ignored;
+        if (!root.empty()) std::filesystem::remove_all(root, ignored);
+    }
+    machine_t(const machine_t &) = delete;
+    machine_t &operator=(const machine_t &) = delete;
+
+    void write(const std::string &path, const std::string &text) const {
+        const std::filesystem::path file = root + path;
+        std::error_code ignored;
+        std::filesystem::create_directories(file.parent_path(), ignored);
+        std::ofstream(file) << text;
+    }
+
+    void check(const char *what, const std::vector<unsigned> &cpus, const unsigned threads, const unsigned cores) const {
+        const cpu_count_t count = count_cpus(cpus, root);
+        CHECK(count.threads == threads && count.cores == cores, "cpus, %s: %u threads on %u cores, expected %u on %u", what, count.threads, count.cores, threads, cores);
+    }
+};
+
+/**
+ * @brief cpus and cores of all kinds of machines and containers
+ */
+void test_count_cpus() {
+    const std::vector<unsigned> eight = {0, 1, 2, 3, 4, 5, 6, 7};
+    {
+        // nothing to read: every cpu is a core
+        const machine_t machine;
+        machine.check("no files", eight, 8, 8);
+        machine.check("no files, one cpu", {5}, 1, 1);
+        machine.check("no cpus", {}, 1, 1);
+    }
+    {
+        // 2 cores with 2 threads each, 2 with one, and 2 cpus that don't tell
+        const machine_t machine;
+        const char *siblings[6] = {"0,2\n", "1,3\n", "0,2\n", "1,3\n", "4\n", "5\n"};
+        for (int cpu = 0; cpu < 6; ++cpu) machine.write("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/thread_siblings_list", siblings[cpu]);
+        machine.check("two threads per core", eight, 8, 6);
+        machine.check("one thread of a core", {2}, 1, 1);
+        machine.check("both threads of a core", {0, 2}, 2, 1);
+        machine.check("two cores", {0, 1}, 2, 2);
+        // no more than there is time for
+        machine.write("/proc/self/cgroup", "0::/\n");
+        machine.write("/sys/fs/cgroup/cpu.max", "700000 100000\n");
+        machine.check("time for 7 cpus", eight, 7, 6);
+        machine.write("/sys/fs/cgroup/cpu.max", "300000 100000\n");
+        machine.check("time for 3 cpus", eight, 3, 3);
+        machine.check("time for 3 cpus, one core", {0, 2}, 2, 1);
+    }
+    {
+        // version 2 of the control groups. the ones around it count as well
+        const machine_t machine;
+        machine.write("/proc/self/cgroup", "0::/user.slice/a b/job\n");
+        machine.check("groups that aren't there", eight, 8, 8);
+        machine.write("/sys/fs/cgroup/user.slice/a b/job/cpu.max", "max 100000\n");
+        machine.check("no limit", eight, 8, 8);
+        machine.write("/sys/fs/cgroup/user.slice/a b/job/cpu.max", "250000 100000\n");
+        machine.check("2.5 cpus", eight, 2, 2);
+        machine.write("/sys/fs/cgroup/user.slice/a b/job/cpu.max", "700000 100000\n");
+        machine.write("/sys/fs/cgroup/user.slice/a b/cpu.max", "250000 50000\n");
+        machine.check("5 cpus around 7", eight, 5, 5);
+        machine.write("/sys/fs/cgroup/user.slice/cpu.max", "600000 100000\n");
+        machine.check("6 cpus around 5", eight, 5, 5);
+        machine.write("/sys/fs/cgroup/user.slice/cpu.max", "199999 50000\n");
+        machine.check("almost 4 cpus around it all", eight, 3, 3);
+        machine.write("/sys/fs/cgroup/cpu.max", "1000 100000\n");
+        machine.check("a hundredth of a cpu", eight, 1, 1);
+        // files with something else in them
+        machine.write("/sys/fs/cgroup/cpu.max", "100000 0\n");
+        machine.write("/sys/fs/cgroup/user.slice/cpu.max", "");
+        machine.write("/sys/fs/cgroup/user.slice/a b/cpu.max", "-5 7\n");
+        machine.write("/sys/fs/cgroup/user.slice/a b/job/cpu.max", "100000\n");
+        machine.check("no numbers", eight, 8, 8);
+    }
+    {
+        // version 1 has a line and a directory for every controller, and the period in a file of its own
+        const machine_t machine;
+        machine.write("/proc/self/cgroup", "\nnonsense\n12:cpuset:/box\n4:cpuacct,cpu:/docker/box\n1:name=systemd:/box\n0::/\n");
+        machine.write("/sys/fs/cgroup/cpu/cpu.cfs_period_us", "100000\n");
+        machine.write("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", "-1\n");
+        machine.check("version 1 without a limit", eight, 8, 8);
+        machine.write("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", "400000\n");
+        machine.check("version 1, 4 cpus", eight, 4, 4);
+        machine.write("/sys/fs/cgroup/cpu/docker/box/cpu.cfs_period_us", "20000\n");
+        machine.write("/sys/fs/cgroup/cpu/docker/box/cpu.cfs_quota_us", "40000\n");
+        machine.check("version 1, 2 cpus", eight, 2, 2);
+        machine.write("/sys/fs/cgroup/cpu/box/cpu.cfs_period_us", "100000\n");
+        machine.write("/sys/fs/cgroup/cpu/box/cpu.cfs_quota_us", "100000\n");
+        machine.check("version 1, the group of another controller", eight, 2, 2);
+    }
+}
+
+/**
+ * @brief a process that may only run on some of the cpus gets a thread for each of those. in a process of its own
+ */
+void test_allowed_cpus() {
+    const std::vector<unsigned> all = allowed_cpus();
+    const cpu_count_t here = count_cpus(all);
+    CHECK(!all.empty() && thread_pool_t::hardware_threads() == here.threads && thread_pool_t::physical_cores() == here.cores && here.cores <= here.threads &&
+              here.threads <= all.size(),
+          "cpus: %zu allowed, %u threads, %u cores", all.size(), here.threads, here.cores);
+    cpu_set_t kernel;
+    if (sched_getaffinity(0, sizeof(kernel), &kernel) == 0) CHECK(all.size() == static_cast<size_t>(CPU_COUNT(&kernel)), "cpus: %zu of %d", all.size(), CPU_COUNT(&kernel));
+
+    // the first of them, the first two, the last two and the last
+    const std::ptrdiff_t two = all.size() > 1 ? 2 : 1;
+    const std::vector<std::vector<unsigned>> parts = {{all.begin(), all.begin() + 1}, {all.begin(), all.begin() + two}, {all.end() - two, all.end()}, {all.end() - 1, all.end()}};
+    for (const std::vector<unsigned> &some : parts) {
+        fflush(nullptr);
+        const pid_t pid = fork();
+        if (pid == 0) {
+            cpu_set_t set;
+            CPU_ZERO(&set);
+            for (const unsigned cpu : some) {
+                if (cpu >= CPU_SETSIZE) _exit(0);
+                CPU_SET(cpu, &set);
+            }
+            if (sched_setaffinity(0, sizeof(set), &set) != 0) _exit(3);
+            alarm(30);
+            const thread_pool_t pool(0);
+            _exit(allowed_cpus() == some && pool.size() == count_cpus(some).cores && pool.size() <= some.size() ? 0 : 1);
+        }
+        int status = -1;
+        waitpid(pid, &status, 0);
+        CHECK(pid > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0, "cpus: a process with %zu of them from %u on counts wrong, status %d", some.size(), some[0], status);
+    }
+}
+
+/**
  * @brief an image of noise that takes some time to decode
  */
 image_t noise(const uint32_t size, const uint32_t seed) {
@@ -278,5 +419,7 @@ void run_thread_pool_tests() {
     test_every_item_once();
     test_pool_exceptions();
     test_pool_without_threads();
+    test_count_cpus();
+    test_allowed_cpus();
     test_many_images();
 }

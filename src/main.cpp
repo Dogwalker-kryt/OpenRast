@@ -49,7 +49,7 @@ void print_usage() {
         "  -lights <preset>   camera (one light moving with the camera), sun or studio (three colored lights)\n"
         "  -shadows           the first light casts shadows\n"
         "  -floor             a floor under the model, catches the shadows\n"
-        "  -threads <n>       render threads, 0 = one per cpu core (default 0)\n"
+        "  -threads <n>       render threads, 0 = one per cpu core it may use (default 0)\n"
         "  -bench <frames>    render frames during one camera turn and print frame times\n"
         "  -yaw <degrees>     turn the camera around the model (default 34.4)\n"
         "  -pitch <degrees>   look from above (> 0) or below (< 0), up to 88.8 (default 20.1)\n"

@@ -10,6 +10,7 @@
 #include "../src/render/normal_map.hpp"
 #include "../src/render/renderer.hpp"
 #include "../src/render/shading.hpp"
+#include "../src/render/thread_pool.hpp"
 #include "test_common.hpp"
 #include <sys/mman.h>
 #include <sys/wait.h>
@@ -25,7 +26,6 @@
 #include <memory>
 #include <random>
 #include <string>
-#include <thread>
 #include <vector>
 
 using openrast::simd::pixel_rect_t;
@@ -1223,14 +1223,14 @@ void run_group(const test_group_t &group, group_result_t *result) {
 }
 
 /**
- * @brief runs every group in a process of its own, as many at a time as there are cpus. what a group prints goes
+ * @brief runs every group in a process of its own, as many at a time as it may use cpus. what a group prints goes
  *        to a file first and is shown when it is done, so the groups don't mix
  * @return false when a process couldn't be started
  */
 bool run_groups_side_by_side(group_result_t *results) {
     pid_t pids[GROUP_COUNT] = {};
     FILE *outputs[GROUP_COUNT] = {};
-    const size_t at_once = std::max(1u, std::thread::hardware_concurrency());
+    const size_t at_once = thread_pool_t::hardware_threads();
     size_t started = 0, done = 0;
     while (done < GROUP_COUNT) {
         if (started < GROUP_COUNT && started - done < at_once) {
