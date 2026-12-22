@@ -249,9 +249,8 @@ uint32_t shade(const scene_t &s) {
     pbr_pixels_t p{};
     p.normal = normal;
     p.color = color;
-    p.surface = &s.surface;
     alignas(32) uint32_t out[8];
-    _mm256_store_si256(reinterpret_cast<__m256i *>(out), pbr_shade(frame, p));
+    _mm256_store_si256(reinterpret_cast<__m256i *>(out), pbr_shade(frame, {&s.surface, nullptr, nullptr}, p));
     // all lanes are the same pixel. a color without alpha is wrong everywhere
     return std::all_of(out, out + 8, [&out](const uint32_t c) { return c == out[0]; }) ? out[0] : 0;
 }
@@ -783,6 +782,160 @@ void test_settings() {
     CHECK(picture_difference(render(renderer, sphere, camera, settings), normal) == 0, "pbr: an empty environment should count as none");
 }
 
+// ---- pixels that wait for others ----
+
+/**
+ * @brief lanes come out in the order they went in, 8 at a time, and those that aren't there yet repeat others
+ */
+void test_lane_collector() {
+    std::mt19937 rng(11);
+    openrast::simd::lane_collector_t<2> collector;
+    std::vector<float> in, out;
+    size_t wrong = 0, strange = 0;
+    float next = 1.0f;
+    const auto take = [&](const int count) {
+        alignas(32) float lanes[2][8];
+        for (int i = 0; i < 2; ++i) _mm256_store_ps(lanes[i], collector.lanes[i]);
+        for (int k = 0; k < 8; ++k) {
+            // the second number always belongs to the first one
+            strange += lanes[1][k] != -lanes[0][k] || std::find(in.begin(), in.end(), lanes[0][k]) == in.end();
+            if (k < count) out.push_back(lanes[0][k]);
+        }
+    };
+    for (uint32_t i = 0; i < 2000; ++i) {
+        // every mask at least once, the others at random
+        const uint32_t mask = i < 255 ? i + 1 : 1 + static_cast<uint32_t>(rng() % 255);
+        alignas(32) float v[8];
+        for (int k = 0; k < 8; ++k) {
+            v[k] = next++;
+            if (mask >> k & 1) in.push_back(v[k]);
+        }
+        const __m256 numbers = _mm256_load_ps(v);
+        const __m256 both[2] = {numbers, _mm256_sub_ps(_mm256_setzero_ps(), numbers)};
+        collector.add(both, mask);
+        if (collector.count >= 8) {
+            take(8);
+            collector.next();
+        }
+        wrong += static_cast<size_t>(collector.count) != in.size() - out.size() || collector.count >= 8;
+    }
+    take(collector.count);
+    CHECK(wrong == 0 && in == out, "lane collector: %zu of %zu numbers came out, the count was wrong %zu times", out.size(), in.size(), wrong);
+    CHECK(strange == 0, "lane collector: %zu lanes hold what never went in", strange);
+}
+
+/**
+ * @brief small triangles next to and on top of each other look the same whether they are drawn together, where their pixels
+ *        get shaded with those of others, or one after the other
+ */
+void test_small_triangles() {
+    material_library_t library;
+    library.materials.resize(1);
+    library.materials[0].image = 0;
+    library.materials[0].normal_image = 1;
+    std::mt19937 rng(5);
+    std::uniform_real_distribution<float> random(0.0f, 1.0f);
+    const auto noise = [&](const uint32_t least, const uint32_t range, const uint32_t alpha) {
+        image_t image;
+        image.width = image.height = 16;
+        for (int i = 0; i < 256; ++i) {
+            const auto one = [&](const uint32_t from, const uint32_t values) { return from + static_cast<uint32_t>(rng() % values); };
+            const uint32_t red = one(least, range), green = one(least, range), blue = one(least, range);
+            image.pixels.push_back(one(alpha, 256 - alpha) << 24 | red << 16 | green << 8 | blue);
+        }
+        return image;
+    };
+    library.images.push_back(noise(40, 200, 0));
+    library.images.push_back(noise(100, 56, 255));
+    mesh_t mesh = make_sphere(&library);
+    CHECK(mesh.textured() && mesh.normal_mapped() && mesh.textures.size() >= 3, "small triangles: the sphere has no texture or normal map");
+    // a cloud of them, with three different materials. always 4 small ones and a big one are at the same place, each a bit
+    // closer to the camera: the same pixel waits twice, or gets covered while it does. for that the big one begins, at its
+    // upper edge, where the small ones are
+    const camera_t camera = test_camera();
+    const vec3f_t eye = to_float(view_t(camera, W, H).eye());
+    const size_t count = 1200;
+    vec3f_t middle = {0.0f, 0.0f, 0.0f};
+    mesh.positions.clear(), mesh.normals.clear(), mesh.uvs.clear(), mesh.colors.clear(), mesh.tangents.clear(), mesh.indexes.clear();
+    mesh.face_normals.clear(), mesh.face_colors.clear(), mesh.triangle_textures.clear(), mesh.triangle_normal_maps.clear(), mesh.triangle_surfaces.clear();
+    for (size_t t = 0; t < count; ++t) {
+        const float size = 0.02f + 0.2f * std::pow(random(rng), 4.0f);
+        const auto around = [&](const float r) -> vec3f_t { return {r * (2.0f * random(rng) - 1.0f), r * (2.0f * random(rng) - 1.0f), r * (2.0f * random(rng) - 1.0f)}; };
+        const vec3f_t closer = vec3f_normalize(vec3f_sub(eye, middle));
+        middle = t % 5 == 0 ? around(0.9f) : vec3f_add(middle, {0.05f * closer.x, 0.05f * closer.y, 0.05f * closer.z});
+        vec3f_t c[3] = {vec3f_add(middle, around(size)), vec3f_add(middle, around(size)), vec3f_add(middle, around(size))};
+        if (t % 5 == 4) {
+            const vec3f_t right = vec3f_normalize(vec3f_cross({0.0f, 1.0f, 0.0f}, closer)), up = vec3f_cross(closer, right);
+            for (int k = 0; k < 3; ++k) {
+                const float x = 0.25f * static_cast<float>(k - 1), y = k == 1 ? -0.3f : 0.01f;
+                c[k] = vec3f_add(middle, {x * right.x + y * up.x, x * right.y + y * up.y, x * right.z + y * up.z});
+            }
+        }
+        for (const vec3f_t &p : c) {
+            const vec3f_t normal = vec3f_normalize(vec3f_add(vec3f_normalize(vec3f_cross(vec3f_sub(c[1], c[0]), vec3f_sub(c[2], c[0]))), around(0.4f)));
+            const vec3f_t along = vec3f_normalize(vec3f_cross(normal, {0.3f, 0.9f, 0.2f}));
+            mesh.positions.push_back(p);
+            mesh.normals.push_back(normal);
+            mesh.tangents.push_back({along.x, along.y, along.z, random(rng) < 0.5f ? -1.0f : 1.0f});
+            mesh.uvs.push_back({3.0f * random(rng), 3.0f * random(rng)});
+            mesh.colors.push_back({random(rng), random(rng), random(rng)});
+            mesh.indexes.push_back(static_cast<uint32_t>(mesh.indexes.size()));
+        }
+        // the three corners need the same handedness
+        for (size_t k = 0; k < 2; ++k) mesh.tangents[t * 3 + k].w = mesh.tangents[t * 3 + 2].w;
+        mesh.face_normals.push_back(vec3f_normalize(vec3f_cross(vec3f_sub(c[1], c[0]), vec3f_sub(c[2], c[0]))));
+        mesh.face_colors.push_back({1.0f, 1.0f, 1.0f});
+        const bool other = t % 5 == 0 || rng() % 8 == 0;
+        mesh.triangle_textures.push_back(other ? static_cast<uint32_t>(rng() % 2) : mesh.triangle_textures.back());
+        mesh.triangle_normal_maps.push_back(2);
+        mesh.triangle_surfaces.push_back(other ? static_cast<uint32_t>(rng() % 3) : mesh.triangle_surfaces.back());
+    }
+    mesh.uniform_color = false;
+    mesh.surfaces = {surface_t{0.0f, 0.4f, {0.0f, 0.0f, 0.0f}, -1, -1}, surface_t{1.0f, 0.2f, {0.0f, 0.0f, 0.0f}, -1, -1}, surface_t{0.5f, 0.8f, {0.2f, 0.1f, 0.0f}, 1, -1}};
+
+    renderer_t renderer(3), alone(1);
+    render_settings_t settings = pbr_settings();
+    settings.lighting = lighting_preset(LIGHTING_STUDIO);
+    for (const bool textures : {true, false}) {
+        for (const bool colors : {true, false}) {
+            for (const uint8_t msaa : {uint8_t{1}, uint8_t{4}}) {
+                mesh_t drawn = mesh;
+                if (textures) {
+                    drawn.textures[1].alpha_cutoff = 0.3f; // with holes
+                } else {
+                    drawn.uvs.clear(), drawn.tangents.clear(), drawn.triangle_textures.clear(), drawn.triangle_normal_maps.clear(), drawn.textures.clear();
+                    drawn.surfaces[2].surface_map = -1;
+                }
+                drawn.uniform_color = !colors;
+                drawn.uniform_rgb = {0.9f, 0.5f, 0.3f};
+                settings.msaa = msaa;
+                const picture_t together = render(renderer, drawn, camera, settings), same = render(alone, drawn, camera, settings);
+
+                buffers_t buf(W, H);
+                const mat4f_t model = mat4f_identity();
+                mesh_t one = drawn;
+                for (size_t t = 0; t < count; ++t) {
+                    // the same corners, but only one of the triangles
+                    one.indexes.assign(drawn.indexes.begin() + static_cast<ptrdiff_t>(t) * 3, drawn.indexes.begin() + static_cast<ptrdiff_t>(t) * 3 + 3);
+                    one.face_normals = {drawn.face_normals[t]};
+                    one.face_colors = {drawn.face_colors[t]};
+                    one.triangle_surfaces = {drawn.triangle_surfaces[t]};
+                    if (textures) one.triangle_textures = {drawn.triangle_textures[t]}, one.triangle_normal_maps = {drawn.triangle_normal_maps[t]};
+                    alone.render_mesh(buf.fb, buf.db, &one, &model, &camera, &settings, t == 0 ? &BACKGROUND : nullptr);
+                }
+                size_t covered = 0, other = 0, threads = 0;
+                for (size_t p = 0; p < size_t{W} * H; ++p) {
+                    covered += buf.fb->buffer[p] != BACKGROUND;
+                    other += buf.fb->buffer[p] != together.color[p];
+                    threads += same.color[p] != together.color[p];
+                }
+                CHECK(covered > 3500 && other == 0 && threads == 0, "small triangles, %s, %s, msaa %d: of %zu pixels %zu look different on their own, %zu with one thread",
+                      textures ? "textures" : "no textures", colors ? "vertex colors" : "one color", msaa, covered, other, threads);
+            }
+        }
+    }
+}
+
 } // namespace
 
 void run_pbr_tests() {
@@ -801,4 +954,6 @@ void run_pbr_tests() {
     test_lights_add_up();
     test_shadow();
     test_settings();
+    test_lane_collector();
+    test_small_triangles();
 }

@@ -7,7 +7,9 @@
  *        which is world space unless render_settings_t::environment_turn turns it
  */
 
+#include "../rasterizer/simd/lane_collector.hpp"
 #include "../rasterizer/simd/loads.hpp"
+#include "../rasterizer/simd/triangle_shaded_avx2.hpp"
 #include "../rasterizer/vector/vec.h"
 #include "environment_sample.hpp"
 #include "lighting.hpp"
@@ -16,6 +18,8 @@
 #include "srgb.hpp"
 #include "texture_sample.hpp"
 #include <immintrin.h>
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 
 namespace openrast {
@@ -164,7 +168,28 @@ struct pbr_surface_t {
 };
 
 /**
- * @brief 8 pixels of a triangle, the pointers are to its varyings, null for what the draw doesn't have
+ * @brief what the pixels of a triangle look up
+ */
+struct pbr_material_t {
+    const pbr_surface_t *surface;
+    const texture_t *texture;    // null = white
+    const texture_t *normal_map; // null = none
+
+    bool operator==(const pbr_material_t &other) const {
+        return surface == other.surface && texture == other.texture && normal_map == other.normal_map;
+    }
+};
+
+/**
+ * @brief the middle of the 8 pixels from x on in a row
+ */
+__always_inline __m256 pixel_middles_x(const int32_t x) {
+    return _mm256_add_ps(_mm256_set1_ps(static_cast<float>(x)), _mm256_setr_ps(0.5f, 1.5f, 2.5f, 3.5f, 4.5f, 5.5f, 6.5f, 7.5f));
+}
+__always_inline __m256 pixel_middles_y(const int32_t y) { return _mm256_set1_ps(static_cast<float>(y) + 0.5f); }
+
+/**
+ * @brief 8 pixels with the same material, the pointers are to their varyings, null for what the draw doesn't have
  */
 struct pbr_pixels_t {
     const __m256 *normal;  // xyz, not unit length
@@ -175,11 +200,8 @@ struct pbr_pixels_t {
     const __m256 *color;   // rgb, sRGB from 0 to 1
     const __m256 *shadow;  // shadow map coordinates
     __m256 w;              // how far ahead of the camera they are
-    int32_t x, y;          // the leftmost of the 8 pixels
-    const pbr_surface_t *surface;
-    const texture_t *texture;    // null = white
-    const texture_t *normal_map;
-    float bitangent_sign;  // the handedness of the tangents times the facing
+    __m256 x, y;           // the middle of the pixels on the screen
+    __m256 bitangent_sign; // the handedness of the tangents times the facing
 };
 
 /**
@@ -188,7 +210,7 @@ struct pbr_pixels_t {
  * @note one function for everything a mesh can have: it is far too big to be worth a copy in the pixel loop of every
  *       kind of draw, and next to its cost the call and the branches, which always go the same way in a draw, are nothing
  */
-__m256i pbr_shade(const pbr_frame_t &frame, const pbr_pixels_t &pixels);
+__m256i pbr_shade(const pbr_frame_t &frame, const pbr_material_t &material, const pbr_pixels_t &pixels);
 
 /**
  * @brief what is the same for every pixel of renderer_t::render_background()
@@ -227,6 +249,112 @@ struct background_frame_t {
 __m256i pbr_background(const background_frame_t &frame, int32_t x, int32_t y);
 
 /**
+ * @brief what a draw with SHADE_PBR has for a pixel, one after the other: its varyings, and what else pbr_shade() needs of it
+ */
+template <bool Textured, bool NormalMap, bool VertexColor, bool Shadow>
+struct pbr_layout_t {
+    static constexpr int NORMAL = 0, TANGENT = 3;
+    static constexpr int UV = NormalMap ? 6 : 3;
+    static constexpr int COLOR = UV + (Textured ? 2 : 0);
+    static constexpr int SHADOW = COLOR + (VertexColor ? 3 : 0);
+    static constexpr int VARYINGS = SHADOW + (Shadow ? 3 : 0);
+
+    static constexpr int DDX = VARYINGS;
+    static constexpr int DDY = DDX + (Textured ? 2 : 0);
+    static constexpr int W = DDY + (Textured ? 2 : 0), X = W + 1, Y = W + 2;
+    static constexpr int SAMPLES = W + 3; // a bit for each sample it covers, as an integer
+    static constexpr int BITANGENT_SIGN = W + 4;
+    static constexpr int COUNT = BITANGENT_SIGN + (NormalMap ? 1 : 0);
+
+    /**
+     * @param var the varyings, ddx, ddy those of u and v
+     */
+    static __always_inline pbr_pixels_t pixels(const __m256 *var, const __m256 *ddx, const __m256 *ddy, const __m256 w, const __m256 x, const __m256 y,
+                                               const __m256 bitangent_sign) {
+        pbr_pixels_t p;
+        p.normal = var + NORMAL;
+        p.tangent = NormalMap ? var + TANGENT : nullptr;
+        p.uv = Textured ? var + UV : nullptr;
+        p.ddx = Textured ? ddx : nullptr;
+        p.ddy = Textured ? ddy : nullptr;
+        p.color = VertexColor ? var + COLOR : nullptr;
+        p.shadow = Shadow ? var + SHADOW : nullptr;
+        p.w = w;
+        p.x = x;
+        p.y = y;
+        p.bitangent_sign = bitangent_sign;
+        return p;
+    }
+};
+
+/**
+ * @brief pixels that wait until there are 8 of them. a triangle of a detailed model covers one or two of the 8 pixels next to
+ *        each other that the rasterizer looks at, and pbr_shade() takes as long for them as for 8
+ * @note one for every thread and tile. flush() has to come before anybody looks at the colors
+ */
+template <typename Layout>
+class pbr_collector_t {
+public:
+    pbr_collector_t(const pbr_frame_t &frame, const openrast::simd::sample_target_t &target) : frame_(frame), target_(target) {}
+    pbr_collector_t(const pbr_collector_t &) = delete;
+    pbr_collector_t &operator=(const pbr_collector_t &) = delete;
+
+    /**
+     * @param v Layout::COUNT numbers of 8 pixels
+     * @param mask which of them count, not 0
+     */
+    __attribute__((noinline)) void add(const __m256 *v, const uint32_t mask, const pbr_material_t &material) {
+        if (pixels_.count > 0 && !(material == material_)) flush();
+        material_ = material;
+        pixels_.add(v, mask);
+        if (pixels_.count < 8) return;
+        draw(8);
+        pixels_.next();
+    }
+
+    /**
+     * @brief whether one of the 8 pixels from x, y on is waiting to be drawn, or was a moment ago
+     */
+    __always_inline bool waits_for(const int32_t x, const int32_t y) const {
+        if (pixels_.count == 0) return false;
+        const __m256 right = _mm256_sub_ps(pixels_.lanes[Layout::X], _mm256_set1_ps(static_cast<float>(x)));
+        const __m256 inside = _mm256_and_ps(_mm256_cmp_ps(right, _mm256_setzero_ps(), _CMP_GT_OQ), _mm256_cmp_ps(right, _mm256_set1_ps(8.0f), _CMP_LT_OQ));
+        const __m256 row = _mm256_cmp_ps(pixels_.lanes[Layout::Y], pixel_middles_y(y), _CMP_EQ_OQ);
+        return _mm256_movemask_ps(_mm256_and_ps(inside, row)) != 0;
+    }
+
+    /**
+     * @brief draws those that still wait
+     */
+    __attribute__((noinline)) void flush() {
+        if (pixels_.count > 0) draw(pixels_.count);
+        pixels_.count = 0;
+    }
+
+private:
+    // in the order they came, so where two are the same pixel the later one stays, which is closer
+    void draw(const int count) {
+        const __m256 *v = pixels_.lanes;
+        const __m256 sign = Layout::COUNT > Layout::BITANGENT_SIGN ? v[Layout::COUNT - 1] : _mm256_setzero_ps();
+        alignas(32) int32_t color[8], x[8], y[8], samples[8];
+        const auto store = [](int32_t *out, const __m256i n) { _mm256_store_si256(reinterpret_cast<__m256i *>(out), n); };
+        store(color, pbr_shade(frame_, material_, Layout::pixels(v, v + Layout::DDX, v + Layout::DDY, v[Layout::W], v[Layout::X], v[Layout::Y], sign)));
+        store(x, _mm256_cvttps_epi32(v[Layout::X]));
+        store(y, _mm256_cvttps_epi32(v[Layout::Y]));
+        store(samples, _mm256_castps_si256(v[Layout::SAMPLES]));
+        for (int i = 0; i < count; ++i) {
+            uint32_t *pixel = target_.color + static_cast<size_t>(y[i]) * target_.stride + static_cast<size_t>(x[i]);
+            for (int left = samples[i]; left != 0; left &= left - 1) pixel[static_cast<size_t>(__builtin_ctz(static_cast<uint32_t>(left))) * target_.plane] = static_cast<uint32_t>(color[i]);
+        }
+    }
+
+    openrast::simd::lane_collector_t<Layout::COUNT> pixels_;
+    pbr_material_t material_ = {nullptr, nullptr, nullptr};
+    const pbr_frame_t &frame_;
+    const openrast::simd::sample_target_t target_;
+};
+
+/**
  * @brief the shader of SHADE_PBR in the pixel loops, it hands over to pbr_shade()
  * @note varyings: normal xyz, tangent xyz with NormalMap, u v when Textured, rgb when VertexColor, then the shadow map
  *       coordinates when Shadow
@@ -234,49 +362,61 @@ __m256i pbr_background(const background_frame_t &frame, int32_t x, int32_t y);
 template <bool Textured, bool NormalMap, bool VertexColor, bool Shadow>
 struct pbr_shader_t {
     static_assert(Textured || !NormalMap, "a normal map needs texture coordinates");
+    using layout_t = pbr_layout_t<Textured, NormalMap, VertexColor, Shadow>;
     static constexpr bool POSITION = true;
+    static constexpr bool COLLECT = true;
     static constexpr bool CUTOUT = Textured;
-    static constexpr int TANGENT = 3;
-    static constexpr int UV = NormalMap ? 6 : 3;
-    static constexpr int COLOR = UV + (Textured ? 2 : 0);
-    static constexpr int SHADOW = COLOR + (VertexColor ? 3 : 0);
-    static constexpr int VARYINGS = SHADOW + (Shadow ? 3 : 0);
+    static constexpr int TANGENT = layout_t::TANGENT;
+    static constexpr int UV = layout_t::UV;
+    static constexpr int COLOR = layout_t::COLOR;
+    static constexpr int SHADOW = layout_t::SHADOW;
+    static constexpr int VARYINGS = layout_t::VARYINGS;
     static constexpr int DERIVATIVE_FIRST = UV;
     static constexpr int DERIVATIVES = Textured ? 2 : 0;
 
     const pbr_frame_t *frame;
-    const pbr_surface_t *surface;
-    const texture_t *texture;    // null = white
-    const texture_t *normal_map; // null without NormalMap
+    pbr_collector_t<layout_t> *collector;
+    pbr_material_t material;
     float bitangent_sign;
     bool cutout;                 // only with a texture
     __m256 cutoff;
 
     __always_inline __m256i cover(const __m256 *var, const __m256 *ddx, const __m256 *ddy) const {
-        return alpha_cover(*texture, var[UV], var[UV + 1], ddx, ddy, frame->filter, cutoff);
+        return alpha_cover(*material.texture, var[UV], var[UV + 1], ddx, ddy, frame->filter, cutoff);
     }
 
     __always_inline cover_slope8_t cover_slope(const __m256 *var, const __m256 *ddx, const __m256 *ddy) const {
-        return alpha_cover_slope(*texture, var[UV], var[UV + 1], ddx, ddy, frame->filter, cutoff);
+        return alpha_cover_slope(*material.texture, var[UV], var[UV + 1], ddx, ddy, frame->filter, cutoff);
+    }
+
+    template <int S>
+    __always_inline bool collect(const __m256 *var, const __m256 *ddx, const __m256 *ddy, const __m256 w, const int32_t x, const int32_t y,
+                                 const __m256i any, const __m256i *pass) const {
+        const auto mask = static_cast<uint32_t>(_mm256_movemask_ps(_mm256_castsi256_ps(any)));
+        if (mask == 0xFF) {
+            // all 8 at once, but not before those that were there earlier
+            if (collector->waits_for(x, y)) collector->flush();
+            return false;
+        }
+        __m256 v[layout_t::COUNT];
+        std::copy(var, var + VARYINGS, v);
+        for (int i = 0; i < DERIVATIVES; ++i) {
+            v[layout_t::DDX + i] = ddx[i];
+            v[layout_t::DDY + i] = ddy[i];
+        }
+        v[layout_t::W] = w;
+        v[layout_t::X] = pixel_middles_x(x);
+        v[layout_t::Y] = pixel_middles_y(y);
+        __m256i samples = _mm256_setzero_si256();
+        for (int s = 0; s < S; ++s) samples = _mm256_or_si256(samples, _mm256_and_si256(pass[s], _mm256_set1_epi32(1 << s)));
+        v[layout_t::SAMPLES] = _mm256_castsi256_ps(samples);
+        if constexpr (NormalMap) v[layout_t::BITANGENT_SIGN] = _mm256_set1_ps(bitangent_sign);
+        collector->add(v, mask, material);
+        return true;
     }
 
     __always_inline __m256i shade(const __m256 *var, const __m256 *ddx, const __m256 *ddy, const __m256 w, const int32_t x, const int32_t y) const {
-        pbr_pixels_t pixels;
-        pixels.normal = var;
-        pixels.tangent = NormalMap ? var + TANGENT : nullptr;
-        pixels.uv = Textured ? var + UV : nullptr;
-        pixels.ddx = ddx;
-        pixels.ddy = ddy;
-        pixels.color = VertexColor ? var + COLOR : nullptr;
-        pixels.shadow = Shadow ? var + SHADOW : nullptr;
-        pixels.w = w;
-        pixels.x = x;
-        pixels.y = y;
-        pixels.surface = surface;
-        pixels.texture = texture;
-        pixels.normal_map = normal_map;
-        pixels.bitangent_sign = bitangent_sign;
-        return pbr_shade(*frame, pixels);
+        return pbr_shade(*frame, material, layout_t::pixels(var, ddx, ddy, w, pixel_middles_x(x), pixel_middles_y(y), _mm256_set1_ps(bitangent_sign)));
     }
 };
 

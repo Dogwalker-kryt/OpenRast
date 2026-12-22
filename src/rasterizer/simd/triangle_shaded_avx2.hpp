@@ -482,6 +482,22 @@ struct shader_position<Shader, std::void_t<decltype(Shader::POSITION)>> {
 };
 
 /**
+ * @brief a shader that has static constexpr bool COLLECT = true gets asked first with collect<S>(var, ddx, ddy, w, x, y, any,
+ *        pass), where any has the lanes that count and pass the same for each of the S samples. it can take these pixels and
+ *        draw them later on its own, for a small triangle covers only a few of the 8 and there are more to come. it returns
+ *        false when it wants to shade() them right away
+ */
+template <typename Shader, typename = void>
+struct shader_collect {
+    static constexpr bool value = false;
+};
+
+template <typename Shader>
+struct shader_collect<Shader, std::void_t<decltype(Shader::COLLECT)>> {
+    static constexpr bool value = Shader::COLLECT;
+};
+
+/**
  * @brief a shader that has static constexpr bool CUTOUT = true can leave out pixels, as if the surface had holes:
  *        when its member cutout is set, cover(var, ddx, ddy) gives the lanes that stay, before their depth gets
  *        written. msaa asks cover_slope(var, ddx, ddy) instead: its margin is how far a pixel is from being left out
@@ -740,6 +756,9 @@ inline void fill_triangle_core(const sample_target_t &target, const raster_trian
                     for (int s = 0; s < S; ++s) _mm256_maskstore_ps(target.depth + static_cast<size_t>(s) * target.plane + index, pass[s], z[s]);
                 }
 
+                if constexpr (shader_collect<Shader>::value) {
+                    if (shader.template collect<S>(var, D > 0 ? ddx : nullptr, D > 0 ? ddy : nullptr, w, tile_x, y, any_pass, pass)) continue;
+                }
                 if constexpr (!DEPTH_ONLY) {
                     __m256i color;
                     if constexpr (shader_position<Shader>::value) {
@@ -798,7 +817,8 @@ inline void fill_triangle_edges(const sample_target_t &target, const raster_tria
  *        it only runs for pixels that passed the depth test. with static constexpr bool DEPTH_ONLY = true it
  *        never runs and only the depth gets written, target.color can be null then. with static constexpr bool
  *        CUTOUT = true and its member cutout set, its cover() can leave out pixels after the depth test, see
- *        shader_cutout. shader_derivatives and shader_position say what else shade() can get
+ *        shader_cutout. shader_derivatives and shader_position say what else shade() can get, and
+ *        shader_collect is for shaders that wait until they have 8 pixels
  * @note the edge functions are computed exactly (in float for small triangles, in double for big ones), so
  *       the top left rule works: triangles sharing edges or vertices never leave a gap or draw a pixel (or sample) twice
  * @note the result of a pixel never depends on bounds, so splitting the screen into tiles gives the same image

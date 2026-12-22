@@ -482,9 +482,11 @@ template <bool Textured, bool NormalMap, bool VertexColor, bool Shadow>
 struct pbr_policy_t {
     using shader_t = pbr_shader_t<Textured, NormalMap, VertexColor, Shadow>;
     static constexpr int N = shader_t::VARYINGS;
+    using collector_t = pbr_collector_t<typename shader_t::layout_t>;
     const pbr_frame_t *pbr;
     const pbr_surface_t *surfaces; // those of the mesh
     const uint32_t *triangle_surfaces; // null = all triangles have the first one
+    collector_t *collector = nullptr;  // see with_collector()
 
     __always_inline void load(const frame_t &frame, const uint32_t vertex, const float facing, float *out) const {
         load_lit_varyings<shader_t, Textured, NormalMap, VertexColor, Shadow>(frame, vertex, facing, out);
@@ -497,9 +499,8 @@ struct pbr_policy_t {
     __always_inline shader_t shader(const frame_t &frame, const size_t triangle, [[maybe_unused]] const float facing) const {
         shader_t s;
         s.frame = pbr;
-        s.surface = triangle_surfaces ? &surfaces[triangle_surfaces[triangle]] : surfaces;
-        s.texture = nullptr;
-        s.normal_map = nullptr;
+        s.collector = collector;
+        s.material = {triangle_surfaces ? &surfaces[triangle_surfaces[triangle]] : surfaces, nullptr, nullptr};
         s.bitangent_sign = 0.0f;
         s.cutout = false;
         s.cutoff = _mm256_setzero_ps();
@@ -507,18 +508,46 @@ struct pbr_policy_t {
             // textures[0] is plain white, there is nothing to look up
             const uint32_t index = frame.mesh->triangle_textures[triangle];
             if (index != 0) {
-                s.texture = &frame.mesh->textures[index];
-                s.cutout = s.texture->alpha_cutoff > 0.0f;
-                s.cutoff = _mm256_set1_ps(s.texture->alpha_cutoff * 255.0f);
+                const texture_t &texture = frame.mesh->textures[index];
+                s.material.texture = &texture;
+                s.cutout = texture.alpha_cutoff > 0.0f;
+                s.cutoff = _mm256_set1_ps(texture.alpha_cutoff * 255.0f);
             }
         }
         if constexpr (NormalMap) {
-            s.normal_map = &frame.mesh->textures[frame.mesh->triangle_normal_maps[triangle]];
+            s.material.normal_map = &frame.mesh->textures[frame.mesh->triangle_normal_maps[triangle]];
             s.bitangent_sign = bitangent_sign(*frame.mesh, triangle, facing);
         }
         return s;
     }
 };
+
+template <typename Policy, typename = void>
+struct policy_collects {
+    static constexpr bool value = false;
+};
+
+template <typename Policy>
+struct policy_collects<Policy, std::void_t<typename Policy::collector_t>> {
+    static constexpr bool value = true;
+};
+
+/**
+ * @brief calls draw(policy), where a policy whose shader collects pixels has got something to collect them in. afterwards all
+ *        of them are drawn
+ */
+template <typename Policy, typename Draw>
+__always_inline void with_collector(const frame_t &frame, const Policy &policy, const Draw &draw) {
+    if constexpr (policy_collects<Policy>::value) {
+        typename Policy::collector_t collector(*policy.pbr, frame.target);
+        Policy collecting = policy;
+        collecting.collector = &collector;
+        draw(collecting);
+        collector.flush();
+    } else {
+        draw(policy);
+    }
+}
 
 /**
  * @brief only the depth, for shadow maps
@@ -1171,18 +1200,20 @@ void draw_tile(const frame_t &frame, const Policy &policy, const std::vector<bin
 
     const uint32_t *indexes = frame.indexes;
     const vec4f_t *screen = frame.scratch->screen.data();
-    for (size_t c = 0; c < chunk_count; ++c) {
-        const bin_chunk_t &chunk = chunks[c];
-        for (const uint32_t entry : chunk.tiles[tile]) {
-            if (entry & CLIPPED_BIT) {
-                const clipped_triangle_t &clipped = chunk.clipped[entry & ~CLIPPED_BIT];
-                const float *var[3] = {clipped.var[0], clipped.var[1], clipped.var[2]};
-                draw_clipped_triangle(frame, policy, rect, clipped.triangle, clipped.screen[0], clipped.screen[1], clipped.screen[2], var, track);
-            } else {
-                draw_mesh_triangle(frame, policy, rect, screen, entry, &indexes[static_cast<size_t>(entry) * 3], track);
+    with_collector(frame, policy, [&](const Policy &p) {
+        for (size_t c = 0; c < chunk_count; ++c) {
+            const bin_chunk_t &chunk = chunks[c];
+            for (const uint32_t entry : chunk.tiles[tile]) {
+                if (entry & CLIPPED_BIT) {
+                    const clipped_triangle_t &clipped = chunk.clipped[entry & ~CLIPPED_BIT];
+                    const float *var[3] = {clipped.var[0], clipped.var[1], clipped.var[2]};
+                    draw_clipped_triangle(frame, p, rect, clipped.triangle, clipped.screen[0], clipped.screen[1], clipped.screen[2], var, track);
+                } else {
+                    draw_mesh_triangle(frame, p, rect, screen, entry, &indexes[static_cast<size_t>(entry) * 3], track);
+                }
             }
         }
-    }
+    });
 
     if (msaa) {
         // with a clear the rest of the tile still has to show it, fb wasn't cleared
@@ -1242,8 +1273,10 @@ struct render_state_t {
               msaa_buffers_t *samples) {
         const size_t triangle_count = frame.mesh->triangle_count();
         if (!tiled) {
-            direct_sink_t<Policy> sink{frame, policy, grid.screen, scratch.screen.data()};
-            walk_triangles(frame, policy, 0, triangle_count, sink);
+            with_collector(frame, policy, [&](const Policy &p) {
+                direct_sink_t<Policy> sink{frame, p, grid.screen, scratch.screen.data()};
+                walk_triangles(frame, p, 0, triangle_count, sink);
+            });
             return;
         }
 

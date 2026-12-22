@@ -87,6 +87,7 @@ flowchart TD
 | `src/render/thread_pool.*` | Persistent worker threads |
 | `src/render/cpus.*` | How many CPUs and cores the process may use |
 | `src/rasterizer/simd/triangle_shaded_avx2.hpp` | The rasterizer: exact edge functions, depth test, interpolation |
+| `src/rasterizer/simd/lane_collector.hpp` | Putting pixels from several triangles next to each other |
 | `src/rasterizer/Framebuffer/` | `FB2` color buffer, `DB` depth buffer, PPM output |
 | `src/gtkui/` | The GTK4 window |
 | `src/rasterizer/openrast_rasterizer.hpp`, `simd/triangle_avx2.hpp` | The older flat-color path, used for the demo triangles without `-model` |
@@ -417,10 +418,18 @@ an integer is undefined behavior.
 With `SHADE_PBR` a surface is described by its color, how metallic and how rough it is (`surface_t`, the model of glTF)
 and what light it gets by its surroundings. `pbr_policy_t` interpolates the same varyings as smooth shading, but turns the
 normals and tangents into the space of the surroundings, which is world space unless `render_settings_t::environment_turn`
-turns them around the model, and `pbr_shade()` (`src/render/pbr.cpp`) does the rest for 8 pixels: first from screen colors to linear light (`srgb.hpp`), at the end back. It is a single function that the
-pixel loops call, too big to be worth a copy in each of them. Unlike in smooth shading the viewer isn't infinitely far
-away, since what a surface mirrors depends on where exactly it is seen from: the direction to the camera is computed
-from the position of the pixel.
+turns them around the model, and `pbr_shade()` (`src/render/pbr.cpp`) does the rest for 8 pixels: first from screen colors
+to linear light (`srgb.hpp`), at the end back. It is a single function that the pixel loops call, too big to be worth a copy
+in each of them. Unlike in smooth shading the viewer isn't infinitely far away, since what a surface mirrors depends on where
+exactly it is seen from: the direction to the camera is computed from the position of the pixel.
+
+A triangle of a detailed model covers only one or two of the 8 pixels in a row that the rasterizer looks at, and shading takes
+as long for them as for 8. So `pbr_shader_t` doesn't shade them right away. A `pbr_collector_t` puts what is known about them
+next to the pixels of the triangles before (`lane_collector_t`), and when it has 8 with the same material, it shades them
+together. It writes their colors in the order they came, so where two of them are the same pixel the later one stays, the
+closer one. Rows of 8 that a triangle covers completely are still shaded on the spot. Every tile has a collector of its own,
+which is empty again before anybody looks at the colors. The picture is the same to the bit, and the 100k triangle knot takes
+a bit more than half the time.
 
 - **The material**: what isn't a metal scatters light in its base color and mirrors 4 % of what comes from straight
   ahead, in white. A metal scatters none and mirrors in its base color. Toward grazing angles everything mirrors more,

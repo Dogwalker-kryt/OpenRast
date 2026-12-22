@@ -84,15 +84,15 @@ __always_inline __m256 pow5(const __m256 x) {
 }
 
 /**
- * @brief v[0] + v[1] * x + v[2] * y in the middle of 8 pixels in a row
- * @param first_x, first_y the leftmost one
+ * @brief v[0] + v[1] * x + v[2] * y
  */
-__always_inline void at_pixels(const vec3f_t *v, const int32_t first_x, const int32_t first_y, __m256 *out) {
-    const __m256 x = _mm256_add_ps(_mm256_set1_ps(static_cast<float>(first_x)), _mm256_setr_ps(0.5f, 1.5f, 2.5f, 3.5f, 4.5f, 5.5f, 6.5f, 7.5f));
-    const float y = static_cast<float>(first_y) + 0.5f;
-    out[0] = _mm256_fmadd_ps(x, _mm256_set1_ps(v[1].x), _mm256_set1_ps(v[0].x + v[2].x * y));
-    out[1] = _mm256_fmadd_ps(x, _mm256_set1_ps(v[1].y), _mm256_set1_ps(v[0].y + v[2].y * y));
-    out[2] = _mm256_fmadd_ps(x, _mm256_set1_ps(v[1].z), _mm256_set1_ps(v[0].z + v[2].z * y));
+__always_inline void at_pixels(const vec3f_t *v, const __m256 x, const __m256 y, __m256 *out) {
+    const auto at = [&](const float start, const float right, const float down) {
+        return _mm256_fmadd_ps(x, _mm256_set1_ps(right), _mm256_fmadd_ps(y, _mm256_set1_ps(down), _mm256_set1_ps(start)));
+    };
+    out[0] = at(v[0].x, v[1].x, v[2].x);
+    out[1] = at(v[0].y, v[1].y, v[2].y);
+    out[2] = at(v[0].z, v[1].z, v[2].z);
 }
 
 /**
@@ -210,7 +210,8 @@ const reflectance_table_t &reflectance_table() {
     return table;
 }
 
-__m256i pbr_shade(const pbr_frame_t &frame, const pbr_pixels_t &p) {
+__m256i pbr_shade(const pbr_frame_t &frame, const pbr_material_t &material, const pbr_pixels_t &p) {
+    const pbr_surface_t &made_of = *material.surface;
     const __m256 zero = _mm256_setzero_ps();
     const __m256 one = _mm256_set1_ps(1.0f);
 
@@ -221,34 +222,34 @@ __m256i pbr_shade(const pbr_frame_t &frame, const pbr_pixels_t &p) {
     // the material: base color, metallic, roughness, how much light from all around reaches it, and the light it gives off
     rgb8_t base = {_mm256_set1_ps(frame.base.x), _mm256_set1_ps(frame.base.y), _mm256_set1_ps(frame.base.z)};
     if (p.color) base = {base_color_to_linear(p.color[0]), base_color_to_linear(p.color[1]), base_color_to_linear(p.color[2])};
-    __m256 metallic = _mm256_set1_ps(p.surface->metallic);
-    __m256 roughness = _mm256_set1_ps(p.surface->roughness);
+    __m256 metallic = _mm256_set1_ps(made_of.metallic);
+    __m256 roughness = _mm256_set1_ps(made_of.roughness);
     __m256 around = _mm256_set1_ps(frame.environment_brightness);
     __m256 occlusion = one;
-    rgb8_t emitted = {_mm256_set1_ps(p.surface->emissive.x), _mm256_set1_ps(p.surface->emissive.y), _mm256_set1_ps(p.surface->emissive.z)};
+    rgb8_t emitted = {_mm256_set1_ps(made_of.emissive.x), _mm256_set1_ps(made_of.emissive.y), _mm256_set1_ps(made_of.emissive.z)};
     __m256 normal[3] = {p.normal[0], p.normal[1], p.normal[2]};
     __m256 surface[3] = {normal[0], normal[1], normal[2]};
     if (p.uv) {
         const __m256 u = texture_wrap(p.uv[0]);
         const __m256 v = texture_wrap(p.uv[1]);
         const auto sample = [&](const texture_t &texture) { return sample_filtered(texture, frame.filter, u, v, p.ddx, p.ddy); };
-        if (p.texture) {
-            const rgb8_t t = texel_to_linear(sample(*p.texture));
+        if (material.texture) {
+            const rgb8_t t = texel_to_linear(sample(*material.texture));
             base = {_mm256_mul_ps(base.r, t.r), _mm256_mul_ps(base.g, t.g), _mm256_mul_ps(base.b, t.b)};
         }
-        if (p.surface->surface_map) {
-            const texel8_t t = sample(*p.surface->surface_map);
+        if (made_of.surface_map) {
+            const texel8_t t = sample(*made_of.surface_map);
             const __m256 inv_255 = _mm256_set1_ps(1.0f / 255.0f);
             occlusion = _mm256_mul_ps(t.r, inv_255);
             around = _mm256_mul_ps(around, occlusion);
             roughness = _mm256_mul_ps(roughness, _mm256_mul_ps(t.g, inv_255));
             metallic = _mm256_mul_ps(metallic, _mm256_mul_ps(t.b, inv_255));
         }
-        if (p.surface->emissive_map) {
-            const rgb8_t t = texel_to_linear(sample(*p.surface->emissive_map));
+        if (made_of.emissive_map) {
+            const rgb8_t t = texel_to_linear(sample(*made_of.emissive_map));
             emitted = {_mm256_mul_ps(emitted.r, t.r), _mm256_mul_ps(emitted.g, t.g), _mm256_mul_ps(emitted.b, t.b)};
         }
-        if (p.normal_map) apply_normal_map(sample(*p.normal_map), p.tangent, _mm256_set1_ps(p.bitangent_sign), normal);
+        if (material.normal_map) apply_normal_map(sample(*material.normal_map), p.tangent, p.bitangent_sign, normal);
     }
     normalize(normal);
 
@@ -346,8 +347,9 @@ __m256i pbr_shade(const pbr_frame_t &frame, const pbr_pixels_t &p) {
     return develop<true>({_mm256_add_ps(light[0], emitted.r), _mm256_add_ps(light[1], emitted.g), _mm256_add_ps(light[2], emitted.b)}, frame.exposure);
 }
 
-__m256i pbr_background(const background_frame_t &frame, const int32_t x, const int32_t y) {
+__m256i pbr_background(const background_frame_t &frame, const int32_t first_x, const int32_t first_y) {
     const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 x = pixel_middles_x(first_x), y = pixel_middles_y(first_y);
     __m256 view[3];
     at_pixels(frame.view, x, y, view);
 
