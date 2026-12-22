@@ -7,6 +7,7 @@
 #include "../src/render/environment.hpp"
 #include "../src/render/environment_sample.hpp"
 #include "test_common.hpp"
+#include "vec3d.hpp"
 #include <unistd.h>
 #include <algorithm>
 #include <cmath>
@@ -17,44 +18,6 @@
 #include <vector>
 
 namespace {
-
-constexpr double PI = 3.14159265358979323846;
-
-struct vec3d_t {
-    double x, y, z;
-};
-
-vec3d_t operator+(const vec3d_t a, const vec3d_t b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
-vec3d_t operator*(const vec3d_t a, const double s) { return {a.x * s, a.y * s, a.z * s}; }
-double dot(const vec3d_t a, const vec3d_t b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
-vec3d_t cross(const vec3d_t a, const vec3d_t b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
-vec3d_t unit(const vec3d_t a) { return a * (1.0 / std::sqrt(dot(a, a))); }
-vec3f_t to_float(const vec3d_t a) { return {static_cast<float>(a.x), static_cast<float>(a.y), static_cast<float>(a.z)}; }
-vec3d_t to_double(const vec3f_t a) { return {a.x, a.y, a.z}; }
-
-/**
- * @brief the biggest difference of a channel
- */
-double difference(const vec3d_t a, const vec3d_t b) {
-    return std::max({std::fabs(a.x - b.x), std::fabs(a.y - b.y), std::fabs(a.z - b.z)});
-}
-
-vec3d_t random_direction(std::mt19937 &rng) {
-    std::normal_distribution<double> normal;
-    vec3d_t d;
-    do {
-        d = {normal(rng), normal(rng), normal(rng)};
-    } while (dot(d, d) < 1e-6);
-    return unit(d);
-}
-
-vec3d_t lane(const rgb8_t &c, const int i) {
-    alignas(32) float r[8], g[8], b[8];
-    _mm256_store_ps(r, c.r);
-    _mm256_store_ps(g, c.g);
-    _mm256_store_ps(b, c.b);
-    return {r[i], g[i], b[i]};
-}
 
 vec3d_t reflection(const environment_t &environment, const vec3d_t d, const double roughness) {
     const vec3f_t f = to_float(d);
@@ -486,7 +449,9 @@ void test_environment_load() {
     CHECK(written, "hdr: can't write a temporary file");
 
     environment_t environment;
+    hdr_image_t panorama;
     std::string error;
+    CHECK(hdr_load(path, &panorama, &error) && panorama.width == gray.width && panorama.height == gray.height && panorama.pixels == gray.pixels, "hdr_load: %s", error.c_str());
     CHECK(environment_load(path, &environment, &error), "environment_load: %s", error.c_str());
     if (!environment.empty()) {
         CHECK(difference(reflection(environment, {0, 0, -1}, 0.4), {0.5, 0.5, 0.5}) < 1e-3, "environment_load: another brightness");
@@ -496,9 +461,12 @@ void test_environment_load() {
     CHECK(truncate(path, 50) == 0, "hdr: can't shorten the file");
     error.clear();
     CHECK(!environment_load(path, &environment, &error) && !error.empty() && !environment.empty(), "environment_load: a broken file");
+    CHECK(!hdr_load(path, &panorama, nullptr), "hdr_load: a broken file");
     unlink(path);
     error.clear();
     CHECK(!environment_load(path, &environment, &error) && !error.empty(), "environment_load: a missing file");
+    error.clear();
+    CHECK(!hdr_load(path, &panorama, &error) && !error.empty(), "hdr_load: a missing file");
 }
 
 } // namespace

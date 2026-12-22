@@ -57,13 +57,14 @@ struct environment_t {
 environment_t environment_build(const std::function<vec3f_t(vec3f_t)> &radiance, int size = 256);
 
 /**
- * @brief an environment from a panorama as cameras and renderers make them: 360 degrees wide and 180 high
- *        (equirectangular). its middle is straight ahead of the camera at yaw 0, towards -z
+ * @brief an environment from a panorama as cameras and renderers make them, see panorama.hpp. a sun in it can be taken out
+ *        beforehand with panorama_take_sun(), it casts shadows then
  */
 environment_t environment_from_panorama(const hdr_image_t &panorama, int size = 512);
 
 /**
- * @brief environment_from_panorama() of a Radiance .hdr file
+ * @brief environment_from_panorama() of a Radiance .hdr file. hdr_load() gives the panorama itself, to show it behind
+ *        the meshes with renderer_t::render_background()
  * @return false when the file can't be read or isn't one
  */
 bool environment_load(const char *path, environment_t *environment, std::string *error);

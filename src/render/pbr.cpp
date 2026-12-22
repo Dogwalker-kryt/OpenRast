@@ -4,6 +4,7 @@
  */
 
 #include "pbr.hpp"
+#include "panorama_sample.hpp"
 #include "thread_pool.hpp"
 #include <algorithm>
 #include <array>
@@ -82,6 +83,29 @@ __always_inline __m256 pow5(const __m256 x) {
     return _mm256_mul_ps(_mm256_mul_ps(x2, x2), x);
 }
 
+/**
+ * @brief v[0] + v[1] * x + v[2] * y in the middle of 8 pixels in a row
+ * @param first_x, first_y the leftmost one
+ */
+__always_inline void at_pixels(const vec3f_t *v, const int32_t first_x, const int32_t first_y, __m256 *out) {
+    const __m256 x = _mm256_add_ps(_mm256_set1_ps(static_cast<float>(first_x)), _mm256_setr_ps(0.5f, 1.5f, 2.5f, 3.5f, 4.5f, 5.5f, 6.5f, 7.5f));
+    const float y = static_cast<float>(first_y) + 0.5f;
+    out[0] = _mm256_fmadd_ps(x, _mm256_set1_ps(v[1].x), _mm256_set1_ps(v[0].x + v[2].x * y));
+    out[1] = _mm256_fmadd_ps(x, _mm256_set1_ps(v[1].y), _mm256_set1_ps(v[0].y + v[2].y * y));
+    out[2] = _mm256_fmadd_ps(x, _mm256_set1_ps(v[1].z), _mm256_set1_ps(v[0].z + v[2].z * y));
+}
+
+/**
+ * @brief linear light as the screen shows it
+ * @tparam Surface see tone_map()
+ */
+template <bool Surface>
+__always_inline __m256i develop(const rgb8_t &light, const float exposure) {
+    const __m256 e = _mm256_set1_ps(exposure);
+    const rgb8_t mapped = tone_map<Surface>({_mm256_mul_ps(light.r, e), _mm256_mul_ps(light.g, e), _mm256_mul_ps(light.b, e)});
+    return pack_rgb(linear_to_srgb(mapped.r), linear_to_srgb(mapped.g), linear_to_srgb(mapped.b));
+}
+
 } // namespace
 
 const reflectance_table_t &reflectance_table() {
@@ -110,14 +134,8 @@ __m256i pbr_shade(const pbr_frame_t &frame, const pbr_pixels_t &p) {
     const __m256 zero = _mm256_setzero_ps();
     const __m256 one = _mm256_set1_ps(1.0f);
 
-    // the direction towards the camera
-    const __m256 x = _mm256_add_ps(_mm256_set1_ps(static_cast<float>(p.x)), _mm256_setr_ps(0.5f, 1.5f, 2.5f, 3.5f, 4.5f, 5.5f, 6.5f, 7.5f));
-    const float y = static_cast<float>(p.y) + 0.5f;
-    __m256 view[3] = {
-        _mm256_fmadd_ps(x, _mm256_set1_ps(frame.view[1].x), _mm256_set1_ps(frame.view[0].x + frame.view[2].x * y)),
-        _mm256_fmadd_ps(x, _mm256_set1_ps(frame.view[1].y), _mm256_set1_ps(frame.view[0].y + frame.view[2].y * y)),
-        _mm256_fmadd_ps(x, _mm256_set1_ps(frame.view[1].z), _mm256_set1_ps(frame.view[0].z + frame.view[2].z * y))
-    };
+    __m256 view[3];
+    at_pixels(frame.view, p.x, p.y, view);
     normalize(view);
 
     // the material: base color, metallic, roughness, how much light from all around reaches it, and the light it gives off
@@ -226,10 +244,62 @@ __m256i pbr_shade(const pbr_frame_t &frame, const pbr_pixels_t &p) {
         }
     }
 
-    const __m256 exposure = _mm256_set1_ps(frame.exposure);
-    const rgb8_t mapped = tone_map({_mm256_mul_ps(_mm256_add_ps(light[0], emitted.r), exposure), _mm256_mul_ps(_mm256_add_ps(light[1], emitted.g), exposure),
-                                    _mm256_mul_ps(_mm256_add_ps(light[2], emitted.b), exposure)});
-    return pack_rgb(linear_to_srgb(mapped.r), linear_to_srgb(mapped.g), linear_to_srgb(mapped.b));
+    return develop<true>({_mm256_add_ps(light[0], emitted.r), _mm256_add_ps(light[1], emitted.g), _mm256_add_ps(light[2], emitted.b)}, frame.exposure);
+}
+
+__m256i pbr_background(const background_frame_t &frame, const int32_t x, const int32_t y) {
+    const __m256 one = _mm256_set1_ps(1.0f);
+    __m256 view[3];
+    at_pixels(frame.view, x, y, view);
+
+    __m256 look[3] = {view[0], view[1], view[2]};
+    __m256 on_ground = _mm256_setzero_ps();
+    __m256 in_shadow = _mm256_setzero_ps();
+    if (frame.ground) {
+        // where the view hits the ground. close to the horizon that is far away, but never infinitely far
+        on_ground = _mm256_cmp_ps(view[1], _mm256_setzero_ps(), _CMP_LT_OQ);
+        const __m256 down = _mm256_max_ps(_mm256_xor_ps(view[1], _mm256_set1_ps(-0.0f)), _mm256_set1_ps(1e-6f));
+        const __m256 far = _mm256_div_ps(_mm256_set1_ps(frame.above), down);
+        if (frame.eye > 0.0f) {
+            look[0] = _mm256_blendv_ps(view[0], _mm256_fmadd_ps(view[0], far, _mm256_set1_ps(frame.camera.x)), on_ground);
+            look[1] = _mm256_blendv_ps(view[1], _mm256_set1_ps(-frame.eye), on_ground);
+            look[2] = _mm256_blendv_ps(view[2], _mm256_fmadd_ps(view[2], far, _mm256_set1_ps(frame.camera.z)), on_ground);
+        }
+        if (frame.shadow.depth) {
+            __m256 s[3];
+            at_pixels(frame.shadow_view, x, y, s);
+            s[0] = _mm256_fmadd_ps(s[0], far, _mm256_set1_ps(frame.shadow_camera.x));
+            s[1] = _mm256_fmadd_ps(s[1], far, _mm256_set1_ps(frame.shadow_camera.y));
+            s[2] = _mm256_fmadd_ps(s[2], far, _mm256_set1_ps(frame.shadow_camera.z));
+            // only a small part of the ground is on the map
+            const __m256 low = _mm256_min_ps(s[0], s[1]), high = _mm256_max_ps(s[0], s[1]);
+            const __m256 on_map = _mm256_and_ps(_mm256_cmp_ps(low, _mm256_set1_ps(-1.0f), _CMP_GT_OQ),
+                                                _mm256_cmp_ps(high, _mm256_cvtepi32_ps(_mm256_add_epi32(frame.shadow.size, _mm256_set1_epi32(1))), _CMP_LT_OQ));
+            if (_mm256_movemask_ps(_mm256_and_ps(on_map, on_ground)) != 0) {
+                in_shadow = _mm256_and_ps(_mm256_sub_ps(one, frame.shadow.lit(s[0], s[1], s[2])), on_ground);
+            }
+        }
+    }
+
+    const rgb8_t light = panorama_sample(*frame.panorama, look[0], look[1], look[2]);
+    const auto dim = [&](const __m256 c, const float share) {
+        return _mm256_mul_ps(_mm256_mul_ps(c, _mm256_fnmadd_ps(in_shadow, _mm256_set1_ps(share), one)), _mm256_set1_ps(frame.brightness));
+    };
+    __m256 color[3] = {dim(light.r, frame.shadow_share.x), dim(light.g, frame.shadow_share.y), dim(light.b, frame.shadow_share.z)};
+
+    if (frame.disc_count > 0) {
+        normalize(view);
+        for (int i = 0; i < frame.disc_count; ++i) {
+            const auto &d = frame.discs[i];
+            const __m256 middle[3] = {_mm256_set1_ps(d.direction.x), _mm256_set1_ps(d.direction.y), _mm256_set1_ps(d.direction.z)};
+            const __m256 inside = _mm256_mul_ps(_mm256_sub_ps(dot(view, middle), _mm256_set1_ps(d.edge)), _mm256_set1_ps(d.slope));
+            const __m256 share = _mm256_andnot_ps(on_ground, _mm256_min_ps(_mm256_max_ps(inside, _mm256_setzero_ps()), one));
+            color[0] = _mm256_fmadd_ps(share, _mm256_set1_ps(d.color.x), color[0]);
+            color[1] = _mm256_fmadd_ps(share, _mm256_set1_ps(d.color.y), color[1]);
+            color[2] = _mm256_fmadd_ps(share, _mm256_set1_ps(d.color.z), color[2]);
+        }
+    }
+    return develop<false>({color[0], color[1], color[2]}, frame.exposure);
 }
 
 } // namespace openrast

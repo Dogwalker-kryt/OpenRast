@@ -28,7 +28,7 @@ using openrast::simd::raster_triangle_t;
  */
 struct render_scratch_t {
     std::vector<vec4f_t> screen;    // x and y in pixels, NDC depth, 1 / w. only set when in front of the near plane
-    std::vector<vec3f_t> normals;   // view space (world space for SHADE_PBR), only set when the shade mode needs them
+    std::vector<vec3f_t> normals;   // view space (that of the environment for SHADE_PBR), only set when the shade mode needs them
     std::vector<uint16_t> outcodes; // clip planes the vertex is outside of
     std::vector<vec3f_t> shadow;    // shadow map texel x, y and NDC depth, only set with shadows
     std::vector<vec3f_t> tangents;  // in the space of the normals, only set with normal maps
@@ -120,7 +120,7 @@ struct frame_t {
     const mesh_t *mesh;
     const render_scratch_t *scratch;
     mat4f_t mvp;
-    mat3f_t normal_matrix; // model space -> view space (world space for SHADE_PBR), without the scale
+    mat3f_t normal_matrix; // model space -> view space (that of the environment for SHADE_PBR), without the scale
     frame_lights_t lights;
     float half_width;
     float half_height;
@@ -653,12 +653,6 @@ __always_inline void set_raster_vertex(raster_triangle_t<N> &tri, const int k, c
     tri.inv_w[k] = screen.w;
 }
 
-
-/**
- * @brief decides culling and facing for a screen space triangle, then fills it
- * @param var_source called as var_source(k, facing, float *out) to fill the varyings of corner k,
- *        facing is -1 when the back side is visible and normals have to be flipped, else 1
- */
 /**
  * @brief grows rect so it also covers add
  */
@@ -672,6 +666,9 @@ __always_inline void grow_rect(pixel_rect_t &rect, const pixel_rect_t &add) {
 constexpr pixel_rect_t EMPTY_RECT = {INT32_MAX, INT32_MAX, INT32_MIN, INT32_MIN};
 
 /**
+ * @brief decides culling and facing for a screen space triangle, then fills it
+ * @param var_source called as var_source(k, facing, float *out) to fill the varyings of corner k,
+ *        facing is -1 when the back side is visible and normals have to be flipped, else 1
  * @param drawn when not null, grows to cover the pixels the triangle could have drawn
  */
 template <typename Policy, typename VarSource>
@@ -1035,6 +1032,22 @@ inline void materialize_samples(const frame_t &frame, const pixel_rect_t &rect, 
 }
 
 /**
+ * @brief the average of 4 colors for 8 pixels, every channel rounded to nearest
+ */
+__always_inline __m256i average_samples(const __m256i a, const __m256i b, const __m256i c, const __m256i d) {
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i two = _mm256_set1_epi16(2);
+    // every channel to 16 bits, unpack and pack work on the same 128 bit halves, so the pixels stay in order
+    __m256i low = _mm256_add_epi16(_mm256_add_epi16(_mm256_unpacklo_epi8(a, zero), _mm256_unpacklo_epi8(b, zero)),
+                                   _mm256_add_epi16(_mm256_unpacklo_epi8(c, zero), _mm256_unpacklo_epi8(d, zero)));
+    __m256i high = _mm256_add_epi16(_mm256_add_epi16(_mm256_unpackhi_epi8(a, zero), _mm256_unpackhi_epi8(b, zero)),
+                                    _mm256_add_epi16(_mm256_unpackhi_epi8(c, zero), _mm256_unpackhi_epi8(d, zero)));
+    low = _mm256_srli_epi16(_mm256_add_epi16(low, two), 2);
+    high = _mm256_srli_epi16(_mm256_add_epi16(high, two), 2);
+    return _mm256_packus_epi16(low, high);
+}
+
+/**
  * @brief fb gets the average of the 4 sample colors (every channel rounded to nearest), db the closest sample depth
  * @note 4 equal samples resolve to exactly that color and depth, so a pixel no triangle reached keeps its value
  */
@@ -1050,8 +1063,6 @@ inline void resolve_samples(const frame_t &frame, const pixel_rect_t &rect) {
     const float *d2 = t.depth + 2 * t.plane;
     const float *d3 = t.depth + 3 * t.plane;
 
-    const __m256i zero = _mm256_setzero_si256();
-    const __m256i two = _mm256_set1_epi16(2);
     const auto load = [](const uint32_t *p) { return _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p)); };
 
     for (int32_t y = rect.min_y; y <= rect.max_y; ++y) {
@@ -1060,18 +1071,8 @@ inline void resolve_samples(const frame_t &frame, const pixel_rect_t &rect) {
         const size_t end = row + static_cast<size_t>(rect.max_x) + 1;
 
         for (; i + 8 <= end; i += 8) {
-            const __m256i a = load(c0 + i);
-            const __m256i b = load(c1 + i);
-            const __m256i c = load(c2 + i);
-            const __m256i d = load(c3 + i);
-            // every channel to 16 bits, unpack and pack work on the same 128 bit halves, so the pixels stay in order
-            __m256i low = _mm256_add_epi16(_mm256_add_epi16(_mm256_unpacklo_epi8(a, zero), _mm256_unpacklo_epi8(b, zero)),
-                                           _mm256_add_epi16(_mm256_unpacklo_epi8(c, zero), _mm256_unpacklo_epi8(d, zero)));
-            __m256i high = _mm256_add_epi16(_mm256_add_epi16(_mm256_unpackhi_epi8(a, zero), _mm256_unpackhi_epi8(b, zero)),
-                                            _mm256_add_epi16(_mm256_unpackhi_epi8(c, zero), _mm256_unpackhi_epi8(d, zero)));
-            low = _mm256_srli_epi16(_mm256_add_epi16(low, two), 2);
-            high = _mm256_srli_epi16(_mm256_add_epi16(high, two), 2);
-            _mm256_storeu_si256(reinterpret_cast<__m256i *>(frame.fb->buffer + i), _mm256_packus_epi16(low, high));
+            const __m256i color = average_samples(load(c0 + i), load(c1 + i), load(c2 + i), load(c3 + i));
+            _mm256_storeu_si256(reinterpret_cast<__m256i *>(frame.fb->buffer + i), color);
 
             const __m256 depth = _mm256_min_ps(_mm256_min_ps(_mm256_loadu_ps(d0 + i), _mm256_loadu_ps(d1 + i)),
                                                _mm256_min_ps(_mm256_loadu_ps(d2 + i), _mm256_loadu_ps(d3 + i)));

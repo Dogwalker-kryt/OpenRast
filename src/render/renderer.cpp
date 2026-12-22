@@ -65,25 +65,147 @@ mat3f_t rotation_of(const mat4f_t &m) {
 }
 
 /**
- * @brief everything SHADE_PBR needs that is the same for all pixels: from the settings, the camera and frame.lights
+ * @brief turns v the other way round than the rotation m
  */
-pbr_frame_t make_pbr_frame(const frame_t &frame, const render_settings_t &settings, const mat4f_t &rotation, const mat4f_t &projection) {
-    // the camera's rotation turns from world to view space, its transpose the other way round
-    const auto to_world = [&rotation](const vec3f_t v) -> vec3f_t {
-        return {rotation.m[0][0] * v.x + rotation.m[1][0] * v.y + rotation.m[2][0] * v.z,
-                rotation.m[0][1] * v.x + rotation.m[1][1] * v.y + rotation.m[2][1] * v.z,
-                rotation.m[0][2] * v.x + rotation.m[1][2] * v.y + rotation.m[2][2] * v.z};
+vec3f_t turn_back(const mat4f_t &m, const vec3f_t v) {
+    return {m.m[0][0] * v.x + m.m[1][0] * v.y + m.m[2][0] * v.z,
+            m.m[0][1] * v.x + m.m[1][1] * v.y + m.m[2][1] * v.z,
+            m.m[0][2] * v.x + m.m[1][2] * v.y + m.m[2][2] * v.z};
+}
+
+/**
+ * @brief from the directions in the environment, which can be turned, to view space
+ */
+mat4f_t environment_to_view(const camera_t *camera, const render_settings_t &settings) {
+    return mat4f_mul(camera_rotation(camera), mat4f_rotate_y(settings.environment_turn));
+}
+
+/**
+ * @brief out[0] + out[1] * x + out[2] * y points from the pixel (x, y) towards the camera, in the space of the environment
+ * @param to_view from environment_to_view()
+ */
+void pixels_to_camera(const openrast::FB2 *fb, const mat4f_t &to_view, const mat4f_t &projection, vec3f_t *out) {
+    // the pixel (x, y) lies at (x / half_width - 1) / projection[0][0] to the right and (1 - y / half_height) /
+    // projection[1][1] up, one unit ahead of the camera
+    const float half_width = static_cast<float>(fb->width) * 0.5f, half_height = static_cast<float>(fb->height) * 0.5f;
+    const float right = 1.0f / projection.m[0][0], up = 1.0f / projection.m[1][1];
+    out[0] = turn_back(to_view, {right, -up, 1.0f});
+    out[1] = turn_back(to_view, {-right / half_width, 0.0f, 0.0f});
+    out[2] = turn_back(to_view, {0.0f, up / half_height, 0.0f});
+}
+
+/**
+ * @return whether something can be looked up in map
+ */
+bool shadow_map_ready(const shadow_map_t *map) {
+    return map && map->light >= 0 && !map->empty && map->size > 0 && map->depth.size() == static_cast<size_t>(map->size) * map->size;
+}
+
+/**
+ * @brief how far behind the stored depth a surface has to be to lie in the shadow
+ */
+shadow8_t shadow_lookup(const shadow_map_t &map) {
+    return {map.depth.data(), _mm256_set1_epi32(static_cast<int>(map.size)), _mm256_set1_ps(SHADOW_DEPTH_BIAS * map.texel / map.radius)};
+}
+
+/**
+ * @brief the discs of the lights that have one
+ * @param to_view from environment_to_view()
+ * @param pixel the angle between the middle of the picture and the pixel next to it
+ */
+void add_discs(const lighting_t &lighting, const mat4f_t &to_view, const float turn, const float exposure, const float pixel, background_frame_t *out) {
+    // far brighter than white, but not so much that it loses all of its color
+    constexpr float BRIGHTEST = 8.0f;
+    for (int i = 0; i < std::clamp(lighting.count, 0, MAX_LIGHTS); ++i) {
+        const directional_light_t &light = lighting.lights[i];
+        const vec3f_t d = light.follow_camera ? turn_back(to_view, light.direction) : turn_back(mat4f_rotate_y(turn), light.direction);
+        const float length_squared = vec3f_dot(d, d), radius = std::min(light.disc, 1.0f);
+        if (!(radius > 0.0f) || !(length_squared > 0.0f) || !std::isfinite(length_squared)) continue;
+        // a surface that faces the disc gets diffuse from it: the smaller it is, the brighter
+        const float peak = std::max({light.diffuse.x, light.diffuse.y, light.diffuse.z}) / (radius * radius) * exposure;
+        if (!(peak > 0.0f)) continue;
+        const float scale = std::min(1.0f, BRIGHTEST / peak) / (radius * radius);
+
+        // it fades out within a pixel around its edge
+        const float inner = std::cos(std::max(radius - 0.5f * pixel, 0.0f)), outer = std::cos(radius + 0.5f * pixel);
+        auto &disc = out->discs[out->disc_count++];
+        disc.direction = vec3f_normalize(d);
+        disc.color = {light.diffuse.x * scale, light.diffuse.y * scale, light.diffuse.z * scale};
+        disc.edge = outer;
+        disc.slope = 1.0f / std::max(inner - outer, 1e-7f);
+    }
+}
+
+/**
+ * @brief the environment of SHADE_PBR
+ */
+const environment_t &environment_of(const render_settings_t &settings) {
+    return settings.environment && !settings.environment->empty() ? *settings.environment : environment_studio();
+}
+
+/**
+ * @brief how much of the light on level ground comes from the light with the shadow map, per channel
+ */
+vec3f_t shadow_on_level(const render_settings_t &settings, const mat4f_t &rotation) {
+    const __m256 zero = _mm256_setzero_ps();
+    const rgb8_t around = environment_irradiance(environment_of(settings), zero, _mm256_set1_ps(1.0f), zero);
+    const float brightness = settings.environment_brightness;
+    vec3f_t all = {_mm256_cvtss_f32(around.r) * brightness, _mm256_cvtss_f32(around.g) * brightness, _mm256_cvtss_f32(around.b) * brightness};
+    vec3f_t missing = {0.0f, 0.0f, 0.0f};
+    for (int i = 0; i < std::clamp(settings.lighting.count, 0, MAX_LIGHTS); ++i) {
+        const directional_light_t &light = settings.lighting.lights[i];
+        const vec3f_t d = light.follow_camera ? turn_back(rotation, light.direction) : light.direction;
+        const float length = std::sqrt(vec3f_dot(d, d));
+        if (!(length > 0.0f) || !(d.y > 0.0f)) continue;
+        const vec3f_t part = {light.diffuse.x * d.y / length, light.diffuse.y * d.y / length, light.diffuse.z * d.y / length};
+        all = vec3f_add(all, part);
+        if (i == settings.shadows->light) missing = part;
+    }
+    const auto share = [](const float part, const float total) { return total > 0.0f ? std::min(part / total, 1.0f) : 0.0f; };
+    return {share(missing.x, all.x), share(missing.y, all.y), share(missing.z, all.z)};
+}
+
+/**
+ * @brief the ground and what is needed to look up the shadows on it, out->view has to be there
+ */
+void add_ground(const ground_t &ground, const camera_t *camera, const render_settings_t &settings, background_frame_t *out) {
+    // the camera is this far from its target, towards the viewer
+    const vec3f_t from_target = turn_back(camera_rotation(camera), {0.0f, 0.0f, camera->distance});
+    const vec3f_t place = {camera->target.x + from_target.x, camera->target.y + from_target.y, camera->target.z + from_target.z};
+    const float above = place.y - ground.height;
+    if (!(above > 0.0f) || !std::isfinite(above)) return;
+    const mat4f_t turn = mat4f_rotate_y(settings.environment_turn);
+    out->ground = true;
+    out->above = above;
+    out->eye = ground.eye;
+    out->camera = turn_back(turn, place);
+
+    const shadow_map_t *map = settings.shadows;
+    if (!shadow_map_ready(map)) return;
+    const bool computed = ground.shadow.x < 0.0f || ground.shadow.y < 0.0f || ground.shadow.z < 0.0f;
+    const vec3f_t missing = computed ? shadow_on_level(settings, camera_rotation(camera)) : ground.shadow;
+    if (!(missing.x > 0.0f || missing.y > 0.0f || missing.z > 0.0f)) return;
+    const mat4f_t to_texel = mat4f_mul(map->world_to_texel, turn);
+    const auto along = [&to_texel](const vec3f_t v, const float w) -> vec3f_t {
+        const vec4f_t t = mat4f_mul_vec4f(&to_texel, {v.x, v.y, v.z, w});
+        return {t.x, t.y, t.z};
     };
+    out->shadow_share = missing;
+    out->shadow_camera = along(out->camera, 1.0f);
+    for (int i = 0; i < 3; ++i) out->shadow_view[i] = along(out->view[i], 0.0f);
+    out->shadow = shadow_lookup(*map);
+}
+
+/**
+ * @brief everything SHADE_PBR needs that is the same for all pixels: from the settings, the camera and frame.lights
+ * @param to_view from environment_to_view()
+ */
+pbr_frame_t make_pbr_frame(const frame_t &frame, const render_settings_t &settings, const mat4f_t &to_view, const mat4f_t &projection) {
     const auto linear = [](const float c) { return _mm256_cvtss_f32(base_color_to_linear(_mm256_set1_ps(c))); };
 
     pbr_frame_t out{};
-    // the pixel (x, y) lies at (x / half_width - 1) / projection[0][0] to the right and (1 - y / half_height) /
-    // projection[1][1] up, one unit ahead of the camera
-    const float right = 1.0f / projection.m[0][0], up = 1.0f / projection.m[1][1];
-    out.view[0] = to_world({right, -up, 1.0f});
-    out.view[1] = to_world({-right / frame.half_width, 0.0f, 0.0f});
-    out.view[2] = to_world({0.0f, up / frame.half_height, 0.0f});
-    out.environment = settings.environment && !settings.environment->empty() ? settings.environment : &environment_studio();
+    pixels_to_camera(frame.fb, to_view, projection, out.view);
+    out.environment = &environment_of(settings);
     out.reflectance = &reflectance_table();
     out.environment_brightness = settings.environment_brightness;
     out.exposure = settings.exposure;
@@ -91,7 +213,7 @@ pbr_frame_t make_pbr_frame(const frame_t &frame, const render_settings_t &settin
     out.filter = settings.filter;
     out.light_count = frame.lights.count;
     out.shadowed = frame.lights.shadowed;
-    for (int i = 0; i < frame.lights.count; ++i) out.lights[i] = {to_world(frame.lights.lights[i].direction), frame.lights.lights[i].diffuse};
+    for (int i = 0; i < frame.lights.count; ++i) out.lights[i] = {turn_back(to_view, frame.lights.lights[i].direction), frame.lights.lights[i].diffuse};
     out.shadow = &frame.shadow;
     return out;
 }
@@ -108,6 +230,43 @@ void make_pbr_surfaces(const mesh_t &mesh, std::vector<pbr_surface_t> *out) {
     out->clear();
     for (const surface_t &s : mesh.surfaces) add(s);
     if (out->empty()) add(surface_t{});
+}
+
+/**
+ * @brief draws the panorama into the pixels of rect whose depth is still infinity
+ * @param target fb and db, or the msaa samples: then every sample gets it that no mesh covers, and fb their average
+ */
+template <int Samples>
+void fill_background(const background_frame_t &frame, const openrast::simd::sample_target_t &target, openrast::FB2 *fb, const pixel_rect_t &rect) {
+    const __m256 infinity = _mm256_set1_ps(INFINITY);
+    const __m256i lane = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    for (int32_t y = rect.min_y; y <= rect.max_y; ++y) {
+        const size_t row = static_cast<size_t>(y) * target.stride;
+        for (int32_t x = rect.min_x; x <= rect.max_x; x += 8) {
+            const __m256i inside = _mm256_cmpgt_epi32(_mm256_set1_epi32(rect.max_x - x + 1), lane);
+            const size_t i = row + static_cast<size_t>(x);
+            __m256i open[Samples];
+            __m256i any = _mm256_setzero_si256();
+            for (int s = 0; s < Samples; ++s) {
+                const __m256 depth = _mm256_maskload_ps(target.depth + static_cast<size_t>(s) * target.plane + i, inside);
+                open[s] = _mm256_and_si256(_mm256_castps_si256(_mm256_cmp_ps(depth, infinity, _CMP_EQ_OQ)), inside);
+                any = _mm256_or_si256(any, open[s]);
+            }
+            if (_mm256_testz_si256(any, any)) continue;
+
+            __m256i color = pbr_background(frame, x, y);
+            if constexpr (Samples > 1) {
+                __m256i samples[Samples];
+                for (int s = 0; s < Samples; ++s) {
+                    int *plane = reinterpret_cast<int *>(target.color + static_cast<size_t>(s) * target.plane + i);
+                    samples[s] = _mm256_blendv_epi8(_mm256_maskload_epi32(plane, inside), color, open[s]);
+                    _mm256_maskstore_epi32(plane, open[s], color);
+                }
+                color = average_samples(samples[0], samples[1], samples[2], samples[3]);
+            }
+            _mm256_maskstore_epi32(reinterpret_cast<int *>(fb->buffer + i), any, color);
+        }
+    }
 }
 
 } // namespace
@@ -164,6 +323,39 @@ void renderer_t::render_shadow_map(shadow_map_t *map, const mesh_t *mesh, const 
     } else {
         state_->draw(frame, depth_policy_t{}, grid, threaded, threaded ? clear : nullptr, nullptr);
     }
+}
+
+void renderer_t::render_background(openrast::FB2 *fb, const openrast::DB *db, const hdr_image_t *panorama, const camera_t *camera,
+                                   const render_settings_t *settings, const ground_t *ground) {
+    if (fb->width == 0 || fb->height == 0) return;
+    // the sampler doesn't check anything
+    if (panorama->width == 0 || panorama->height == 0 || panorama->pixels.size() != static_cast<size_t>(panorama->width) * panorama->height) return;
+
+    const mat4f_t to_view = environment_to_view(camera, *settings);
+    const mat4f_t projection = camera_projection(camera, static_cast<float>(fb->width) / static_cast<float>(fb->height));
+    background_frame_t frame{};
+    pixels_to_camera(fb, to_view, projection, frame.view);
+    for (vec3f_t &v : frame.view) v = {-v.x, -v.y, -v.z};
+    frame.panorama = panorama;
+    frame.brightness = settings->environment_brightness;
+    frame.exposure = settings->exposure;
+    add_discs(settings->lighting, to_view, settings->environment_turn, settings->exposure, 2.0f / (projection.m[1][1] * static_cast<float>(fb->height)), &frame);
+    if (ground) add_ground(*ground, camera, *settings, &frame);
+
+    const tile_grid_t grid = tile_grid_t::make({0, 0, static_cast<int32_t>(fb->width) - 1, static_cast<int32_t>(fb->height) - 1});
+    const size_t pixels = static_cast<size_t>(fb->width) * fb->height;
+    msaa_buffers_t &msaa = state_->msaa;
+    const bool samples = msaa.hold(fb, db);
+    state_->pool.parallel_for(grid.count(), [&](const size_t tile, unsigned) {
+        const pixel_rect_t rect = grid.tile_rect(tile);
+        if (samples && msaa.tiles[tile] == TILE_DRAWN) {
+            fill_background<openrast::simd::MSAA_SAMPLES>(frame, {msaa.color.get(), msaa.depth.get(), fb->width, pixels}, fb, rect);
+            return;
+        }
+        fill_background<1>(frame, {fb->buffer, db->buffer, fb->width, pixels}, fb, rect);
+        // samples that were only marked as cleared are what fb shows now
+        if (samples) msaa.tiles[tile] = TILE_MIRROR;
+    });
 }
 
 void renderer_t::render_mesh(openrast::FB2 *fb, openrast::DB *db, const mesh_t *mesh, const mat4f_t *model_matrix,
@@ -252,14 +444,12 @@ void renderer_t::render_mesh(openrast::FB2 *fb, openrast::DB *db, const mesh_t *
     // shadows need a map something was drawn into, and a light that is used
     const shadow_map_t *map = settings->shadows;
     const bool lit_mode = settings->shade == SHADE_FLAT || settings->shade == SHADE_SMOOTH || pbr;
-    const bool map_ready = lit_mode && map && map->light >= 0 && !map->empty && map->size > 0 &&
-                           map->depth.size() == static_cast<size_t>(map->size) * map->size;
-    frame.lights = lights_in_view(settings->lighting, camera_rotation(camera), map_ready ? map->light : -1);
+    frame.lights = lights_in_view(settings->lighting, camera_rotation(camera), lit_mode && shadow_map_ready(map) ? map->light : -1);
     frame.shadows = frame.lights.shadowed >= 0;
 
     // the model matrix only scales uniformly and the view only rotates, so the normal matrix is the upper 3x3 with the
-    // scale divided out, normals stay unit length. pbr shading works in world space, where the environment is
-    frame.normal_matrix = rotation_of(pbr ? *model_matrix : model_view);
+    // scale divided out, normals stay unit length. pbr shading works in the space of the environment
+    frame.normal_matrix = rotation_of(pbr ? mat4f_mul(mat4f_rotate_y(-settings->environment_turn), *model_matrix) : model_view);
 
     if (frame.shadows) {
         const mat4f_t &m = *model_matrix;
@@ -278,16 +468,14 @@ void renderer_t::render_mesh(openrast::FB2 *fb, openrast::DB *db, const mesh_t *
         frame.light_in_model = {m.m[0][0] * d.x + m.m[1][0] * d.y + m.m[2][0] * d.z,
                                 m.m[0][1] * d.x + m.m[1][1] * d.y + m.m[2][1] * d.z,
                                 m.m[0][2] * d.x + m.m[1][2] * d.y + m.m[2][2] * d.z};
-        frame.shadow.depth = map->depth.data();
-        frame.shadow.size = _mm256_set1_epi32(static_cast<int>(map->size));
-        frame.shadow.bias = _mm256_set1_ps(SHADOW_DEPTH_BIAS * map->texel / map->radius);
+        frame.shadow = shadow_lookup(*map);
     }
 
     state_->transform(frame, settings->shade != SHADE_FLAT);
 
     msaa_buffers_t *samples = use_msaa ? &msaa : nullptr;
     if (pbr) {
-        const pbr_frame_t pbr_frame = make_pbr_frame(frame, *settings, camera_rotation(camera), projection);
+        const pbr_frame_t pbr_frame = make_pbr_frame(frame, *settings, environment_to_view(camera, *settings), projection);
         make_pbr_surfaces(*mesh, &state_->surfaces);
         draw_pbr({state_.get(), &frame, &grid, tiled, clear_color, samples, &pbr_frame});
         return;

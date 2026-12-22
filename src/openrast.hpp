@@ -27,6 +27,7 @@
 #include "render/normal_map.hpp"
 #include "render/material.hpp"
 #include "render/mesh.hpp"
+#include "render/panorama.hpp"
 #include "render/renderer.hpp"
 #include "render/shadow_map.hpp"
 #include "render/surface_map.hpp"

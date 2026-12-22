@@ -36,7 +36,7 @@ bool shade_mode_parse(const char *name, shade_mode_t *mode);
 const char *texture_filter_name(texture_filter_t filter);
 
 /**
- * @return false if name isn't one of "nearest", "bilinear", "trilinear"
+ * @return false if name isn't one of "nearest", "bilinear", "trilinear", "anisotropic"
  */
 bool texture_filter_parse(const char *name, texture_filter_t *filter);
 
@@ -62,7 +62,23 @@ struct render_settings_t {
     // read, not copied, like shadows
     const environment_t *environment = nullptr;
     float environment_brightness = 1.0f;
+    float environment_turn = 0.0f; // turns the environment around the y axis, in radians, counterclockwise seen from above
     float exposure = 1.0f; // pbr shading: all light times this, like the exposure of a camera
+};
+
+/**
+ * @brief the level ground a panorama shows below the horizon, for renderer_t::render_background(). it goes on forever and
+ *        can only be seen from above
+ */
+struct ground_t {
+    float height = 0.0f; // its y in world space
+    // how far above it the panorama was taken, in world units: then the ground stays under the origin of the world when the
+    // camera moves. 0: everything in the panorama is too far away to get closer to
+    float eye = 0.0f;
+    // how much of its light is missing in a shadow, per channel. 0: there are no shadows on it, 1: they are black. below 0:
+    // as much as render_settings_t says for SHADE_PBR, the share of the light with the shadow in all the light from
+    // lighting and environment on level ground
+    vec3f_t shadow = {-1.0f, -1.0f, -1.0f};
 };
 
 /**
@@ -98,6 +114,19 @@ public:
      */
     void render_mesh(openrast::FB2 *fb, openrast::DB *db, const mesh_t *mesh, const mat4f_t *model_matrix,
                      const camera_t *camera, const render_settings_t *settings, const color_t *clear_color);
+
+    /**
+     * @brief draws a panorama behind the meshes: into every pixel of fb no mesh covers, where db is still infinity
+     * @param panorama what environment_from_panorama() makes the light of SHADE_PBR from, but it can be behind meshes with
+     *        any shading
+     * @param settings environment_turn, environment_brightness and exposure count for the panorama too, it gets the tone
+     *        mapping of SHADE_PBR. the lights that have a disc can be seen
+     * @param ground null = none. a model that stands on it throws the shadows of settings->shadows onto it
+     * @note call it after the last render_mesh() of a frame, then the pixels behind the meshes cost nothing. after
+     *       draws with msaa it fills the samples no mesh covers and resolves them, so the edges stay smooth
+     */
+    void render_background(openrast::FB2 *fb, const openrast::DB *db, const hdr_image_t *panorama, const camera_t *camera,
+                           const render_settings_t *settings, const ground_t *ground = nullptr);
 
     /**
      * @brief draws the depth of mesh as the light of map sees it into map, so it casts shadows

@@ -1,11 +1,13 @@
 /**
  * @file
- * @brief builds environments: the octahedral maps, blurring them for every roughness, and the built-in studio
+ * @brief builds environments: the octahedral maps, blurring them for every roughness, and the built-in studio. blurred
+ *        panoramas come from here as well
  */
 
 #include "environment.hpp"
 #include "environment_sample.hpp"
-#include "material.hpp"
+#include "panorama.hpp"
+#include "panorama_sample.hpp"
 #include "thread_pool.hpp"
 #include <algorithm>
 #include <cmath>
@@ -194,7 +196,7 @@ std::vector<vec3f_t> blur_all(thread_pool_t *pool, const std::vector<light_texel
 }
 
 /**
- * @brief 8 of the directions a surface mirrors, around (0, 0, 1), and how much each counts
+ * @brief 8 directions around (0, 0, 1), and how much the light from each counts
  */
 struct lobe8_t {
     __m256 x, y, z;
@@ -203,33 +205,12 @@ struct lobe8_t {
 };
 
 /**
- * @brief count directions that cover the lobe of ggx_weight_t, more of them where it is brighter
- * @param texel_angle the average solid angle of a texel at level 0
+ * @param directions with their weights in w, which can add up to anything
+ * @param lods as many as directions
  */
-std::vector<lobe8_t> ggx_lobe(const float roughness, const int count, const float texel_angle) {
-    const float a2 = roughness * roughness * roughness * roughness;
-    std::vector<vec4f_t> directions; // the weight in w
-    std::vector<float> lods;
+std::vector<lobe8_t> pack_lobe(const std::vector<vec4f_t> &directions, const std::vector<float> &lods) {
     float total = 0.0f;
-    for (int i = 0; i < count; ++i) {
-        // the hammersley points fill a square evenly: i / count, and the bits of i mirrored at the binary point
-        float u = 0.0f;
-        uint32_t bits = static_cast<uint32_t>(i);
-        for (float digit = 0.5f; bits; bits >>= 1, digit *= 0.5f) u += static_cast<float>(bits & 1) * digit;
-        const float turn = 2.0f * PI * (static_cast<float>(i) + 0.5f) / static_cast<float>(count);
-
-        // the normal of a microfacet, and the view direction (0, 0, 1) mirrored at it
-        const float cos2 = (1.0f - u) / (1.0f + (a2 - 1.0f) * u);
-        const float slant = 2.0f * std::sqrt(cos2 * std::max(1.0f - cos2, 0.0f));
-        const float up = 2.0f * cos2 - 1.0f;
-        if (up <= 0.0f) continue;
-        directions.push_back({slant * std::cos(turn), slant * std::sin(turn), up, up});
-        total += up;
-        const float t = cos2 * (a2 - 1.0f) + 1.0f;
-        const float density = a2 / (4.0f * PI * t * t);
-        lods.push_back(0.5f * std::log2(1.0f / (static_cast<float>(count) * density * texel_angle)));
-    }
-
+    for (const vec4f_t &d : directions) total += d.w;
     std::vector<lobe8_t> lobe((directions.size() + 7) / 8);
     for (size_t block = 0; block < lobe.size(); ++block) {
         // the lanes past the end look straight ahead, but don't count
@@ -248,26 +229,73 @@ std::vector<lobe8_t> ggx_lobe(const float roughness, const int count, const floa
 }
 
 /**
- * @brief blur_all() for a lobe too narrow to look at every texel: it takes the light from the directions of lobe only
+ * @brief count directions that cover the lobe of ggx_weight_t, more of them where it is brighter
+ * @param texel_angle the average solid angle of a texel at level 0
+ */
+std::vector<lobe8_t> ggx_lobe(const float roughness, const int count, const float texel_angle) {
+    const float a2 = roughness * roughness * roughness * roughness;
+    std::vector<vec4f_t> directions;
+    std::vector<float> lods;
+    for (int i = 0; i < count; ++i) {
+        // the hammersley points fill a square evenly: i / count, and the bits of i mirrored at the binary point
+        float u = 0.0f;
+        uint32_t bits = static_cast<uint32_t>(i);
+        for (float digit = 0.5f; bits; bits >>= 1, digit *= 0.5f) u += static_cast<float>(bits & 1) * digit;
+        const float turn = 2.0f * PI * (static_cast<float>(i) + 0.5f) / static_cast<float>(count);
+
+        // the normal of a microfacet, and the view direction (0, 0, 1) mirrored at it
+        const float cos2 = (1.0f - u) / (1.0f + (a2 - 1.0f) * u);
+        const float slant = 2.0f * std::sqrt(cos2 * std::max(1.0f - cos2, 0.0f));
+        const float up = 2.0f * cos2 - 1.0f;
+        if (up <= 0.0f) continue;
+        directions.push_back({slant * std::cos(turn), slant * std::sin(turn), up, up});
+        const float t = cos2 * (a2 - 1.0f) + 1.0f;
+        const float density = a2 / (4.0f * PI * t * t);
+        lods.push_back(0.5f * std::log2(1.0f / (static_cast<float>(count) * density * texel_angle)));
+    }
+    return pack_lobe(directions, lods);
+}
+
+/**
+ * @brief directions that cover a circle evenly, those towards its edge count less and less
+ * @param radius of the circle in radians
+ * @param texel_angle the average solid angle of a texel at level 0
+ */
+std::vector<lobe8_t> circle_lobe(const float radius, const float texel_angle) {
+    // two for every texel in the circle, but not more than it takes to look round
+    const float circle = 2.0f * PI * (1.0f - std::cos(radius));
+    const int count = std::clamp(static_cast<int>(circle / texel_angle / 4.0f) * 8, 32, 128);
+    const float part = circle / static_cast<float>(count);
+    std::vector<vec4f_t> directions;
+    for (int i = 0; i < count; ++i) {
+        // like the seeds of a sunflower: each one is turned by the golden angle against the one before it
+        const float squared = (static_cast<float>(i) + 0.5f) / static_cast<float>(count);
+        const float slant = radius * std::sqrt(squared), turn = 2.39996323f * static_cast<float>(i);
+        directions.push_back({std::sin(slant) * std::cos(turn), std::sin(slant) * std::sin(turn), std::cos(slant), (1.0f - squared) * (1.0f - squared)});
+    }
+    // texels twice as wide as the part each direction stands for, the sun would leave spots otherwise
+    return pack_lobe(directions, std::vector<float>(directions.size(), 0.5f * std::log2(part / texel_angle) + 1.0f));
+}
+
+/**
+ * @return the light from the directions of lobe, turned from (0, 0, 1) to n
  * @param source the light and smaller and smaller versions of it
  */
-std::vector<vec3f_t> blur_lobe(thread_pool_t *pool, const octahedral_map_t &source, const std::vector<lobe8_t> &lobe, const int size) {
-    return for_directions(pool, size, [&](const vec3f_t n) -> vec3f_t {
-        // two directions at right angles to n and to each other
-        const vec3f_t t = vec3f_normalize(std::fabs(n.y) < 0.9f ? vec3f_t{n.z, 0.0f, -n.x} : vec3f_t{0.0f, -n.z, n.y});
-        const vec3f_t b = vec3f_cross(n, t);
-        __m256 red = _mm256_setzero_ps(), green = red, blue = red;
-        for (const lobe8_t &l : lobe) {
-            const auto turned = [&l](const float tk, const float bk, const float nk) {
-                return _mm256_fmadd_ps(l.x, _mm256_set1_ps(tk), _mm256_fmadd_ps(l.y, _mm256_set1_ps(bk), _mm256_mul_ps(l.z, _mm256_set1_ps(nk))));
-            };
-            const rgb8_t c = octahedral_sample(source, turned(t.x, b.x, n.x), turned(t.y, b.y, n.y), turned(t.z, b.z, n.z), l.lod);
-            red = _mm256_fmadd_ps(c.r, l.weight, red);
-            green = _mm256_fmadd_ps(c.g, l.weight, green);
-            blue = _mm256_fmadd_ps(c.b, l.weight, blue);
-        }
-        return {sum_lanes(red), sum_lanes(green), sum_lanes(blue)};
-    });
+vec3f_t lobe_average(const octahedral_map_t &source, const std::vector<lobe8_t> &lobe, const vec3f_t n) {
+    // two directions at right angles to n and to each other
+    const vec3f_t t = vec3f_normalize(std::fabs(n.y) < 0.9f ? vec3f_t{n.z, 0.0f, -n.x} : vec3f_t{0.0f, -n.z, n.y});
+    const vec3f_t b = vec3f_cross(n, t);
+    __m256 red = _mm256_setzero_ps(), green = red, blue = red;
+    for (const lobe8_t &l : lobe) {
+        const auto turned = [&l](const float tk, const float bk, const float nk) {
+            return _mm256_fmadd_ps(l.x, _mm256_set1_ps(tk), _mm256_fmadd_ps(l.y, _mm256_set1_ps(bk), _mm256_mul_ps(l.z, _mm256_set1_ps(nk))));
+        };
+        const rgb8_t c = octahedral_sample(source, turned(t.x, b.x, n.x), turned(t.y, b.y, n.y), turned(t.z, b.z, n.z), l.lod);
+        red = _mm256_fmadd_ps(c.r, l.weight, red);
+        green = _mm256_fmadd_ps(c.g, l.weight, green);
+        blue = _mm256_fmadd_ps(c.b, l.weight, blue);
+    }
+    return {sum_lanes(red), sum_lanes(green), sum_lanes(blue)};
 }
 
 /**
@@ -302,20 +330,71 @@ std::vector<vec3f_t> sharp_level(thread_pool_t *pool, const Radiance &radiance, 
 }
 
 /**
+ * @brief sharp_level() of a panorama, 8 directions at a time. empty when the panorama is
+ */
+std::vector<vec3f_t> panorama_level(thread_pool_t *pool, const hdr_image_t &panorama, const int size) {
+    if (panorama.width == 0 || panorama.height == 0 || panorama.pixels.size() != static_cast<size_t>(panorama.width) * panorama.height) return {};
+    // the equator is about 2.8 size texels long. two samples per pixel meet every one of them, a sun of one pixel counts
+    const int samples = std::clamp(static_cast<int>(std::ceil(static_cast<float>(panorama.width) / (1.4f * static_cast<float>(size)))), 2, 8);
+    const int across = size * samples; // a multiple of 8
+    const float share = 1.0f / static_cast<float>(samples * samples);
+    std::vector<vec3f_t> out(static_cast<size_t>(size) * size, {0.0f, 0.0f, 0.0f});
+    pool->parallel_for(static_cast<size_t>(size), [&](const size_t row, unsigned) {
+        vec3f_t *texels = &out[row * static_cast<size_t>(size)];
+        const __m256 sign = _mm256_set1_ps(-0.0f), one = _mm256_set1_ps(1.0f);
+        const __m256 lanes = _mm256_setr_ps(0.5f, 1.5f, 2.5f, 3.5f, 4.5f, 5.5f, 6.5f, 7.5f);
+        for (int j = 0; j < samples; ++j) {
+            const __m256 pz = _mm256_set1_ps(texel_middle(static_cast<int>(row) * samples + j, across) * 2.0f - 1.0f);
+            const __m256 az = _mm256_andnot_ps(sign, pz);
+            for (int i = 0; i < across; i += 8) {
+                // octahedral_direction(), any length will do
+                const __m256 px = _mm256_fmsub_ps(_mm256_add_ps(_mm256_set1_ps(static_cast<float>(i)), lanes), _mm256_set1_ps(2.0f / static_cast<float>(across)), one);
+                const __m256 ax = _mm256_andnot_ps(sign, px);
+                const __m256 y = _mm256_sub_ps(_mm256_sub_ps(one, ax), az);
+                const __m256 x = _mm256_blendv_ps(px, _mm256_or_ps(_mm256_sub_ps(one, az), _mm256_and_ps(sign, px)), y);
+                const __m256 z = _mm256_blendv_ps(pz, _mm256_or_ps(_mm256_sub_ps(one, ax), _mm256_and_ps(sign, pz)), y);
+                const rgb8_t c = panorama_sample(panorama, x, y, z);
+                alignas(32) float r[8], g[8], b[8];
+                _mm256_store_ps(r, c.r);
+                _mm256_store_ps(g, c.g);
+                _mm256_store_ps(b, c.b);
+                for (int k = 0; k < 8; ++k) {
+                    vec3f_t &t = texels[(i + k) / samples];
+                    t = {t.x + r[k] * share, t.y + g[k] * share, t.z + b[k] * share};
+                }
+            }
+        }
+    });
+    return out;
+}
+
+/**
+ * @brief sharp and smaller and smaller versions of it
+ * @param visit called as visit(colors, size) for each of them
+ */
+template <typename Visit>
+octahedral_map_t make_mips(const std::vector<vec3f_t> &sharp, const int size, const Visit &visit) {
+    octahedral_map_t mips;
+    std::vector<vec3f_t> level = sharp;
+    for (int s = size;; s /= 2) {
+        add_level(&mips, level, s);
+        visit(level, s);
+        if (s == 4 || mips.levels == OCTAHEDRAL_MAX_LEVELS) break;
+        level = half_size(level, s);
+    }
+    return mips;
+}
+
+/**
  * @brief makes the blurred versions of sharp, which has size x size texels
  */
 environment_t blur_levels(thread_pool_t *pool, const std::vector<vec3f_t> &sharp, const int size) {
     // the light, smaller and smaller, and as a list at the size that is fine enough for the wide lobes
     constexpr int LIST_SIZE = 64;
-    octahedral_map_t mips;
     std::vector<light_texels8_t> lights;
-    std::vector<vec3f_t> level = sharp;
-    for (int s = size;; s /= 2) {
-        add_level(&mips, level, s);
+    const octahedral_map_t mips = make_mips(sharp, size, [&](const std::vector<vec3f_t> &level, const int s) {
         if (s == std::min(size, LIST_SIZE)) lights = light_texels(level, s);
-        if (s == 4 || mips.levels == OCTAHEDRAL_MAX_LEVELS) break;
-        level = half_size(level, s);
-    }
+    });
 
     environment_t out;
     add_level(&out.reflections, sharp, size);
@@ -324,8 +403,10 @@ environment_t blur_levels(thread_pool_t *pool, const std::vector<vec3f_t> &sharp
         const int level_size = std::max(size >> k, blurry_size);
         const float roughness = static_cast<float>(k) / static_cast<float>(ENVIRONMENT_LEVELS - 1);
         if (k == 1) {
+            // too narrow to look at every texel
             const float texel_angle = 4.0f * PI / (static_cast<float>(size) * static_cast<float>(size));
-            add_level(&out.reflections, blur_lobe(pool, mips, ggx_lobe(roughness, 256, texel_angle), level_size), level_size);
+            const std::vector<lobe8_t> lobe = ggx_lobe(roughness, 256, texel_angle);
+            add_level(&out.reflections, for_directions(pool, level_size, [&](const vec3f_t n) { return lobe_average(mips, lobe, n); }), level_size);
         } else {
             add_level(&out.reflections, blur_all(pool, lights, ggx_weight_t(roughness), level_size), level_size);
         }
@@ -384,55 +465,53 @@ environment_t environment_build(const std::function<vec3f_t(vec3f_t)> &radiance,
 }
 
 environment_t environment_from_panorama(const hdr_image_t &panorama, const int size) {
-    const int width = static_cast<int>(panorama.width), height = static_cast<int>(panorama.height);
-    if (width == 0 || height == 0) return {};
-
-    // what a mantissa counts for every exponent, 0 for exponent 0
-    float scale[256] = {};
-    for (int exponent = 1; exponent < 256; ++exponent) scale[exponent] = std::ldexp(1.0f, exponent - 136);
-
-    const auto radiance = [&](const vec3f_t d) -> vec3f_t {
-        const float x = (0.5f + std::atan2(d.x, -d.z) / (2.0f * PI)) * static_cast<float>(width) - 0.5f;
-        const float y = std::acos(std::clamp(d.y, -1.0f, 1.0f)) / PI * static_cast<float>(height) - 0.5f;
-        const float x_floor = std::floor(x), y_floor = std::floor(y);
-        const float fx = x - x_floor, fy = y - y_floor;
-        // it goes on at the other side past its left and right edge, but ends at the top and the bottom
-        const int left = (static_cast<int>(x_floor) + width) % width, right = left + 1 == width ? 0 : left + 1;
-        const int top = std::clamp(static_cast<int>(y_floor), 0, height - 1), bottom = std::clamp(static_cast<int>(y_floor) + 1, 0, height - 1);
-
-        vec3f_t sum = {0.0f, 0.0f, 0.0f};
-        const auto add = [&](const int column, const int row, const float weight) {
-            const uint32_t p = panorama.pixels[static_cast<size_t>(row) * panorama.width + static_cast<size_t>(column)];
-            const float s = scale[p & 0xFF] * weight;
-            sum = {sum.x + static_cast<float>(p >> 24) * s, sum.y + static_cast<float>((p >> 16) & 0xFF) * s,
-                   sum.z + static_cast<float>((p >> 8) & 0xFF) * s};
-        };
-        add(left, top, (1.0f - fx) * (1.0f - fy));
-        add(right, top, fx * (1.0f - fy));
-        add(left, bottom, (1.0f - fx) * fy);
-        add(right, bottom, fx * fy);
-        return sum;
-    };
-    // the equator is about 2.8 size texels long. two samples per pixel meet every one of them, a sun of one pixel counts
-    const int rounded = round_size(size);
-    const int samples = std::clamp(static_cast<int>(std::ceil(static_cast<float>(width) / (1.4f * static_cast<float>(rounded)))), 2, 8);
     thread_pool_t pool(0);
-    return blur_levels(&pool, sharp_level(&pool, radiance, rounded, samples), rounded);
+    const int rounded = round_size(size);
+    const std::vector<vec3f_t> sharp = panorama_level(&pool, panorama, rounded);
+    return sharp.empty() ? environment_t{} : blur_levels(&pool, sharp, rounded);
 }
 
 bool environment_load(const char *path, environment_t *environment, std::string *error) try {
-    std::vector<uint8_t> bytes;
-    if (!read_file(path, &bytes)) {
-        if (error) *error = "can't be read";
-        return false;
-    }
     hdr_image_t panorama;
-    if (!hdr_decode(bytes.data(), bytes.size(), &panorama, error)) return false;
+    if (!hdr_load(path, &panorama, error)) return false;
     *environment = environment_from_panorama(panorama);
     return true;
 } catch (const std::bad_alloc &) {
     if (error) *error = "out of memory";
     return false;
+}
+
+hdr_image_t panorama_blur(const hdr_image_t &panorama, const float radius) {
+    constexpr int SIZE = 512;
+    if (!(radius > 0.0f)) return panorama;
+    const float r = std::min(radius, 1.0f);
+    thread_pool_t pool(0);
+    std::vector<vec3f_t> sharp = panorama_level(&pool, panorama, SIZE);
+    if (sharp.empty()) return {};
+    const auto no_visit = [](const std::vector<vec3f_t> &, int) {};
+    octahedral_map_t mips = make_mips(sharp, SIZE, no_visit);
+    const std::vector<lobe8_t> lobe = circle_lobe(r, 4.0f * PI / (static_cast<float>(SIZE) * static_cast<float>(SIZE)));
+
+    // what is too bright afterwards gets less light beforehand, so that it still fades out smoothly
+    const auto brightest = [](const vec3f_t c) { return std::max({c.x, c.y, c.z}); };
+    float sum = 0.0f;
+    for (const vec3f_t &c : sharp) sum += brightest(c);
+    const float limit = 64.0f * sum / static_cast<float>(sharp.size());
+    bool dimmed = false;
+    for (size_t i = 0; i < sharp.size(); ++i) {
+        if (!(brightest(sharp[i]) > limit)) continue;
+        const int column = static_cast<int>(i % SIZE), row = static_cast<int>(i / SIZE);
+        const float after = brightest(lobe_average(mips, lobe, octahedral_direction(texel_middle(column, SIZE), texel_middle(row, SIZE))));
+        if (!(after > limit)) continue;
+        const float share = limit / after;
+        sharp[i] = {sharp[i].x * share, sharp[i].y * share, sharp[i].z * share};
+        dimmed = true;
+    }
+    if (dimmed) mips = make_mips(sharp, SIZE, no_visit);
+
+    // 4 pixels from the middle of a circle to its edge, more than a sharp panorama has are never needed
+    const uint32_t width = std::min(static_cast<uint32_t>(8.0f * PI / r) & ~1u, std::max(panorama.width, 64u));
+    return panorama_build([&](const vec3f_t n) { return lobe_average(mips, lobe, n); }, width, 0);
 }
 
 vec3f_t environment_studio_radiance(const vec3f_t d) {

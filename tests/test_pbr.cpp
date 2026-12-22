@@ -9,6 +9,7 @@
 #include "../src/render/renderer.hpp"
 #include "../src/render/shadow_map.hpp"
 #include "test_common.hpp"
+#include "vec3d.hpp"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -18,27 +19,6 @@
 
 namespace {
 
-constexpr double PI = 3.14159265358979323846;
-
-struct vec3d_t {
-    double x, y, z;
-};
-
-vec3d_t operator+(const vec3d_t a, const vec3d_t b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
-vec3d_t operator-(const vec3d_t a, const vec3d_t b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
-vec3d_t operator*(const vec3d_t a, const double s) { return {a.x * s, a.y * s, a.z * s}; }
-vec3d_t operator*(const vec3d_t a, const vec3d_t b) { return {a.x * b.x, a.y * b.y, a.z * b.z}; }
-double dot(const vec3d_t a, const vec3d_t b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
-vec3d_t unit(const vec3d_t v) { return v * (1.0 / std::sqrt(dot(v, v))); }
-vec3d_t cross(const vec3d_t a, const vec3d_t b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
-vec3d_t to_double(const vec3f_t v) { return {v.x, v.y, v.z}; }
-vec3f_t to_float(const vec3d_t v) { return {static_cast<float>(v.x), static_cast<float>(v.y), static_cast<float>(v.z)}; }
-
-vec3d_t random_direction(std::mt19937 &rng) {
-    std::normal_distribution<double> d;
-    return unit({d(rng), d(rng), d(rng)});
-}
-
 double first(const __m256 v) {
     return static_cast<double>(_mm256_cvtss_f32(v));
 }
@@ -47,28 +27,7 @@ vec3d_t first(const rgb8_t &c) {
     return {first(c.r), first(c.g), first(c.b)};
 }
 
-int channel(const uint32_t color, const int shift) {
-    return static_cast<int>(color >> shift & 0xFF);
-}
-
-/**
- * @return the biggest difference of the four channels
- */
-int color_difference(const uint32_t a, const uint32_t b) {
-    int worst = 0;
-    for (const int shift : {0, 8, 16, 24}) worst = std::max(worst, std::abs(channel(a, shift) - channel(b, shift)));
-    return worst;
-}
-
 // ---- the curves ----
-
-double srgb_encode(const double v) {
-    return v <= 0.0031308 ? v * 12.92 : 1.055 * std::pow(v, 1.0 / 2.4) - 0.055;
-}
-
-double srgb_decode(const double c) {
-    return c <= 0.04045 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4);
-}
 
 void test_srgb() {
     double worst_encode = 0.0, worst_decode = 0.0;
@@ -102,21 +61,17 @@ void test_srgb() {
 /**
  * @brief the PBR neutral tone mapper as its specification has it
  */
-vec3d_t neutral_tone_map(vec3d_t c) {
-    constexpr double F90 = 0.04, KS = 0.8 - F90, KD = 0.15;
+vec3d_t neutral_tone_map(const vec3d_t c) {
+    constexpr double F90 = 0.04;
     const double x = std::min({c.x, c.y, c.z});
     const double offset = x <= 2.0 * F90 ? x - x * x / (4.0 * F90) : F90;
-    c = c - vec3d_t{offset, offset, offset};
-    const double p = std::max({c.x, c.y, c.z});
-    if (p <= KS) return c;
-    const double pn = 1.0 - (1.0 - KS) * (1.0 - KS) / (p + 1.0 - 2.0 * KS);
-    const double g = 1.0 / (KD * (p - pn) + 1.0);
-    return c * (pn / p) * g + vec3d_t{pn, pn, pn} * (1.0 - g);
+    return compress_bright(c - vec3d_t{offset, offset, offset});
 }
 
+template <bool Surface = true>
 vec3d_t tone_map_one(const vec3d_t c) {
     const vec3f_t f = to_float(c);
-    return first(tone_map({_mm256_set1_ps(f.x), _mm256_set1_ps(f.y), _mm256_set1_ps(f.z)}));
+    return first(tone_map<Surface>({_mm256_set1_ps(f.x), _mm256_set1_ps(f.y), _mm256_set1_ps(f.z)}));
 }
 
 void test_tone_map() {
@@ -125,16 +80,17 @@ void test_tone_map() {
     double worst = 0.0, biggest = 0.0;
     for (int i = 0; i < 50000; ++i) {
         const vec3d_t c = {std::exp2(exponent(rng)), std::exp2(exponent(rng)), std::exp2(exponent(rng))};
-        const vec3d_t got = tone_map_one(c), d = got - neutral_tone_map(c);
-        worst = std::max({worst, std::fabs(d.x), std::fabs(d.y), std::fabs(d.z)});
+        const vec3d_t got = tone_map_one(c);
+        // the background isn't a surface, nothing gets taken away from it
+        worst = std::max({worst, difference(got, neutral_tone_map(c)), difference(tone_map_one<false>(c), compress_bright(c))});
         biggest = std::max({biggest, got.x, got.y, got.z});
     }
     CHECK(worst < 2e-6 && biggest <= 1.0, "tone map: %.2g off its specification, up to %.4f", worst, biggest);
 
     // a base color in full light, with the 4 % every surface mirrors, looks like it was chosen
     const vec3d_t base = {0.5, 0.3, 0.12};
-    const vec3d_t kept = tone_map_one(base + vec3d_t{0.04, 0.04, 0.04}) - base;
-    CHECK(std::max({std::fabs(kept.x), std::fabs(kept.y), std::fabs(kept.z)}) < 1e-6, "tone map: a base color changed by %.4f %.4f %.4f", kept.x, kept.y, kept.z);
+    const double changed = difference(tone_map_one(base + vec3d_t{0.04, 0.04, 0.04}), base);
+    CHECK(changed < 1e-6, "tone map: a base color changed by %.4f", changed);
 
     const float inf = std::numeric_limits<float>::infinity(), nan = std::numeric_limits<float>::quiet_NaN();
     const rgb8_t bad = tone_map({_mm256_setr_ps(nan, inf, -inf, -1.0f, 0.0f, nan, 1e38f, inf), _mm256_setr_ps(nan, inf, -inf, -1.0f, 0.0f, 0.5f, 1e38f, 0.0f),
@@ -278,11 +234,7 @@ vec3d_t reference_light(const scene_t &s) {
     return light * static_cast<double>(s.frame.exposure);
 }
 
-uint32_t to_pixel(const vec3d_t light) {
-    const vec3d_t c = neutral_tone_map(light);
-    const auto quantize = [](const double v) { return static_cast<uint32_t>(std::clamp(srgb_encode(std::clamp(v, 0.0, 1.0)), 0.0, 1.0) * 255.0 + 0.5); };
-    return 0xFF000000u | quantize(c.x) << 16 | quantize(c.y) << 8 | quantize(c.z);
-}
+uint32_t to_pixel(const vec3d_t light) { return to_argb(neutral_tone_map(light)); }
 
 uint32_t shade(const scene_t &s) {
     const vec3f_t n = to_float(s.normal), c = to_float(s.color);
@@ -460,8 +412,9 @@ render_settings_t pbr_settings() {
  *        reference: tells whether the directions to the camera, of the normal and of the lights are right. polished it
  *        mirrors an environment that has another color in every direction, dull it shows two lights, one moves with the
  *        camera. in the small picture half a pixel makes a difference
+ * @param turn of the environment, the lights stay where they are
  */
-void test_directions(const uint32_t width, const uint32_t height, const unsigned threads) {
+void test_directions(const uint32_t width, const uint32_t height, const unsigned threads, const double turn) {
     const auto radiance = [](const vec3d_t d) -> vec3d_t { return {0.35 + 0.25 * d.x, 0.35 + 0.25 * d.y, 0.35 + 0.25 * d.z}; };
     const environment_t environment = environment_build([&](const vec3f_t d) { return to_float(radiance(to_double(d))); });
     mesh_t quad;
@@ -480,16 +433,12 @@ void test_directions(const uint32_t width, const uint32_t height, const unsigned
     camera_t camera = test_camera();
     camera.target = {0.1f, 0.2f, -0.1f};
 
-    // where the camera is and what every pixel sees, from the matrices
-    const mat4f_t view = camera_view(&camera), projection = camera_projection(&camera, static_cast<float>(width) / static_cast<float>(height));
-    const auto to_world = [&view](const vec3d_t d) -> vec3d_t {
-        const auto row = [&](const int i) { return view.m[0][i] * d.x + view.m[1][i] * d.y + view.m[2][i] * d.z; };
-        return {row(0), row(1), row(2)};
-    };
-    const vec3d_t eye = to_world({-view.m[0][3], -view.m[1][3], -view.m[2][3]});
+    // where the camera is and what every pixel sees. the reference is in the space of the environment
+    const view_t view(camera, width, height);
+    const vec3d_t eye = view.eye();
 
     scene_t scene;
-    scene.normal = normal;
+    scene.normal = turned(normal, -turn);
     scene.color = {1.0, 1.0, 1.0};
     scene.environment = &environment;
     scene.frame.exposure = 1.0f;
@@ -499,16 +448,18 @@ void test_directions(const uint32_t width, const uint32_t height, const unsigned
     render_settings_t dull = pbr_settings();
     dull.environment = &environment;
     dull.environment_brightness = scene.frame.environment_brightness;
+    dull.environment_turn = static_cast<float>(turn);
     dull.lighting.count = 2;
     dull.lighting.lights[0] = {{0.5f, 0.3f, 0.6f}, {0.5f, 0.2f, 0.1f}, {0.0f, 0.0f, 0.0f}, false};
     dull.lighting.lights[1] = {{-0.4f, 0.5f, 0.8f}, {0.1f, 0.3f, 0.5f}, {0.0f, 0.0f, 0.0f}, true};
     for (int l = 0; l < 2; ++l) {
         const directional_light_t &light = dull.lighting.lights[l];
         const vec3d_t direction = to_double(light.direction);
-        scene.frame.lights[l] = {to_float(unit(light.follow_camera ? to_world(direction) : direction)), light.diffuse};
+        scene.frame.lights[l] = {to_float(turned(unit(light.follow_camera ? view.to_world(direction) : direction), -turn)), light.diffuse};
     }
     render_settings_t polished = pbr_settings();
     polished.environment = &environment;
+    polished.environment_turn = static_cast<float>(turn);
 
     renderer_t renderer(threads);
     for (const bool mirror : {true, false}) {
@@ -521,18 +472,19 @@ void test_directions(const uint32_t width, const uint32_t height, const unsigned
             for (uint32_t x = 0; x < width; ++x) {
                 const size_t p = static_cast<size_t>(y) * width + x;
                 if (buf.db->buffer[p] == INFINITY) continue;
-                const vec3d_t ray = unit(to_world({((x + 0.5) / width * 2.0 - 1.0) / projection.m[0][0], (1.0 - (y + 0.5) / height * 2.0) / projection.m[1][1], -1.0}));
+                const vec3d_t ray = view.ray(x, y);
                 // the pixel really sees the quad there
                 const vec3d_t hit = eye + ray * (dot(point - eye, normal) / dot(ray, normal)) - point;
                 if (std::fabs(dot(hit, {std::cos(0.4), 0.0, -std::sin(0.4)})) > 1.22 || std::fabs(hit.y) > 0.82) ++wrong;
-                scene.view = ray * -1.0;
-                const vec3d_t expected = mirror ? radiance(ray - normal * (2.0 * dot(ray, normal))) : reference_light(scene);
+                scene.view = turned(ray * -1.0, -turn);
+                const vec3d_t expected = mirror ? radiance(turned(ray - normal * (2.0 * dot(ray, normal)), -turn)) : reference_light(scene);
                 worst = std::max(worst, color_difference(buf.fb->buffer[p], to_pixel(expected)));
                 ++drawn;
             }
         }
-        CHECK(drawn > static_cast<size_t>(width) * height / 12 && wrong == 0 && worst <= 1, "%s quad, %ux%u, %u threads: %zu pixels, %d don't see it, up to %d of 255 off",
-              mirror ? "polished" : "dull", width, height, threads, drawn, wrong, worst);
+        CHECK(drawn > static_cast<size_t>(width) * height / 12 && wrong == 0 && worst <= 1,
+              "%s quad, %ux%u, %u threads, turned by %.1f: %zu pixels, %d don't see it, up to %d of 255 off", mirror ? "polished" : "dull", width, height, threads, turn,
+              drawn, wrong, worst);
     }
 }
 
@@ -740,6 +692,10 @@ void test_shadow() {
     const picture_t without = render(renderer, scene, camera, dark);
     settings.shadows = &map;
     const picture_t shadowed = render(renderer, scene, camera, settings);
+    // the floor looks straight up and mirrors next to nothing, so it looks the same when the environment turns. the light and
+    // its shadow stay where they are
+    settings.environment_turn = 1.1f;
+    CHECK(picture_difference(render(renderer, scene, camera, settings), shadowed) <= 1, "pbr shadow: it changes when the environment turns");
     int in_light = 0, in_shadow = 0, between = 0, wrong = 0;
     for (size_t p = 0; p < shadowed.color.size(); ++p) {
         if (shadowed.depth[p] == INFINITY) continue;
@@ -835,9 +791,11 @@ void run_pbr_tests() {
     test_reflectance();
     test_against_reference();
     test_white_furnace();
-    test_directions(W, H, 1);
-    test_directions(W, H, 4);
-    test_directions(23, 17, 1);
+    test_directions(W, H, 1, 0.0);
+    test_directions(W, H, 4, 0.0);
+    test_directions(23, 17, 1, 0.0);
+    test_directions(W, H, 2, 2.3);
+    test_directions(23, 17, 1, -0.8);
     test_same_picture();
     test_normal_map();
     test_lights_add_up();

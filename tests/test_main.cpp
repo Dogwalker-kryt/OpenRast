@@ -11,6 +11,7 @@
 #include "../src/render/renderer.hpp"
 #include "../src/render/shading.hpp"
 #include "../src/render/thread_pool.hpp"
+#include "fuzz/fuzz_render.hpp"
 #include "test_common.hpp"
 #include <sys/mman.h>
 #include <sys/wait.h>
@@ -1161,6 +1162,35 @@ void run_raster_tests() {
 }
 
 /**
+ * @brief what the fuzzers do with a model, for every flag byte: all kinds of settings together, with and without
+ *        materials. nothing to compare, but it must not crash and the sanitizers must not find anything
+ */
+void test_every_setting() {
+    obj_model model{};
+    CHECK(load_obj_text("v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\nv 0 0 1\nvt 0 0\nvt 2 0\nvt 2 2\nvt 0 2\nvt 1 1\nusemtl a\nf 1/1 2/2 5/5\nf 2/2 3/3 5/5\n"
+                        "usemtl b\nf 3/3 4/4 5/5\nf 4/4 1/1 5/5\n",
+                        &model),
+          "every setting: parse failed");
+    material_library_t library;
+    image_t image;
+    image.width = image.height = 4;
+    for (uint32_t i = 0; i < 16; ++i) image.pixels.push_back((i * 17u) << 24 | (i % 3 ? 0x40C080u : 0xF0E0D0u));
+    library.images.push_back(image);
+    library.images.push_back(normal_map_from_heights(image, 1.0f));
+    library.materials.resize(2);
+    library.materials[0].image = 0;
+    library.materials[0].normal_image = 1;
+    library.materials[0].alpha_cutoff = 0.4f;
+    library.materials[0].surface = {1.0f, 0.4f, {0.2f, 0.1f, 0.0f}, 0, 0};
+    mesh_t with_materials, without, nothing;
+    CHECK(mesh_build(&model, &library, MESH_DEFAULT_CREASE_ANGLE, &with_materials) && mesh_build(&model, nullptr, 0.0f, &without), "every setting: build failed");
+    obj_free(&model);
+    for (int flags = 0; flags < 256; ++flags) {
+        for (const mesh_t *mesh : {&with_materials, &without, &nothing}) fuzz_render(*mesh, static_cast<uint8_t>(flags));
+    }
+}
+
+/**
  * @brief interpolation, the mesh build, clipping and broken input
  */
 void run_render_tests() {
@@ -1171,6 +1201,7 @@ void run_render_tests() {
     test_mesh_smooth_sphere();
     test_clipping_floor();
     test_hostile_input();
+    test_every_setting();
 }
 
 /**
@@ -1196,6 +1227,7 @@ constexpr test_group_t GROUPS[] = {
     {"lighting", run_lighting_tests},
     {"environment", run_environment_tests},
     {"pbr", run_pbr_tests},
+    {"background", run_background_tests},
     {"materials", run_material_tests},
     {"thread_pool", run_thread_pool_tests},
     {"normal_map", run_normal_map_tests},

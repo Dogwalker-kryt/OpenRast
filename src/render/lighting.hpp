@@ -10,6 +10,7 @@
 namespace openrast {
 
 constexpr int MAX_LIGHTS = 4;
+constexpr float SUN_DISC = 0.0047f; // directional_light_t::disc of the real sun
 
 /**
  * @brief a light infinitely far away, like the sun: it comes from the same direction everywhere
@@ -23,6 +24,8 @@ struct directional_light_t {
     // true: direction is in view space (x right, y up, z towards the viewer) and the light moves with the camera.
     // false: world space, the light stays where it is when the camera moves
     bool follow_camera = true;
+    // the radius of its disc in the sky in radians, like SUN_DISC. renderer_t::render_background() shows it when it isn't 0
+    float disc = 0.0f;
 };
 
 /**

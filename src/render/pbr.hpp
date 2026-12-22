@@ -3,7 +3,8 @@
 /**
  * @file
  * @brief physically based shading for SHADE_PBR: microfacets (GGX), light from all around and from the lights of
- *        lighting_t, tone mapping, and the shader. everything is in world space and in linear colors
+ *        lighting_t, tone mapping, and the shader. everything is in linear colors and in the space of the environment,
+ *        which is world space unless render_settings_t::environment_turn turns it
  */
 
 #include "../rasterizer/vector/vec.h"
@@ -35,21 +36,25 @@ __always_inline __m256 pbr_inverse_sqrt(const __m256 v) {
 
 /**
  * @brief squeezes light of any brightness into 0 to 1 (the PBR neutral tone mapper of the Khronos group). colors up to
- *        about 0.8 stay what they are, less the 0.04 that every surface mirrors: a base color looks on the screen like
- *        it was chosen. brighter ones come closer and closer to 1 and lose some of their color
+ *        about 0.8 stay what they are, brighter ones come closer and closer to 1 and lose some of their color
+ * @tparam Surface less the 0.04 that every surface mirrors: a base color looks on the screen like it was chosen. the sky
+ *         isn't a surface, without that it would be too dark
  * @note nan becomes 0, infinity white
  */
+template <bool Surface = true>
 __always_inline rgb8_t tone_map(const rgb8_t &in) {
     const __m256 one = _mm256_set1_ps(1.0f);
     const auto clean = [](const __m256 v) { return _mm256_min_ps(_mm256_max_ps(v, _mm256_setzero_ps()), _mm256_set1_ps(1e6f)); };
     __m256 r = clean(in.r), g = clean(in.g), b = clean(in.b);
 
-    const __m256 darkest = _mm256_min_ps(r, _mm256_min_ps(g, b));
-    const __m256 toe = _mm256_fnmadd_ps(_mm256_mul_ps(darkest, _mm256_set1_ps(6.25f)), darkest, darkest);
-    const __m256 offset = _mm256_blendv_ps(_mm256_set1_ps(0.04f), toe, _mm256_cmp_ps(darkest, _mm256_set1_ps(0.08f), _CMP_LT_OQ));
-    r = _mm256_sub_ps(r, offset);
-    g = _mm256_sub_ps(g, offset);
-    b = _mm256_sub_ps(b, offset);
+    if constexpr (Surface) {
+        const __m256 darkest = _mm256_min_ps(r, _mm256_min_ps(g, b));
+        const __m256 toe = _mm256_fnmadd_ps(_mm256_mul_ps(darkest, _mm256_set1_ps(6.25f)), darkest, darkest);
+        const __m256 offset = _mm256_blendv_ps(_mm256_set1_ps(0.04f), toe, _mm256_cmp_ps(darkest, _mm256_set1_ps(0.08f), _CMP_LT_OQ));
+        r = _mm256_sub_ps(r, offset);
+        g = _mm256_sub_ps(g, offset);
+        b = _mm256_sub_ps(b, offset);
+    }
 
     // above START the brightest channel approaches 1, the others keep their share of it, then fade to white
     constexpr float START = 0.8f - 0.04f, ROOM = 1.0f - START;
@@ -124,7 +129,7 @@ __always_inline reflectance8_t reflectance_lookup(const reflectance_table_t &tab
  * @brief what is the same for every pixel of a draw with SHADE_PBR
  */
 struct pbr_frame_t {
-    // from a pixel towards the camera in world space, any length: view[0] + view[1] * x + view[2] * y, x and y in pixels
+    // from a pixel towards the camera, any length: view[0] + view[1] * x + view[2] * y, x and y in pixels
     vec3f_t view[3];
     const environment_t *environment;
     const reflectance_table_t *reflectance;
@@ -136,7 +141,7 @@ struct pbr_frame_t {
     int light_count;
     int shadowed; // the light the shadow map dims, -1 = none
     struct {
-        vec3f_t direction; // unit, world space, towards the light
+        vec3f_t direction; // unit, towards the light
         vec3f_t color;     // linear, what a white dull surface facing the light looks like
     } lights[MAX_LIGHTS];
     const shadow8_t *shadow;
@@ -157,7 +162,7 @@ struct pbr_surface_t {
  * @brief 8 pixels of a triangle, the pointers are to its varyings, null for what the draw doesn't have
  */
 struct pbr_pixels_t {
-    const __m256 *normal;  // xyz, world space, not unit length
+    const __m256 *normal;  // xyz, not unit length
     const __m256 *tangent; // xyz, with a normal map
     const __m256 *uv;
     const __m256 *ddx;     // the derivatives of uv
@@ -178,6 +183,40 @@ struct pbr_pixels_t {
  *       kind of draw, and next to its cost the call and the branches, which always go the same way in a draw, are nothing
  */
 __m256i pbr_shade(const pbr_frame_t &frame, const pbr_pixels_t &pixels);
+
+/**
+ * @brief what is the same for every pixel of renderer_t::render_background()
+ */
+struct background_frame_t {
+    vec3f_t view[3]; // from the camera to a pixel, otherwise like in pbr_frame_t
+    const hdr_image_t *panorama; // not empty
+    float brightness;
+    float exposure;
+
+    int disc_count;
+    struct {
+        vec3f_t direction; // unit, towards its middle
+        vec3f_t color;     // linear, added to the panorama
+        float edge, slope; // how much of it is there: slope * (its direction . the direction of a pixel - edge), from 0 to 1
+    } discs[MAX_LIGHTS];
+
+    // below the horizon a pixel shows the ground at camera + view * (above / -view.y)
+    bool ground;
+    float above; // how high the camera is
+    float eye;   // see ground_t
+    vec3f_t camera;
+    vec3f_t shadow_share;    // how much of the light is missing in a shadow
+    vec3f_t shadow_camera;   // where the camera is in the shadow map: texel x and y, and depth
+    vec3f_t shadow_view[3];  // and how that changes along view
+    shadow8_t shadow;        // its depth is null when there are no shadows
+};
+
+/**
+ * @brief the panorama behind 8 pixels, with the exposure and the tone mapping of pbr_shade()
+ * @param x, y the leftmost of the 8 pixels
+ * @return packed ARGB
+ */
+__m256i pbr_background(const background_frame_t &frame, int32_t x, int32_t y);
 
 /**
  * @brief the shader of SHADE_PBR in the pixel loops, it hands over to pbr_shade()
