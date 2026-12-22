@@ -40,6 +40,7 @@ done
 "$BUILD/openrast" -model "$STAGE/models/bumpy_torus.obj" -w 320 -h 240 -lights sun -shadows -floor \
     -png "$BUILD/check.png" >/dev/null
 "$BUILD/openrast" -model "$STAGE/models/material_spheres.obj" -w 320 -h 240 -shade pbr -png "$BUILD/check.png" >/dev/null
+"$BUILD/openrast" -model "$STAGE/models/lattice_torus.obj" -w 320 -h 240 -sun 10 -shadows -floor -png "$BUILD/check.png" >/dev/null
 
 cp "$BUILD/openrast" "$STAGE/"
 strip "$STAGE/openrast"
@@ -62,7 +63,7 @@ Needs
 Try it
   ./openrast -gtk -model models/knot_100k.obj
   ./openrast -gtk -model models/bumpy_torus.obj -lights sun -shadows -floor
-  ./openrast -gtk -model models/lattice_torus.obj -lights sun -shadows -floor
+  ./openrast -gtk -model models/lattice_torus.obj -env sky -shadows -floor          up and down move the sun
   ./openrast -gtk -model models/material_spheres.obj -shade pbr                     gold, copper and plastic
   ./openrast -model models/textured_torus.obj -w 1920 -h 1080 -msaa 4 -png torus.png  render into an image
   ./openrast -model models/knot_100k.obj -bench 200                                 benchmark
@@ -76,9 +77,14 @@ In the window
   r             reset the camera            l        lights: camera, sun, studio (4: also none)
   p             save a screenshot (png)     s        shadows
   q, Esc        quit                        f        floor
-  + -           exposure, for 4             c        back-face culling
+                                            c        back-face culling
+With 4, physically based shading, also
+  e             environment: studio, sky    b        show it behind the model: off, sharp, blurred
+  left right    turn it                     up down  the sun of the sky
+  + -           exposure
 
-Your own .obj, .gltf and .glb models work too, with their materials and PNG, JPEG, TGA or PNM textures.
+Your own .obj, .gltf and .glb models work too, with their materials and PNG, JPEG, TGA or PNM textures, and your own
+surroundings: -env photo.hdr -shadows -floor puts the model into a panorama (https://polyhaven.com/hdris has free ones).
 
 If openrast doesn't start (an older distribution, another CPU), build it from source:
   git clone https://github.com/Dogwalker-kryt/OpenRast.git && cd OpenRast && make

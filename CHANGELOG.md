@@ -15,6 +15,18 @@ Each version's section is also the text of its GitHub release.
   (`-env sky.hdr`, `environment_load()`), or in the library a function (`environment_build()`). `-exposure` or `+` and
   `-` make everything brighter or darker. Directional lights and their shadow come on top; `-lights none` is the
   default there
+- A computed sky as the surroundings, `-env sky` and `sky_build()`: the light of the sun, scattered by air, haze and ozone
+  once and more than once around a round earth, compared with random light paths through the same air. `-sun` or the
+  arrow keys up and down set how high the sun is, from noon to sunset and dusk; it is a light of its own that casts shadows.
+  It takes about 35 ms to compute
+- The environment behind the model: `-background sharp|blurred` or `b` in the viewer, `renderer_t::render_background()` in the
+  library, on by default with `-env`. With `-floor` the model stands on the ground of the sky or the photo and throws
+  its shadow onto it. It is only drawn where no mesh is, smooth outlines with MSAA included, and adds about 2.5 ms to a
+  frame of 1280 × 720 on 4 cores
+- A sun in an `.hdr` panorama is found and becomes a directional light (`panorama_take_sun()`), so photos give sharp shadows
+  that lie like the real ones in the picture
+- `-envturn` or the arrow keys left and right turn the surroundings around the model, `e` in the viewer switches between
+  the studio, the sky and the file of `-env`
 - Materials say how metallic and rough they are, what they give off and where light from all around doesn't get to:
   glTF's metallic-roughness, occlusion and emissive with their textures, `KHR_materials_emissive_strength` and
   `KHR_materials_pbrSpecularGlossiness`; `Pm`, `Pr`, `Ke`, `map_Pm`, `map_Pr` and `map_Ke` in MTL files. MTL files

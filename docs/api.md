@@ -1,9 +1,10 @@
 # OpenRast API reference
 
-OpenRast renders Wavefront OBJ and glTF 2.0 models on the CPU: one mesh with its materials and textures, a perspective camera,
-clipping, a depth buffer and flat, smooth (per-pixel Blinn-Phong), physically based or normal-visualizing shading with up to 4
-colored lights and shadows, on all cores with AVX2. This reference lists every type and function with its comment. How they work together, from the model file to
-the finished image, is described in
+OpenRast renders Wavefront OBJ and glTF 2.0 models on the CPU: one mesh with its materials and textures, a perspective
+camera, clipping, a depth buffer and flat, smooth (per-pixel Blinn-Phong), physically based or normal-visualizing shading
+with up to 4 colored lights and shadows, in front of a computed sky or a panorama, on all cores with AVX2. This reference
+lists every type and function with its comment. How they work together, from the model file to the finished image, is
+described in
 [docs/architecture.md](https://github.com/Dogwalker-kryt/OpenRast/blob/main/docs/architecture.md); building and
 running the program in the [README](https://github.com/Dogwalker-kryt/OpenRast#readme).
 
@@ -22,7 +23,10 @@ The C++ names are in namespace `openrast`, which the tables and the text here le
 | Lights | `lighting_t`, `directional_light_t`, `lighting_preset()` in `render/lighting.hpp`, `render_settings_t::lighting` |
 | Shadows | `shadow_map_t`, `shadow_map_aim()` in `render/shadow_map.hpp`, `renderer_t::render_shadow_map()` |
 | Physically based shading | `SHADE_PBR`, `render_settings_t::environment`, `render_settings_t::exposure`, `surface_t` in `render/material.hpp`; the shader in `render/pbr.hpp` |
-| Light from all around | `environment_load()`, `environment_build()`, `environment_studio()` in `render/environment.hpp` |
+| Light from all around | `environment_load()`, `environment_from_panorama()`, `environment_build()`, `environment_studio()` in `render/environment.hpp` |
+| A sky with a sun | `sky_build()` and `sky_t` in `render/sky.hpp` |
+| Panoramas | `hdr_load()` in `image/image.hpp`; `panorama_build()`, `panorama_take_sun()`, `panorama_add_disc()`, `panorama_blur()` in `render/panorama.hpp` |
+| Something behind the meshes | `renderer_t::render_background()`, `ground_t` in `render/renderer.hpp` |
 | Metallic and roughness maps | `surface_t::surface_map`, `surface_map_build()`, `metallic_from_specular()` in `render/surface_map.hpp` |
 | Normal maps | `material_t::normal_image`, `normal_map_from_heights()`, `normal_map_from_normals()` in `render/normal_map.hpp`, `mesh_t::tangents`, `render_settings_t::normal_maps` |
 | Cutouts | `material_t::alpha_cutoff`, `texture_t::alpha_cutoff`, `texture_keep_coverage()`, `mesh_t::has_cutouts()`, `alpha8_t` from the samplers in `render/texture_sample.hpp` |
@@ -136,15 +140,15 @@ Directional lights come on top of the environment. Their `diffuse` is linear lig
 white; `specular` and the ambient light aren't used. An environment as bright as the built-in one hides a light's shadow, so
 make it darker next to them: the program sets `environment_brightness` to 0.5.
 
-`environment_build()` makes an environment from any function that says how much light comes from a direction, a sky for
-example:
+`environment_build()` makes an environment from any function that says how much light comes from a direction, a room with
+one lamp for example:
 
 ```cpp
-const openrast::environment_t sky = openrast::environment_build([](const vec3f_t direction) -> vec3f_t {
-    if (direction.y < 0.0f) return {0.1f, 0.08f, 0.06f};                                 // the ground
-    const vec3f_t sun = {0.48f, 0.8f, 0.36f};                                            // where it is, length 1
-    if (vec3f_dot(direction, sun) > 0.995f) return {80.0f, 70.0f, 55.0f};
-    return {0.3f + 0.3f * (1.0f - direction.y), 0.5f + 0.2f * (1.0f - direction.y), 0.9f};
+const openrast::environment_t room = openrast::environment_build([](const vec3f_t direction) -> vec3f_t {
+    const vec3f_t lamp = {0.48f, 0.8f, 0.36f};                                 // where it is, length 1
+    if (vec3f_dot(direction, lamp) > 0.95f) return {12.0f, 11.0f, 9.0f};
+    if (direction.y < -0.3f) return {0.1f, 0.08f, 0.06f};                      // the floor
+    return {0.3f, 0.3f, 0.3f};
 });
 ```
 
@@ -162,6 +166,55 @@ Textures for it go into the library like a normal map: `surface_t::surface_map` 
 with the roughness, its blue one with how metallic it is, and its red one says how much light from all around gets there;
 `surface_map_build()` puts one together from separate images. `surface_t::emissive_map` is a color, times `emissive`. In the
 built mesh the surfaces are in `mesh_t::surfaces`, and can still be changed between frames.
+
+## Sky and background
+
+`sky_build()` computes a clear sky with the ground below it as a panorama, and the sun as a light that goes with it. The
+panorama is needed twice: the environment is made from it, and `render_background()` shows it behind the meshes, on whose
+ground the model can stand:
+
+```cpp
+const openrast::sky_t sky = openrast::sky_build({0.6f, 0.4f, 0.7f}); // toward the sun, y is up
+const openrast::environment_t environment = openrast::environment_from_panorama(sky.panorama, 256);
+
+openrast::render_settings_t settings;
+settings.shade = openrast::SHADE_PBR;
+settings.environment = &environment;
+settings.lighting.count = 1;
+settings.lighting.lights[0] = sky.sun;
+openrast::shadow_map_t shadow_map;
+if (openrast::shadow_map_aim(&shadow_map, settings.lighting, 0, camera, {0.0f, 0.0f, 0.0f}, 1.0f, 1024)) {
+    renderer.render_shadow_map(&shadow_map, &mesh, &model_matrix);
+    settings.shadows = &shadow_map;
+}
+renderer.render_mesh(fb, db, &mesh, &model_matrix, &camera, &settings, &background);
+
+openrast::ground_t ground;
+ground.height = -0.6f; // where the lowest point of the model is
+renderer.render_background(fb, db, &sky.panorama, &camera, &settings, &ground); // after the last mesh
+```
+
+Without a ground (`nullptr`) the panorama is just far away. It works behind meshes with any shading. A photo is a panorama
+too when it shows everything around, 360° wide and 180° high, and is stored as a Radiance `.hdr` file. `panorama_take_sun()`
+gets the sun out of it, if there is one, so that it casts shadows:
+
+```cpp
+openrast::hdr_image_t photo;
+if (!openrast::hdr_load("photo.hdr", &photo, &error)) return false;
+openrast::hdr_image_t surroundings = photo; // the photo keeps its sun, the light from all around must not have it twice
+openrast::directional_light_t sun;
+if (openrast::panorama_take_sun(&surroundings, &sun)) {
+    sun.disc = 0.0f; // the photo shows it already
+    settings.lighting.lights[0] = sun;
+}
+const openrast::environment_t environment = openrast::environment_from_panorama(surroundings);
+ground.eye = 3.0f; // how far above the ground it was taken, compared to the size of the model
+```
+
+`render_settings_t::environment_turn` turns the panorama with its light around the model. A light in `lighting` doesn't
+turn with it, turn its direction the same way with `mat4f_rotate_y()`. `panorama_blur()` makes a panorama look out of focus,
+`panorama_add_disc()` puts the sun of a computed sky into it first, and `panorama_build()` makes one from any function, as
+`environment_build()` does for the light alone.
 
 ## Normal maps
 

@@ -18,7 +18,7 @@ flowchart TD
         gltf --> mesh
         mesh --> tex["texture_build()<br/>render/texture.cpp: mip levels"]
         tex --> fit["fit_model_matrix(), fit_camera_distance()<br/>render/camera.hpp"]
-        env["environment_load() or environment_studio()<br/>render/environment.cpp, image/hdr.cpp"]
+        pano["hdr_load() or sky_build(): a panorama<br/>image/hdr.cpp, render/sky.cpp"] --> env["environment_from_panorama()<br/>render/environment.cpp: blurred for every roughness"]
     end
 
     subgraph frame["Every frame: renderer_t::render_mesh(), render/renderer.cpp, renderer_detail.hpp"]
@@ -40,6 +40,8 @@ flowchart TD
     env -.->|pbr| shade
     shade --> fb[("FB2 framebuffer + DB depth buffer<br/>rasterizer/Framebuffer/Framebuffer.hpp")]
     resolve -.-> fb
+    pano -.->|background| behind["renderer_t::render_background()<br/>where no mesh is"]
+    behind -.-> fb
     fb --> png["-png: png_write()<br/>image/png.cpp, deflate.cpp"]
     fb --> ppm["-ppm: write_ppm_FB2()"]
     fb --> gtk["-gtk: cairo draws the buffer<br/>gtkui/ui.cpp"]
@@ -68,7 +70,9 @@ flowchart TD
 | `src/render/lighting.*` | Ambient light, directional lights and the lighting presets |
 | `src/render/normal_map.*` | Bump maps (heights) and normal map files into the normal maps the shaders read |
 | `src/render/surface_map.*` | Metallic, roughness and occlusion maps into the one image the pbr shader reads; converts specular/glossiness materials |
-| `src/render/environment.*`, `environment_sample.hpp` | The light from all around for pbr shading: made from an `.hdr` panorama or a function, blurred for every roughness, and looked up for 8 directions at a time |
+| `src/render/environment.*`, `environment_sample.hpp` | The light from all around for pbr shading: made from a panorama or a function, blurred for every roughness, and looked up for 8 directions at a time |
+| `src/render/panorama.*`, `panorama_sample.hpp` | Panoramas, the pictures of everything around that environments are made from and backgrounds show: computing one, taking the sun out, and looking up 8 directions at a time |
+| `src/render/sky.*` | The computed sky, its ground and its sun |
 | `src/render/pbr.*` | The physically based shader, its table of how much microfacets reflect, tone mapping |
 | `src/render/renderer_pbr.cpp` | Compiles the pbr draws, in parallel with `renderer.cpp` |
 | `src/render/srgb.hpp`, `lanes.hpp` | Small AVX2 helpers: screen colors to linear light and back, masks for the last lanes |
@@ -406,8 +410,8 @@ an integer is undefined behavior.
 
 With `SHADE_PBR` a surface is described by its color, how metallic and how rough it is (`surface_t`, the model of glTF)
 and what light it gets by its surroundings. `pbr_policy_t` interpolates the same varyings as smooth shading, but turns the
-normals and tangents into world space, where the surroundings are, and `pbr_shade()` (`src/render/pbr.cpp`) does the rest
-for 8 pixels: first from screen colors to linear light (`srgb.hpp`), at the end back. It is a single function that the
+normals and tangents into the space of the surroundings, which is world space unless `render_settings_t::environment_turn`
+turns them around the model, and `pbr_shade()` (`src/render/pbr.cpp`) does the rest for 8 pixels: first from screen colors to linear light (`srgb.hpp`), at the end back. It is a single function that the
 pixel loops call, too big to be worth a copy in each of them. Unlike in smooth shading the viewer isn't infinitely far
 away, since what a surface mirrors depends on where exactly it is seen from: the direction to the camera is computed
 from the position of the pixel.
@@ -433,8 +437,9 @@ from the position of the pixel.
   between the six sides of a cube. A border of one texel around each version has the texels from across its edges, so
   bilinear filtering works there as everywhere. Texels take 4 bytes: 9 bits per channel and an exponent for all three
   (RGB9E5), enough for the sun and for shadows.
-- **Where it comes from**: `environment_studio()` computes three lamps and a room from formulas, `environment_load()`
-  reads a panorama. The sharp version takes at least 2 × 2 samples per texel, more for big panoramas, so that a sun
+- **Where it comes from**: `environment_studio()` computes three lamps and a room from formulas,
+  `environment_from_panorama()` takes a picture of everything around, from a file (`hdr_load()`) or computed (`sky_build()`,
+  see [the sky](#the-sky)). The sharp version takes at least 2 × 2 samples per texel, more for big panoramas, so that a sun
   one pixel wide counts too. For the blurred ones every texel adds up 64 × 64 texels of the surroundings, weighted by the
   microfacets; only the narrow lobe of roughness 0.2 takes 256 directions chosen where it is brightest instead, each from a
   smaller version of the light that fits the distance to the next one.
@@ -449,6 +454,39 @@ from the position of the pixel.
 
 A white surface in white surroundings has to vanish, whatever its roughness and whether it is a metal or not; the tests check
 that along with a second version of the shader in double precision, written from the formulas.
+
+### The sky
+
+`sky_build()` (`src/render/sky.cpp`) computes a clear sky for a direction of the sun: a panorama of the sky and the ground
+below it, and the sun as a directional light. The sun isn't in the panorama, only the glow around it, so that it can cast
+shadows. The sky is light that the air sends to the eye on the way it went through it, and the way is long: 80 km straight
+up, 1000 km at the horizon.
+
+- **What is in the air**: molecules scatter blue light 6 times as much as red. Haze, dust and small drops, scatters all colors
+  alike and most of it nearly straight on, which makes the glow around the sun. Ozone, 10 to 40 km up, scatters nothing
+  but swallows some green and red, which keeps the sky blue above a sunset. Molecules and haze get thinner with the
+  height, and the earth is round, or a low sun would have to come through an endless layer. How much air is between a
+  place and the sun has a closed form (`way_out()`, the Chapman function); the ozone is cut into 8 thin layers.
+- **Light that is scattered once**: `go()` walks from the eye through the air in up to 32 steps that get longer. At each one
+  arrives what the air left of the sunlight, some of it is scattered toward the eye, and some of that gets lost on the rest
+  of the way. All pixels of a row look through the air at the same angle and share these steps (`make_ring()`), only the
+  side they look to changes how far they are from the sun. The sum is stored for 33 sides, separately for what each
+  formula of the scattering angle gets multiplied with, and that one is computed for every pixel: so the glow stays sharp.
+- **Light that is scattered more often** is most of what comes from near the horizon, and all that is left after sunset. It
+  counts as coming evenly from everywhere, and only depends on the height. `fill_scattered()` works out how much of the
+  light at each of 16 heights, and on the ground, gets to each of the others. That is a matrix of 17 × 17, and applying it
+  again and again adds up the light that was scattered twice, three times and so on.
+- **Haze that lets light pass**: haze turns most light so little that it may as well have gone straight on. About 60 % of
+  what it scatters counts as not scattered at all, and the rest as scattered more evenly (delta scaling). Close to the
+  horizon, and with a low sun, less of it passes, since a small turn is enough there to leave the haze or hit the ground.
+- **Brightness**: from noon to dusk the real sky gets darker by a factor of many thousands, and a camera adapts. A small
+  panorama of 64 × 32 comes first, to scale everything so that a white surface facing the sun is exactly 1. The sky after
+  sunset gets the same treatment until it is really dark.
+
+The numbers are those of the real atmosphere, none is there to make the colors nicer. The tests compare the result with a
+table made by following 400,000 random light paths for each entry through the same air, where nothing is simplified. Without
+haze it is 1 % off on average, with the haze of a clear day 2 to 6 %, more the lower the sun is. After sunset it gets worse,
+8 % with the sun 1° below the horizon and 23 % at 6°, because then the light isn't the same from everywhere anymore.
 
 ### Shadows
 
@@ -478,9 +516,40 @@ sphere at several map sizes and check that no lit pixel gets darker.
 
 The shadow only blocks the light the map was made for: the shaders keep that light apart from the others and
 multiply its diffuse and specular terms by how lit the pixel is. In pbr shading only that light is dimmed, what comes
-from all around still arrives; the program makes it half as bright beside lights, or shadows could hardly be seen. With flat shading a triangle's color is computed
-with and without that light, and each pixel blends between the two. The policies are templates over whether there
-are shadows, so a frame without them runs the same code as before.
+from all around still arrives; the program makes it half as bright beside lights, or shadows could hardly be seen. With
+flat shading a triangle's color is computed with and without that light, and each pixel blends between the two. The
+policies are templates over whether there are shadows, so a frame without them runs the same code as before.
+
+### The background
+
+`renderer_t::render_background()` puts a panorama behind the meshes. It comes last and only fills the pixels whose depth
+is still infinity, so what is behind a mesh costs nothing. The same tiles and threads draw it. With MSAA a pixel gets one
+color for all samples no mesh covers, and is resolved again, so the outlines of the meshes stay smooth.
+
+`pbr_background()` (`src/render/pbr.cpp`) does 8 pixels at a time. The direction a pixel looks in grows evenly along a row.
+`panorama_sample()` turns it into two angles, with a polynomial instead of `atan2()`, and blends the 4 pixels of the
+panorama around that place. Then come the exposure and the tone mapping of pbr shading, without the small step that
+subtracts the 4 % every surface mirrors: the sky isn't a surface.
+
+- **The sun** and other lights that have a size (`directional_light_t::disc`) are drawn as discs on top, faded out over one
+  pixel at their edge. A disc of 0.5° that gives as much light as the sun does is some 40,000 times as bright as white, and
+  tone mapping would turn it white at any time of the day. So it gets no brighter than 8, and a low sun is orange.
+- **The ground** (`ground_t`): below the horizon a pixel shows the level ground. Where the view hits it is known, so the
+  shadow map can tell whether that place lies in a shadow. How much darker it is there follows from the lights: the part of
+  the light on level ground that comes from the one with the shadow is missing (`shadow_on_level()`). The panorama itself
+  is infinitely far away at first, its ground slides along under the model when the camera moves. With `ground_t::eye`, how
+  high above the ground it was taken, a pixel shows what the panorama has in the direction of the place it hits, seen from
+  there, and the ground stays under the model. What stands upright in the picture gets laid flat on that ground, which can
+  only be seen close by.
+- **A sun in a photo** is a few pixels in the panorama. As a part of the light from all around it lights the model but
+  can't cast a shadow, so `panorama_take_sun()` (`src/render/panorama.cpp`) looks for it: it adds up the light of the
+  panorama in 18,000 parts about 1.5° wide, takes the strongest, and finds the middle of the light in the circle of 3°
+  around it. What is brighter there than the surroundings, the ring around that circle, becomes a directional light, and
+  the panorama gets as dark there as the ring. It only counts as a sun when it is small and gives a surface that faces it
+  at least a fifth of its light. An overcast sky or a room with big windows has none.
+- **Blurred**: `panorama_blur()` makes every pixel the average of a circle, like a lens that is focused on the model,
+  with the octahedral maps of the environments. The sun would become a disc still a thousand times as bright as white
+  then, with an edge like a staircase, so lights get dimmed to 64 times the average beforehand.
 
 ### Threads
 

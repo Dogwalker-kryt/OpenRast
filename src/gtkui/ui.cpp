@@ -19,6 +19,8 @@ constexpr float SPIN_SPEED = 0.8f;        // rad/s
 constexpr float ORBIT_SPEED = 0.008f;     // rad per dragged pixel
 constexpr float ZOOM_PER_SCROLL = 0.1f;   // distance changes by e^0.1 per wheel notch
 constexpr float EXPOSURE_STEP = 1.25992105f; // 2^(1/3), cameras have such steps too
+constexpr float TURN_STEP = 0.0872665f;   // of the environment, in radians: 5 degrees
+constexpr float SUN_STEP = 2.5f;          // degrees
 constexpr int64_t TITLE_INTERVAL_US = 500000;
 
 application_t *app_state(gpointer data) {
@@ -41,10 +43,12 @@ void set_title(application_t *state, const char *status) {
             snprintf(filter, sizeof(filter), "  ·  %s%s", texture_filter_name(state->settings.filter),
                      state->mesh.normal_mapped() && !state->settings.normal_maps ? ", no normal maps" : "");
         }
-        const lighting_preset_t lights = current_lights(state);
-        snprintf(title, sizeof(title), "OpenRast  ·  %s%s  ·  culling %s  ·  msaa %s  ·  %s lights%s  ·  %s  ·  %zu tris",
-                 shade_mode_name(state->settings.shade), filter, state->settings.cull_backfaces ? "on" : "off",
-                 state->settings.msaa == 4 ? "4x" : "off", lights == LIGHTING_NONE ? "no" : lighting_preset_name(lights), state->shadows ? ", shadows" : "",
+        char environment[32] = "";
+        if (state->settings.shade == SHADE_PBR) snprintf(environment, sizeof(environment), " (%s)", environment_name(state));
+        const bool no_lights = current_lights(state) == LIGHTING_NONE && !sun_shines(state);
+        snprintf(title, sizeof(title), "OpenRast  ·  %s%s%s  ·  culling %s  ·  msaa %s  ·  %s lights%s  ·  %s  ·  %zu tris",
+                 shade_mode_name(state->settings.shade), environment, filter, state->settings.cull_backfaces ? "on" : "off",
+                 state->settings.msaa == 4 ? "4x" : "off", no_lights ? "no" : current_lights_name(state).c_str(), state->shadows ? ", shadows" : "",
                  status, state->mesh.triangle_count());
     } else {
         snprintf(title, sizeof(title), "OpenRast  ·  demo  ·  %s", status);
@@ -144,12 +148,45 @@ void next_lights(application_t *state) {
     const int choices = pbr ? LIGHTING_PRESET_COUNT : LIGHTING_NONE;
     lighting_preset_t &lights = pbr ? state->pbr_lights : state->lights;
     lights = static_cast<lighting_preset_t>((lights + 1) % choices);
-    log_gtk("lights " ANSI_BOLD "%s" ANSI_RESET, lighting_preset_name(current_lights(state)));
+    log_gtk("lights " ANSI_BOLD "%s" ANSI_RESET, current_lights_name(state).c_str());
+}
+
+/**
+ * @return what to say about keys that only change pbr shading
+ */
+const char *only_for_pbr(const application_t *state) {
+    return state->settings.shade == SHADE_PBR ? "" : ANSI_GRAY " (only for pbr shading)" ANSI_RESET;
 }
 
 void change_exposure(application_t *state, const float factor) {
     state->settings.exposure = std::clamp(state->settings.exposure * factor, MIN_EXPOSURE, MAX_EXPOSURE);
-    log_gtk("exposure " ANSI_BOLD "%.2f" ANSI_RESET "%s", state->settings.exposure, state->settings.shade == SHADE_PBR ? "" : ANSI_GRAY " (only for pbr shading)" ANSI_RESET);
+    log_gtk("exposure " ANSI_BOLD "%.2f" ANSI_RESET "%s", state->settings.exposure, only_for_pbr(state));
+}
+
+/**
+ * @brief e: the studio, the sky, and the file when -env named one. a file that can't be read anymore is skipped
+ */
+void next_environment(application_t *state) {
+    do {
+        state->environment_kind = static_cast<environment_kind_t>((state->environment_kind + 1) % ENVIRONMENT_KIND_COUNT);
+    } while ((state->environment_kind == ENVIRONMENT_FILE && !state->environment_path) || !load_environment(state));
+}
+
+/**
+ * @brief up and down: only the sun of the sky can move, whoever does that wants to see it
+ */
+void move_sun(application_t *state, const float degrees) {
+    state->sun_height = std::clamp(state->sun_height + degrees, SUN_MIN_HEIGHT, SUN_MAX_HEIGHT);
+    state->environment_kind = ENVIRONMENT_SKY;
+    load_environment(state);
+}
+
+void turn_environment(application_t *state, const float radians) {
+    float turn = state->settings.environment_turn + radians;
+    if (turn > 3.14159265f) turn -= 6.28318531f;
+    if (turn < -3.14159265f) turn += 6.28318531f;
+    state->settings.environment_turn = turn;
+    log_gtk("environment turned to " ANSI_BOLD "%.0f°" ANSI_RESET "%s", turn * RADIANS_TO_DEGREES, only_for_pbr(state));
 }
 
 /**
@@ -222,6 +259,35 @@ gboolean on_key(GtkEventControllerKey *, const guint keyval, guint, GdkModifierT
         case GDK_KEY_minus:
         case GDK_KEY_KP_Subtract:
             change_exposure(state, 1.0f / EXPOSURE_STEP);
+            break;
+
+        case GDK_KEY_e:
+            next_environment(state);
+            break;
+
+        case GDK_KEY_b:
+            state->background = static_cast<background_t>((state->background + 1) % BACKGROUND_COUNT);
+            log_gtk("background " ANSI_BOLD "%s" ANSI_RESET "%s", background_name(state->background), only_for_pbr(state));
+            break;
+
+        case GDK_KEY_Left:
+        case GDK_KEY_KP_Left:
+            turn_environment(state, -TURN_STEP);
+            break;
+
+        case GDK_KEY_Right:
+        case GDK_KEY_KP_Right:
+            turn_environment(state, TURN_STEP);
+            break;
+
+        case GDK_KEY_Up:
+        case GDK_KEY_KP_Up:
+            move_sun(state, SUN_STEP);
+            break;
+
+        case GDK_KEY_Down:
+        case GDK_KEY_KP_Down:
+            move_sun(state, -SUN_STEP);
             break;
 
         case GDK_KEY_m:

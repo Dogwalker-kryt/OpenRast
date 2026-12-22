@@ -28,7 +28,6 @@ namespace {
 
 constexpr unsigned long MAX_FRAMEBUFFER_SIDE = 16384;
 constexpr unsigned long MAX_THREADS = 256;
-constexpr float RADIANS_TO_DEGREES = 57.2957795f;
 
 void print_usage() {
     printf(
@@ -48,8 +47,12 @@ void print_usage() {
         "  -msaa <1|4>        samples per pixel, 4 smooths the edges (default 1)\n"
         "  -lights <preset>   camera (one light moving with the camera), sun, studio (three colored lights) or none\n"
         "  -shadows           the first light casts shadows\n"
-        "  -floor             a floor under the model, catches the shadows\n"
-        "  -env <file.hdr>    pbr: the light from all around, a panorama (default: a built-in photo studio)\n"
+        "  -floor             a floor under the model, catches the shadows. with a background its ground does that\n"
+        "  -env <what>        pbr: the light from all around: studio (a photo studio, the default), sky (computed, with a\n"
+        "                     sun) or a panorama, a .hdr file. a sun in it becomes a light of its own\n"
+        "  -sun <degrees>     pbr: how high the sun of the sky is, less than 0 after sunset (default 35)\n"
+        "  -envturn <degrees> pbr: turns the environment around the model, its sun too\n"
+        "  -background <off|sharp|blurred>  pbr: the environment behind the model (default sharp with -env, else off)\n"
         "  -exposure <factor> pbr: all light times this (default 1)\n"
         "  -metallic <0-1>    pbr: how metallic all materials are, instead of what they say (maps still vary it)\n"
         "  -roughness <0-1>   pbr: the same, from polished (0) to dull (1)\n"
@@ -69,8 +72,12 @@ void print_usage() {
         "  t          next texture filter              a   msaa (smooth edges) on / off\n"
         "  l          next lights                      s   shadows on / off\n"
         "  f          floor on / off                   n   normal maps on / off\n"
-        "  + -        exposure, for pbr                p   screenshot (openrast-<date>-<time>.png)\n"
+        "  p          screenshot (openrast-<date>-<time>.png)\n"
         "  q, esc     quit\n"
+        "and for pbr:\n"
+        "  e          next environment                 b   background off / sharp / blurred\n"
+        "  left right turn the environment             up down  the sun of the sky\n"
+        "  + -        exposure\n"
         "\n",
         WIDTH, HEIGHT);
 }
@@ -110,7 +117,8 @@ bool parse_float(const char *text, const float min, const float max, float *out)
  * @return false on bad input, the reason was already printed
  */
 bool parse_args(const int argc, char **argv, application_t *state, bool *show_help) {
-    bool shade_given = false, pbr_wanted = false, no_lights = false;
+    bool shade_given = false, pbr_wanted = false, no_lights = false, env_given = false, sun_given = false;
+    int background = -1;
     for (int i = 1; i < argc; ++i) {
         const char *arg = argv[i];
         const char *value = i + 1 < argc ? argv[i + 1] : nullptr;
@@ -175,8 +183,48 @@ bool parse_args(const int argc, char **argv, application_t *state, bool *show_he
             shade_given = true;
             ++i;
         } else if (is("-env")) {
-            if (!need_value("a .hdr file")) return false;
-            state->environment_path = value;
+            if (!need_value("studio, sky or a .hdr file")) return false;
+            state->environment_path = nullptr;
+            if (strcmp(value, "studio") == 0) {
+                state->environment_kind = ENVIRONMENT_STUDIO;
+            } else if (strcmp(value, "sky") == 0) {
+                state->environment_kind = ENVIRONMENT_SKY;
+            } else {
+                state->environment_kind = ENVIRONMENT_FILE;
+                state->environment_path = value;
+            }
+            env_given = true;
+            pbr_wanted = true;
+            ++i;
+        } else if (is("-sun")) {
+            if (!need_value("an angle in degrees")) return false;
+            if (!parse_float(value, SUN_MIN_HEIGHT, SUN_MAX_HEIGHT, &state->sun_height)) {
+                log_error(ANSI_BOLD "-sun" ANSI_RESET " needs an angle between " ANSI_BOLD "%.0f" ANSI_RESET " and " ANSI_BOLD "%.0f" ANSI_RESET " degrees, got " ANSI_BOLD "%s" ANSI_RESET,
+                          SUN_MIN_HEIGHT, SUN_MAX_HEIGHT, value);
+                return false;
+            }
+            sun_given = true;
+            pbr_wanted = true;
+            ++i;
+        } else if (is("-background")) {
+            if (!need_value("off, sharp or blurred")) return false;
+            for (background = 0; background < BACKGROUND_COUNT; ++background) {
+                if (strcmp(value, background_name(static_cast<background_t>(background))) == 0) break;
+            }
+            if (background == BACKGROUND_COUNT) {
+                log_error("unknown background " ANSI_BOLD "%s" ANSI_RESET ANSI_GRAY " (off, sharp or blurred)" ANSI_RESET, value);
+                return false;
+            }
+            pbr_wanted = true;
+            ++i;
+        } else if (is("-envturn")) {
+            float degrees = 0.0f;
+            if (!need_value("an angle in degrees")) return false;
+            if (!parse_float(value, -3600.0f, 3600.0f, &degrees)) {
+                log_error(ANSI_BOLD "-envturn" ANSI_RESET " needs an angle in degrees, got " ANSI_BOLD "%s" ANSI_RESET, value);
+                return false;
+            }
+            state->settings.environment_turn = degrees / RADIANS_TO_DEGREES;
             pbr_wanted = true;
             ++i;
         } else if (is("-exposure")) {
@@ -277,6 +325,14 @@ bool parse_args(const int argc, char **argv, application_t *state, bool *show_he
         }
     }
 
+    if (sun_given && env_given && state->environment_kind != ENVIRONMENT_SKY) {
+        log_error(ANSI_BOLD "-sun" ANSI_RESET " needs " ANSI_BOLD "-env sky" ANSI_RESET ", only the sky has one");
+        return false;
+    }
+    if (sun_given) state->environment_kind = ENVIRONMENT_SKY;
+    if (background >= 0) state->background = static_cast<background_t>(background);
+    else if (env_given || sun_given) state->background = BACKGROUND_SHARP;
+
     // who sets how metallic something is wants to see it
     if (pbr_wanted && !shade_given) state->settings.shade = SHADE_PBR;
     if (no_lights && (state->settings.shade == SHADE_FLAT || state->settings.shade == SHADE_SMOOTH)) {
@@ -297,7 +353,7 @@ int run(application_t *state, const int argc, char **argv) {
     }
 
     if (state->model_path && !load_model(state)) return -1;
-    if (state->environment_path && !load_environment(state)) return -1;
+    if (state->environment_kind != ENVIRONMENT_STUDIO && !load_environment(state)) return -1;
 
     // -yaw and -pitch are already in the camera, the distance only exists now that the model is fitted
     camera_orbit(&state->camera, state->camera.yaw, state->camera.pitch);
@@ -319,14 +375,16 @@ int run(application_t *state, const int argc, char **argv) {
     if (state->has_model) {
         state->renderer = std::make_unique<renderer_t>(state->threads);
         log_info("shading       " ANSI_BOLD "%s" ANSI_RESET ANSI_GRAY " · back face culling " ANSI_RESET "%s%s%s%s%s" ANSI_GRAY " · msaa " ANSI_RESET "%s"
-                 ANSI_GRAY " · lights " ANSI_RESET "%s" ANSI_GRAY " · shadows " ANSI_RESET "%s%s",
+                 ANSI_GRAY " · lights " ANSI_RESET "%s" ANSI_GRAY " · shadows " ANSI_RESET "%s%s%s%s",
                  shade_mode_name(state->settings.shade), state->settings.cull_backfaces ? "on" : "off",
                  state->mesh.textured() ? ANSI_GRAY " · texture filter " ANSI_RESET : "",
                  state->mesh.textured() ? texture_filter_name(state->settings.filter) : "",
                  state->mesh.normal_mapped() ? ANSI_GRAY " · normal maps " ANSI_RESET : "",
                  state->mesh.normal_mapped() ? (state->settings.normal_maps ? "on" : "off") : "",
-                 state->settings.msaa == 4 ? "4x" : "off", lighting_preset_name(current_lights(state)), state->shadows ? "on" : "off",
-                 state->show_floor ? ANSI_GRAY " · floor" ANSI_RESET : "");
+                 state->settings.msaa == 4 ? "4x" : "off", current_lights_name(state).c_str(), state->shadows ? "on" : "off",
+                 state->show_floor ? ANSI_GRAY " · floor" ANSI_RESET : "",
+                 state->settings.shade == SHADE_PBR ? ANSI_GRAY " · background " ANSI_RESET : "",
+                 state->settings.shade == SHADE_PBR ? background_name(state->background) : "");
         log_info("threads       " ANSI_BOLD "%u" ANSI_RESET "%s", state->renderer->threads(),
                  state->renderer->threads() > 1 ? ANSI_GRAY " · screen split into 32 or 64 px tiles" ANSI_RESET : "");
     }
