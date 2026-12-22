@@ -227,6 +227,66 @@ size_t orient_consistently(const obj_model *model, std::vector<corner_t> &corner
 }
 
 /**
+ * @brief whether the corners two neighbours have at the edge between them agree about where the surface points
+ * @param e the edge of triangle t that u is across of
+ */
+bool normals_agree(const std::vector<corner_t> &corners, const std::vector<vec3f_t> &corner_normals, const size_t t, const int e, const size_t u) {
+    for (const size_t mine : {t * 3 + e, t * 3 + (e + 1) % 3}) {
+        size_t theirs = u * 3;
+        while (corners[theirs].v != corners[mine].v) ++theirs;
+        if (!(dot(corner_normals[mine], corner_normals[theirs]) > 0.0f)) return false;
+    }
+    return true;
+}
+
+/**
+ * @brief turns triangles around so that their front is the side their normals point to
+ * @note not every triangle on its own: normals from a file are averages, and a small fold of a smooth surface can point away
+ *       from them. turned around it would be lit from the wrong side, and be a hole when back faces are left out. so
+ *       neighbours whose normals agree at the edge between them stay together, most of their area decides for all
+ * @param area_normals per triangle, wound like corners, as long as twice its area
+ * @param face_normals per triangle, get turned around too
+ */
+void turn_to_normals(std::vector<corner_t> &corners, std::vector<uint32_t> &neighbours, std::vector<vec3f_t> &corner_normals,
+                     const std::vector<vec3f_t> &area_normals, std::vector<vec3f_t> &face_normals) {
+    const size_t triangle_count = corners.size() / 3;
+    // > 0 when the triangle faces where its normals point
+    const auto agreement = [&](const size_t t) {
+        return dot(area_normals[t], add(add(corner_normals[t * 3], corner_normals[t * 3 + 1]), corner_normals[t * 3 + 2]));
+    };
+    std::vector<uint8_t> visited;
+    std::vector<uint32_t> group;
+
+    // only groups with a triangle that disagrees matter, most meshes have none
+    for (size_t seed = 0; seed < triangle_count; ++seed) {
+        if (!(agreement(seed) < 0.0f)) continue;
+        if (visited.empty()) visited.assign(triangle_count, 0);
+        if (visited[seed]) continue;
+
+        group.assign(1, static_cast<uint32_t>(seed));
+        visited[seed] = 1;
+        double sum = 0.0;
+        for (size_t next = 0; next < group.size(); ++next) {
+            const size_t t = group[next];
+            sum += agreement(t);
+            for (int e = 0; e < 3; ++e) {
+                const uint32_t u = neighbours[t * 3 + e];
+                if (u == NONE || visited[u] || !normals_agree(corners, corner_normals, t, e, u)) continue;
+                visited[u] = 1;
+                group.push_back(u);
+            }
+        }
+        if (!(sum < 0.0)) continue;
+
+        for (const size_t t : group) {
+            turn_around(corners, neighbours, t);
+            std::swap(corner_normals[t * 3 + 1], corner_normals[t * 3 + 2]);
+            face_normals[t] = scale(face_normals[t], -1.0f);
+        }
+    }
+}
+
+/**
  * @brief the direction in which u grows on a triangle, and its handedness
  * @param uv in image space (v down)
  * @param face_normal unit, wound like the triangle
@@ -429,16 +489,7 @@ bool mesh_build(const obj_model *model, const material_library_t *library, const
         mesh->computed_normal_corners++;
     }
 
-    // wind every triangle so its geometric normal points the same way as its vertex normals
-    for (size_t t = 0; t < triangle_count; ++t) {
-        const vec3f_t normal_sum = add(add(corner_normals[t * 3], corner_normals[t * 3 + 1]), corner_normals[t * 3 + 2]);
-        if (dot(area_normals[t], normal_sum) >= 0.0f) continue;
-
-        turn_around(corners, neighbours, t);
-        std::swap(corner_normals[t * 3 + 1], corner_normals[t * 3 + 2]);
-        mesh->face_normals[t] = scale(mesh->face_normals[t], -1.0f);
-    }
-
+    turn_to_normals(corners, neighbours, corner_normals, area_normals, mesh->face_normals);
     mesh->closed = closed_and_outward(model, corners, neighbours);
 
     // obj has v going up, images are stored from the top row down

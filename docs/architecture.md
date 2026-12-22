@@ -195,8 +195,11 @@ their own thread to the C locale while they run (`uselocale()`).
    - Every corner gets a normal: the one from the file, or the area-weighted average of the faces around it that are
      within the crease angle (60°) of its own face. A cube keeps hard edges, a sphere gets smooth. Where every face
      around a position is within the crease angle of every other one, all corners there share one sum, computed once.
-   - Every triangle is then wound so its geometric normal points the same way as its vertex normals. That makes
-     back-face culling and two-sided lighting agree with the shading.
+   - Triangles that face away from their normals are then turned around (`turn_to_normals()`), so that back-face culling
+     and two-sided lighting agree with the shading. Neighbours whose normals agree at the edge between them are turned
+     together or not at all, as is better for most of their area: normals from a file are averages, and where a smooth
+     surface has a small fold, a few triangles bend away from them. Turned around on their own they would be lit from
+     the wrong side.
    - Corners with the same position, normal, texture coordinate and material are merged into one render vertex.
      Vertices on hard edges, texture seams and material borders are split. With normal maps also where a texture is
      mirrored: there the two sides have tangent frames of opposite handedness, which can't be averaged.

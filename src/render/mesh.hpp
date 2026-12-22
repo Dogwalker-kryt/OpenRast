@@ -19,8 +19,8 @@ namespace openrast {
  * @brief indexed triangle mesh ready for rendering, built once from an obj_model
  * @note every render vertex is a unique (position, normal, uv, material) combination, so vertices on hard edges,
  *       texture seams and material borders get split. with normal maps also where the texture is mirrored
- * @note triangles are wound so their geometric normal agrees with the vertex normals,
- *       counter clockwise = front side, which makes back face culling work for any closed model
+ * @note triangles are wound counter clockwise seen from their front, the side the vertex normals point to. neighbours stay
+ *       wound alike where a normal from the file bends away from a small fold, so back face culling works for any closed model
  */
 struct mesh_t {
     std::vector<vec3f_t> positions;     // per vertex, model space

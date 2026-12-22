@@ -91,6 +91,9 @@ Each version's section is also the text of its GitHub release.
 
 - `-ppm` said it wrote the file when it couldn't (a full disk, for example); it now reports the error, and writes a
   row at a time instead of a byte at a time
+- Small folds in models that bring their own normals showed as dark dots: a triangle there can face away from the
+  normals around it and was turned against its neighbours, so it was lit from the wrong side. Neighbours with matching
+  normals now stay wound alike, and such a mesh counts as closed again, which makes its shadow map faster
 - `image_load()` left its file open when memory ran out while reading it
 - Running out of memory (a huge `-w` and `-h`, a huge model) ends with a message instead of a crash, also when it
   happens on one of the worker threads

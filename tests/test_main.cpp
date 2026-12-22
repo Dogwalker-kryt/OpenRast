@@ -351,6 +351,58 @@ static void test_mesh_cube_inside_out() {
     CHECK(count_outward(mesh) == 0, "inside out cube: %d of 24 normals point out, expected all in", count_outward(mesh));
 }
 
+/**
+ * @brief a box whose top folds back over itself, with smooth normals from the file. the fold is wound like the triangles
+ *        around it but faces away from its normals, and has to stay that way. so do 2 triangles of the caps, the fan of a
+ *        polygon with a dent has some that lie the other way round
+ */
+static void test_mesh_fold() {
+    const float outline[6][2] = {{-2.0f, -1.0f}, {2.0f, -1.0f}, {2.0f, 1.0f}, {-0.2f, 1.0f}, {0.2f, 1.1f}, {-2.0f, 1.1f}};
+    std::string points, normals;
+    for (const float z : {-1.0f, 1.0f}) {
+        for (const auto &p : outline) {
+            char line[2][64];
+            snprintf(line[0], sizeof(line[0]), "v %g %g %g\n", p[0], p[1], z);
+            snprintf(line[1], sizeof(line[1]), "vn %g %g %g\n", p[0], p[1], z); // away from the middle
+            points += line[0];
+            normals += line[1];
+        }
+    }
+
+    for (const bool inside_out : {false, true}) {
+        // corners that go around counter clockwise seen from outside, or the other way round
+        const auto face = [&](std::vector<int> corners) {
+            if (inside_out) std::reverse(corners.begin(), corners.end());
+            std::string line = "f";
+            for (const int c : corners) line += " " + std::to_string(c) + "//" + std::to_string(c);
+            return line + "\n";
+        };
+        std::string faces = face({7, 8, 9, 10, 11, 12}) + face({6, 5, 4, 3, 2, 1});
+        for (int i = 0; i < 6; ++i) faces += face({i + 1, (i + 1) % 6 + 1, (i + 1) % 6 + 7, i + 7});
+
+        const char *name = inside_out ? "inside out fold" : "fold";
+        const mesh_t mesh = build_mesh_from_text(points + normals + faces, name);
+        CHECK(mesh.triangle_count() == 20 && mesh.vertex_count() == 12, "%s: %zu triangles, %zu vertices", name, mesh.triangle_count(), mesh.vertex_count());
+        CHECK(mesh.reoriented_triangles == 0, "%s: %zu triangles flipped", name, mesh.reoriented_triangles);
+        CHECK(mesh.closed, "%s: not closed, some triangle was turned against its neighbours", name);
+        CHECK(count_misoriented(mesh) == 4, "%s: %d triangles face away from their normals, expected those of the fold", name, count_misoriented(mesh));
+    }
+}
+
+/**
+ * @brief a cube wound all right, but the normals of one face in the file point in: the face goes with its normals, so it is
+ *        lit from the side that is seen
+ */
+static void test_mesh_wrong_normals() {
+    const std::string text = std::string(CUBE_POSITIONS) + "vn 1 0 0\nvn -1 0 0\nvn 0 1 0\nvn 0 -1 0\nvn 0 0 1\nvn 0 0 -1\n" +
+        "f 1//2 2//2 4//2 3//2\nf 5//1 7//1 8//1 6//1\nf 1//4 5//4 6//4 2//4\nf 3//4 4//4 8//4 7//4\nf 1//6 3//6 7//6 5//6\nf 2//5 6//5 8//5 4//5\n";
+    const mesh_t mesh = build_mesh_from_text(text, "wrong normals");
+    CHECK(mesh.reoriented_triangles == 0 && mesh.file_normal_corners == 36, "wrong normals: %zu triangles flipped, %zu normals of the file",
+          mesh.reoriented_triangles, mesh.file_normal_corners);
+    CHECK(count_misoriented(mesh) == 0, "wrong normals: %d triangles wound against their normals", count_misoriented(mesh));
+    CHECK(count_outward(mesh) == 20 && !mesh.closed, "wrong normals: %d of 24 normals point out, expected all but those of the top", count_outward(mesh));
+}
+
 static void test_mesh_smooth_sphere() {
     // uv sphere with 24 x 12 segments and no normals, neighbouring faces are within the crease angle
     std::string text;
@@ -1198,6 +1250,8 @@ void run_render_tests() {
     test_perspective_interpolation();
     test_mesh_cube_mixed_winding();
     test_mesh_cube_inside_out();
+    test_mesh_fold();
+    test_mesh_wrong_normals();
     test_mesh_smooth_sphere();
     test_clipping_floor();
     test_hostile_input();
