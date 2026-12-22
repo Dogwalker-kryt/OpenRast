@@ -441,7 +441,12 @@ void test_blocky_pictures() {
                 }
                 errors[f] /= count;
             }
-            printf("%s cutoff %g: nearest %g bilinear %g trilinear %g anisotropic %g\n", wrap_name(wrap), cutoff, errors[0], errors[1], errors[2], errors[3]);
+            // nearest leaves steps at the edges. with holes there are only 4 samples per pixel for their edges
+            const double most = (cutoff > 0.0f ? 0.45 : 0.2) * errors[FILTER_NEAREST];
+            for (const texture_filter_t f : {FILTER_BILINEAR, FILTER_TRILINEAR, FILTER_ANISOTROPIC}) {
+                CHECK(errors[FILTER_NEAREST] > 2.0 && errors[f] < most, "blocky, %s, cutoff %g: %s is %g off on average, nearest %g", wrap_name(wrap), cutoff, texture_filter_name(f), errors[f],
+                      errors[FILTER_NEAREST]);
+            }
         }
     }
 }
@@ -478,11 +483,11 @@ void test_bounced_color() {
  * @brief materials that want the same image in different ways each get a texture that looks it up like that
  */
 void test_mesh_textures() {
-    const texture_sampler_t clamp = {WRAP_CLAMP, WRAP_CLAMP, false}, blocky = {WRAP_REPEAT, WRAP_REPEAT, true};
+    const texture_sampler_t clamp = {WRAP_CLAMP, WRAP_CLAMP, false}, blocky = {WRAP_CLAMP, WRAP_CLAMP, true}, mirror = {WRAP_MIRROR, WRAP_CLAMP, false};
     material_library_t library;
-    library.images = {random_image(4, 4, 1), random_image(8, 8, 2)};
-    library.image_paths.resize(2);
-    library.materials.resize(5);
+    library.images = {random_image(4, 4, 1), random_image(8, 8, 2), random_image(2, 2, 3)};
+    library.image_paths.resize(3);
+    library.materials.resize(7);
     std::vector<material_t> &m = library.materials;
     m[0].image = 0;
     m[1].image = 0;
@@ -495,23 +500,32 @@ void test_mesh_textures() {
     m[3].surface.surface_map = 0; // as material 1 has it
     m[3].surface_sampler = clamp;
     m[4].image = 0;
-    m[4].normal_image = 1; // repeats, unlike the color that is made of it
+    m[4].normal_image = 1; // normals get their textures first, and here not looked up like the color
+    m[4].normal_sampler = clamp;
+    m[5].image = 0;
+    m[5].image_sampler = mirror;
+    m[6].image = 2; // a cutout that gives off light where it is bright, both from one image
+    m[6].image_sampler = m[6].emissive_sampler = mirror;
+    m[6].alpha_cutoff = 0.25f;
+    m[6].surface.emissive_map = 2;
     std::string text = "v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\n";
-    for (const char *name : {"a", "b", "c", "d", "e"}) text += std::string("usemtl ") + name + "\nf 1/1 2/2 3/3\n";
+    for (const char *name : {"a", "b", "c", "d", "e", "f", "g"}) text += std::string("usemtl ") + name + "\nf 1/1 2/2 3/3\n";
     obj_model model{};
     mesh_t mesh;
     CHECK(load_obj_text(text.c_str(), &model) && mesh_build(&model, &library, MESH_DEFAULT_CREASE_ANGLE, &mesh), "mesh_build");
     obj_free(&model);
 
     const auto color = [&](const size_t t) -> const texture_t & { return mesh.textures[mesh.triangle_textures[t]]; };
-    CHECK(color(0).sampler.is_plain() && color(1).sampler == clamp && color(2).sampler == clamp && color(3).sampler == blocky && color(4).sampler.is_plain(), "samplers");
+    CHECK(color(0).sampler.is_plain() && color(1).sampler == clamp && color(2).sampler == clamp && color(3).sampler == blocky && color(4).sampler.is_plain() &&
+          color(5).sampler == mirror && color(6).sampler == mirror, "samplers");
     CHECK(mesh.triangle_textures[0] == mesh.triangle_textures[4] && color(1).alpha_cutoff == 0.0f && color(2).alpha_cutoff == 0.5f, "cutoffs");
     const texture_t &normals = mesh.textures[mesh.triangle_normal_maps[4]];
-    CHECK(normals.width == 8 && normals.sampler.is_plain(), "normal map");
+    CHECK(normals.width == 8 && normals.sampler == clamp, "normal map");
     const surface_t &surface = mesh.surfaces[mesh.triangle_surfaces[3]];
     CHECK(surface.surface_map == static_cast<int>(mesh.triangle_textures[1]), "the surface map isn't the texture it could share");
-    // white, 4 of the first image and 2 of the second, flat normals
-    CHECK(mesh.textures.size() == 7, "%zu textures", mesh.textures.size());
+    CHECK(mesh.surfaces[mesh.triangle_surfaces[6]].emissive_map == static_cast<int>(mesh.triangle_textures[6]), "the emissive map isn't the texture it could share");
+    // white, 4 of the first image, 2 of the second and 1 of the third, flat normals
+    CHECK(mesh.textures.size() == 9, "%zu textures", mesh.textures.size());
 }
 
 void test_mtl() {
