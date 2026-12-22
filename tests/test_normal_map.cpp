@@ -115,18 +115,18 @@ void test_bump_statements() {
     CHECK(m.size() == 6, "bump statements: %zu materials, expected 6", m.size());
     if (m.size() != 6) return;
 
-    CHECK(m[0].bump_map == "h.png" && m[0].bump_multiplier == 0.5f && !m[0].bump_is_normal_map && m[0].diffuse_map == "a.png",
-          "bump statements: a has '%s' -bm %g", m[0].bump_map.c_str(), m[0].bump_multiplier);
-    CHECK(m[1].bump_map == "sub/n.png" && m[1].bump_uv_scale.x == 2.0f && m[1].bump_uv_scale.y == 3.0f && m[1].bump_uv_offset.x == 0.5f &&
-              m[1].bump_uv_offset.y == 0.25f && m[1].uv_scale.x == 1.0f && m[1].bump_multiplier == 1.0f,
-          "bump statements: b has '%s', -s %g %g, -o %g %g", m[1].bump_map.c_str(), m[1].bump_uv_scale.x, m[1].bump_uv_scale.y,
-          m[1].bump_uv_offset.x, m[1].bump_uv_offset.y);
-    CHECK(m[2].bump_map == "n2.png" && m[2].bump_is_normal_map && m[2].bump_multiplier == 2.0f,
-          "bump statements: norm has to win over a later bump, c has '%s'", m[2].bump_map.c_str());
-    CHECK(m[3].bump_map == "n3.png" && m[3].bump_is_normal_map && m[3].bump_multiplier == 1.0f,
-          "bump statements: norm has to replace an earlier bump, d has '%s' -bm %g", m[3].bump_map.c_str(), m[3].bump_multiplier);
-    CHECK(m[4].bump_map == "x y.png" && !m[4].bump_is_normal_map, "bump statements: e has '%s'", m[4].bump_map.c_str());
-    CHECK(m[5].bump_map.empty(), "bump statements: f has a bump map '%s'", m[5].bump_map.c_str());
+    CHECK(m[0].bump_map.file == "h.png" && m[0].bump_multiplier == 0.5f && !m[0].bump_is_normal_map && m[0].diffuse_map.file == "a.png",
+          "bump statements: a has '%s' -bm %g", m[0].bump_map.file.c_str(), m[0].bump_multiplier);
+    CHECK(m[1].bump_map.file == "sub/n.png" && m[1].bump_map.uv_scale.x == 2.0f && m[1].bump_map.uv_scale.y == 3.0f && m[1].bump_map.uv_offset.x == 0.5f &&
+              m[1].bump_map.uv_offset.y == 0.25f && m[1].diffuse_map.uv_scale.x == 1.0f && m[1].bump_multiplier == 1.0f,
+          "bump statements: b has '%s', -s %g %g, -o %g %g", m[1].bump_map.file.c_str(), m[1].bump_map.uv_scale.x, m[1].bump_map.uv_scale.y,
+          m[1].bump_map.uv_offset.x, m[1].bump_map.uv_offset.y);
+    CHECK(m[2].bump_map.file == "n2.png" && m[2].bump_is_normal_map && m[2].bump_multiplier == 2.0f,
+          "bump statements: norm has to win over a later bump, c has '%s'", m[2].bump_map.file.c_str());
+    CHECK(m[3].bump_map.file == "n3.png" && m[3].bump_is_normal_map && m[3].bump_multiplier == 1.0f,
+          "bump statements: norm has to replace an earlier bump, d has '%s' -bm %g", m[3].bump_map.file.c_str(), m[3].bump_multiplier);
+    CHECK(m[4].bump_map.file == "x y.png" && !m[4].bump_is_normal_map, "bump statements: e has '%s'", m[4].bump_map.file.c_str());
+    CHECK(m[5].bump_map.file.empty(), "bump statements: f has a bump map '%s'", m[5].bump_map.file.c_str());
 }
 
 /**

@@ -1,7 +1,8 @@
 /**
  * libFuzzer target: a flag byte, obj text, a NUL byte, mtl text. The model goes through mesh_build() and gets
- * rendered by fuzz_render(), the flags pick the shading, culling, filter, camera, lights and shadows. Bump maps of the mtl text become normal maps made from the checkerboard, as heights or as normals.
- * map_d makes a cutout of a checkerboard with see-through texels, the x of its -s is the alpha cutoff.
+ * rendered by fuzz_render(), the flags pick the shading, culling, filter, camera, lights and shadows. Bump maps of the mtl
+ * text become normal maps made from the checkerboard, as heights or as normals. map_d makes a cutout of a checkerboard with
+ * see-through texels, the x of its -s is the alpha cutoff. Roughness, metallic and emissive maps are checkerboards too.
  * Build and run with `make fuzz`, see the README.
  */
 #include "../../src/render/material.hpp"
@@ -43,7 +44,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     // the checkerboard as heights and as normals, with the multiplier of the first bump statement
     float multiplier = 1.0f;
     for (const mtl_material_t &p : parsed_mtl) {
-        if (!p.bump_map.empty()) {
+        if (!p.bump_map.file.empty()) {
             multiplier = p.bump_multiplier;
             break;
         }
@@ -62,14 +63,19 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         if (!parsed_mtl.empty()) {
             const mtl_material_t &p = parsed_mtl[i % parsed_mtl.size()];
             m.diffuse = p.diffuse;
-            m.uv_scale = p.uv_scale;
-            m.uv_offset = p.uv_offset;
-            if (!p.diffuse_map.empty()) m.image = 0;
-            if (!p.bump_map.empty()) m.normal_image = p.bump_is_normal_map ? 2 : 1;
-            if (!p.alpha_map.empty()) {
+            m.uv_scale = p.diffuse_map.uv_scale;
+            m.uv_offset = p.diffuse_map.uv_offset;
+            if (!p.diffuse_map.file.empty()) m.image = 0;
+            if (!p.bump_map.file.empty()) m.normal_image = p.bump_is_normal_map ? 2 : 1;
+            if (!p.alpha_map.file.empty()) {
                 m.image = 3;
-                m.alpha_cutoff = p.alpha_uv_scale.x;
+                m.alpha_cutoff = p.alpha_map.uv_scale.x;
             }
+            m.surface.roughness = p.roughness;
+            m.surface.metallic = p.metallic;
+            m.surface.emissive = p.emissive;
+            if (!p.roughness_map.file.empty() || !p.metallic_map.file.empty()) m.surface.surface_map = 0;
+            if (!p.emissive_map.file.empty()) m.surface.emissive_map = 3;
         }
         library.materials.push_back(m);
     }

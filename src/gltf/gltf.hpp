@@ -19,14 +19,14 @@ namespace openrast {
  *        transforms of their nodes applied, as an obj_model (one position, normal and texture coordinate per glTF
  *        vertex, faces of 3 corners), and its materials as a material library
  * @note what is used: triangles, triangle strips and fans; positions, normals, texture coordinates and vertex
- *       colors; the base color factor and texture and the normal texture of the materials, with KHR_texture_transform,
- *       or the diffuse color and texture of KHR_materials_pbrSpecularGlossiness; images as PNG or JPEG, inside the
- *       file or next to it; the instances of EXT_mesh_gpu_instancing. primitives without normals get flat ones, as
- *       the glTF specification says. animations, skins and morph targets are left out: a model shows as it is
- *       without them
+ *       colors; all the factors and textures of the materials: base color, metallic and roughness, normal, occlusion and
+ *       emissive, with KHR_texture_transform and KHR_materials_emissive_strength. materials that only have
+ *       KHR_materials_pbrSpecularGlossiness are converted; images as PNG or JPEG, inside the file or next to it; the
+ *       instances of EXT_mesh_gpu_instancing. primitives without normals get flat ones, as the glTF specification says.
+ *       animations, skins and morph targets are left out: a model shows as it is without them
  * @param model gets zeroed and filled, must be freed with obj_free() even on failure
  * @param warnings what was left out, each once and at most about a hundred: points and lines, images that can't be
- *        read, a normal map read with other texture coordinates than the texture, lights, ...
+ *        read, a normal or occlusion map read with other texture coordinates than the texture, lights, ...
  * @param error why it failed: the file can't be read, isn't glTF 2.0, needs an extension OpenRast doesn't support
  *        (Draco or meshopt compression, ...) or has data that doesn't fit
  * @return false on failure or when memory runs out

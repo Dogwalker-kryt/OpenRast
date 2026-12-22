@@ -28,9 +28,9 @@ struct mesh_t {
     std::vector<vec3f_t> colors;        // per vertex, rgb in [0, 1], vertex color times the material color
     std::vector<uint32_t> indexes;      // 3 per triangle
 
-    // only when a material has a texture or a normal map: uv per vertex in image space ((0, 0) top left, (1, 1)
-    // bottom right, repeating outside), a texture per triangle, textures[0] is plain white for triangles without one.
-    // a cutout material's texture has its alpha_cutoff, an image used with several gets a texture for each
+    // only when a material has a texture of any kind: uv per vertex in image space ((0, 0) top left, (1, 1) bottom right,
+    // repeating outside), a texture per triangle, textures[0] is plain white for triangles without one. a cutout
+    // material's texture has its alpha_cutoff, an image used with several gets a texture for each
     std::vector<vec2f_t> uvs;
     std::vector<uint32_t> triangle_textures;
     std::vector<texture_t> textures;
@@ -43,7 +43,8 @@ struct mesh_t {
     std::vector<uint32_t> triangle_normal_maps;
 
     // for SHADE_PBR: how the materials reflect light, and per triangle which of them it has. triangle_surfaces is empty
-    // when there is only one, no surfaces at all are the same as a single surface_t{}. change them as you like
+    // when there is only one, no surfaces at all are the same as a single surface_t{}. mesh_build() makes at least one,
+    // change them as you like
     std::vector<surface_t> surfaces;
     std::vector<uint32_t> triangle_surfaces;
 
@@ -75,8 +76,7 @@ struct mesh_t {
 
 /**
  * @brief fan triangulates the faces, picks a normal for every corner and merges equal corners into shared vertices
- * @param library materials of the model from materials_load(), can be null. textures and normal maps come from its
- *        images
+ * @param library materials of the model from materials_load(), can be null. textures of all kinds come from its images
  * @param crease_angle radians, corners without a vn from the file average the normals of the faces around them
  *        that are within this angle of their own face, so a cube keeps hard edges and a sphere gets smooth
  * @return false when out of memory

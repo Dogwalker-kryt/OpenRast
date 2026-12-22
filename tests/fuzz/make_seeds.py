@@ -15,6 +15,7 @@ import json
 import os
 import struct
 import sys
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(HERE, "..", "data")
@@ -29,7 +30,8 @@ SMALL_MODELS = [
     b"v 0 0 3e38\nv 1 -3e38 0\nv 3e38 1 0\nv 0 0 -0.001\nf 1 2 3 4\nf 4 3 2\n",
 ]
 SMALL_MTL = (b"newmtl a\nKd 1 0 0\nmap_Kd -s 2 2 1 -o 0.5 0 0 x.png\nbump -bm 2.5 h.png\nmap_d -imfchan r -s 0.4 1 1 x.png\n"
-             b"newmtl b\nKd 0.2 1 1\nnorm n.png\n")
+             b"Pr 0.4\nPm 1\nKe 0.5 0 2\nmap_Ke x.png\n"
+             b"newmtl b\nKd 0.2 1 1\nnorm n.png\nKs 0.5 0.5 0.5\nNs 30\nillum 3\nKa 1 1 1\nmap_Pr -imfchan g x.png\nmap_Pm x.png\n")
 
 
 HDR_HEADER = b"#?RADIANCE\n# made by hand\nFORMAT=32-bit_rle_rgbe\nEXPOSURE=1.0\n\n"
@@ -41,6 +43,16 @@ HDR_PICTURES = [
                                    bytes([130, 7, 6, 1, 2, 3, 4, 5, 6]) + bytes([136, 130])) * 2,
     HDR_HEADER.replace(b"\n", b"\r\n") + b"+Y 1 -X 2\r\n" + bytes([1, 2, 3, 128, 4, 5, 6, 127]),
 ]
+
+
+def rgba_png(width, height, pixels):
+    """a png with an alpha channel, pixels are (r, g, b, a)"""
+    rows = b"".join(b"\0" + bytes(c for p in pixels[y * width:(y + 1) * width] for c in p) for y in range(height))
+
+    def chunk(name, data):
+        return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">2I5B", width, height, 8, 6, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows, 9)) +
+            chunk(b"IEND", b""))
 
 
 class Gltf:
@@ -152,6 +164,23 @@ def gltf_seeds(png):
     g.add("nodes", {"mesh": 0, "scale": [0.01, 0.01, 0.01]})
     g.doc["extensionsUsed"] = g.doc["extensionsRequired"] = ["KHR_mesh_quantization", "KHR_materials_pbrSpecularGlossiness"]
     files += [g.gltf()]
+
+    # every map a material can have, in images of different sizes: metallic and roughness, specular and glossiness, and
+    # triangles without a material
+    g = Gltf()
+    position = g.accessor("f", triangle, 5126, 3, "VEC3")
+    texcoord = g.accessor("f", [0, 0, 1, 0, 0, 1], 5126, 3, "VEC2")
+    for image in (png, rgba_png(2, 2, [(10, 20, 30, 40), (255, 192, 64, 200), (0, 0, 0, 0), (255, 255, 255, 255)]), rgba_png(1, 3, [(128, 64, 32, 255)] * 3)):
+        g.add("textures", {"source": g.add("images", {"bufferView": g.view(image), "mimeType": "image/png"})})
+    g.add("materials", {"pbrMetallicRoughness": {"metallicFactor": 0.5, "roughnessFactor": 0.25, "metallicRoughnessTexture": {"index": 1}},
+                        "occlusionTexture": {"index": 2, "strength": 0.5}, "emissiveFactor": [1, 0.5, 0], "emissiveTexture": {"index": 0},
+                        "extensions": {"KHR_materials_emissive_strength": {"emissiveStrength": 5}}})
+    g.add("materials", {"extensions": {"KHR_materials_pbrSpecularGlossiness": {
+        "diffuseFactor": [0.2, 0.4, 0.8, 1], "diffuseTexture": {"index": 2}, "specularFactor": [1, 0.5, 0.5], "glossinessFactor": 0.75,
+        "specularGlossinessTexture": {"index": 1}}}, "occlusionTexture": {"index": 1}})
+    attributes = {"POSITION": position, "TEXCOORD_0": texcoord}
+    g.add("meshes", {"primitives": [{"attributes": attributes, "material": 0}, {"attributes": attributes, "material": 1}, {"attributes": attributes}]})
+    files += [g.glb()]
     return files
 
 
@@ -189,7 +218,7 @@ def main():
     with open(os.path.join(DATA, "images", "tiny_2x1_n.png"), "rb") as f:
         png = f.read()
     for gltf in gltf_seeds(png):
-        for flags in (0x00, 0x5A, 0x81, 0x16):
+        for flags in (0x00, 0x5A, 0x81, 0x16, 0x5B, 0x07):  # the last two with SHADE_PBR
             with open(os.path.join(OUT, "gltf", "%03d" % gltfs), "wb") as f:
                 f.write(bytes([flags]) + gltf)
             gltfs += 1

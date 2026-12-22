@@ -9,6 +9,7 @@
 #include "json.hpp"
 #include "../image/image.hpp"
 #include "../render/normal_map.hpp"
+#include "../render/surface_map.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -19,7 +20,6 @@
 #include <new>
 #include <set>
 #include <stdexcept>
-#include <tuple>
 
 namespace openrast {
 
@@ -103,11 +103,18 @@ struct uv_transform_t {
 };
 
 /**
- * @brief the texture coordinates a material's textures are read with: which set (TEXCOORD_n) and its transform
+ * @brief the texture coordinates a texture is read with: which set (TEXCOORD_n) and its transform
  */
-struct material_uv_t {
+struct texture_uv_t {
     int set = 0;
     uv_transform_t transform;
+};
+
+/**
+ * @brief what the primitives of a material need to know about it
+ */
+struct material_use_t {
+    texture_uv_t uv;     // of all its textures
     bool hidden = false; // a cutout that is see-through everywhere: its primitives are left out
 };
 
@@ -314,7 +321,7 @@ struct reader_t {
     uint64_t max_triangles;
     std::vector<buffer_t> buffers;
     building_t out;
-    std::vector<material_uv_t> material_uvs; // per material, of its base color texture or else its normal map
+    std::vector<material_use_t> material_uses; // per material
     uint64_t empty_placements = 0; // primitives placed that added no triangles
     std::set<std::string> warned;  // each warning is listed once
 
@@ -702,8 +709,9 @@ struct reader_t {
         } else if (!primitive["material"].is_null()) {
             warn(name + " names a material that doesn't exist, it gets the default one");
         }
-        const material_uv_t uv = material < material_uvs.size() ? material_uvs[material] : material_uv_t{};
-        if (uv.hidden) return true;
+        const material_use_t use = material < material_uses.size() ? material_uses[material] : material_use_t{};
+        if (use.hidden) return true;
+        const texture_uv_t &uv = use.uv;
         const std::string texcoord_name = "TEXCOORD_" + std::to_string(uv.set);
 
         accessor_t accessor;
@@ -922,36 +930,37 @@ struct reader_t {
     }
 
     /**
-     * @brief the images of the materials, each decoded once: as a texture, or as a normal map of a given scale. to
-     *        the index in library->images, -1 when it couldn't be read
+     * @brief an image of the file, decoded when the first material asks for it
      */
-    std::map<std::tuple<size_t, bool, float>, int> loaded;
+    struct source_t {
+        bool tried = false;
+        image_t image;    // empty when it couldn't be read
+        std::string name; // the path when it came from a file
+    };
+    std::vector<source_t> sources;
 
-    int texture_image(const size_t texture, const bool normal_map, const float scale, material_library_t *library) {
-        const json_t &json = doc["textures"][texture];
-        size_t image;
-        if (!get_index(json["source"], doc["images"].size(), &image)) {
-            warn("texture " + number_text(texture) + " has no PNG or JPEG image (KTX2 and WebP are not supported), its materials get no texture");
-            return -1;
-        }
-        const auto key = std::make_tuple(image, normal_map, normal_map ? scale : 1.0f);
-        const auto known = loaded.find(key);
-        if (known != loaded.end()) return known->second;
+    /**
+     * @return null when it couldn't be read
+     */
+    const image_t *source(const size_t index) {
+        source_t &s = sources[index];
+        if (s.tried) return s.image.pixels.empty() ? nullptr : &s.image;
+        s.tried = true;
+        s.name = "image " + number_text(index);
 
-        const json_t &source = doc["images"][image];
-        std::string name = "image " + number_text(image); // the path once it is read from a file
+        const json_t &json = doc["images"][index];
         std::vector<uint8_t> bytes;
         std::string why;
         bool ok = false;
-        if (source["uri"].is_string()) {
-            ok = load_uri(source["uri"].string, &bytes, &why, &name);
-        } else if (!source["bufferView"].is_null()) {
+        if (json["uri"].is_string()) {
+            ok = load_uri(json["uri"].string, &bytes, &why, &s.name);
+        } else if (!json["bufferView"].is_null()) {
             const uint8_t *data;
             size_t size;
             size_t stride;
             std::string earlier;
             std::swap(earlier, *error);
-            ok = view(source["bufferView"], &data, &size, &stride);
+            ok = view(json["bufferView"], &data, &size, &stride);
             if (ok) bytes.assign(data, data + size);
             // a broken image only costs the texture, not the model
             if (!ok) why = *error;
@@ -960,37 +969,80 @@ struct reader_t {
             why = "it has neither uri nor bufferView";
         }
 
-        int index = -1;
-        image_t decoded;
-        if (ok && !image_decode(bytes.data(), bytes.size(), name.c_str(), &decoded, &why)) ok = false;
-        if (!ok) {
-            warn(name + ": " + why + ", its materials get no texture");
-        } else {
-            if (normal_map) decoded = normal_map_from_normals(decoded, scale);
-            index = static_cast<int>(library->images.size());
-            library->images.push_back(std::move(decoded));
-            library->image_paths.push_back(name);
+        if (!ok || !image_decode(bytes.data(), bytes.size(), s.name.c_str(), &s.image, &why)) {
+            warn(s.name + ": " + why + ", its materials get no texture");
+            s.image = {};
+            return nullptr;
         }
-        loaded.emplace(key, index);
-        return index;
+        return &s.image;
+    }
+
+    /**
+     * @brief which images the ones in library->images were made from, how and with which numbers, to make each once
+     */
+    enum recipe_t : uint32_t { FROM_COLOR, FROM_NORMALS, FROM_SURFACE, CONVERTED_COLOR, CONVERTED_SURFACE };
+    std::map<std::vector<uint32_t>, int> made;
+
+    template <typename Make>
+    int add_image(const std::vector<uint32_t> &recipe, const size_t first_source, material_library_t *library, const Make &make) {
+        const auto entry = made.try_emplace(recipe, static_cast<int>(library->images.size()));
+        if (entry.second) {
+            library->images.push_back(make());
+            library->image_paths.push_back(sources[first_source].name);
+        }
+        return entry.first->second;
+    }
+
+    /**
+     * @brief an image as it is
+     */
+    int add_plain_image(const int source_index, material_library_t *library) {
+        const size_t index = static_cast<size_t>(source_index);
+        return add_image({FROM_COLOR, static_cast<uint32_t>(index)}, index, library, [&] { return sources[index].image; });
+    }
+
+    /**
+     * @brief a surface map of the occlusion and the roughness and metallic image of a material, -1 for none
+     */
+    int add_surface_image(const int occlusion, const float occlusion_strength, const int roughness, material_library_t *library) {
+        if (occlusion < 0 && roughness < 0) return -1;
+        // most files have the occlusion in the red channel of the other image, which has nothing else there. then it is
+        // what the shader wants already
+        if (occlusion == roughness && occlusion_strength == 1.0f) return add_plain_image(roughness, library);
+
+        const float strength = occlusion >= 0 ? occlusion_strength : 1.0f;
+        return add_image({FROM_SURFACE, static_cast<uint32_t>(roughness), static_cast<uint32_t>(occlusion), bits_of(strength)},
+                         static_cast<size_t>(roughness >= 0 ? roughness : occlusion), library,
+                         [&] { return surface_map_build({decoded(occlusion), 16}, strength, {decoded(roughness), 8}, {decoded(roughness), 0}); });
+    }
+
+    /**
+     * @brief the image of a source, null for -1
+     */
+    const image_t *decoded(const int source_index) const { return source_index >= 0 ? &sources[static_cast<size_t>(source_index)].image : nullptr; }
+
+    static uint32_t bits_of(const float v) {
+        uint32_t bits;
+        std::memcpy(&bits, &v, sizeof(bits));
+        return bits;
     }
 
     /**
      * @brief the image of a textureInfo, the set of texture coordinates it is read with and its KHR_texture_transform
      * @param material the material in warnings, "material 3" or "material Wood"
+     * @return false when there is none that could be read
      */
-    int texture_of(const json_t &info, const bool normal_map, const float scale, const std::string &material,
-                   material_library_t *library, material_uv_t *uv) {
+    bool texture_of(const json_t &info, const std::string &material, size_t *image, texture_uv_t *uv) {
         size_t texture;
         if (!get_index(info["index"], doc["textures"].size(), &texture)) {
             warn(material + " names a texture that doesn't exist");
-            return -1;
+            return false;
         }
         const json_t &transform = info["extensions"]["KHR_texture_transform"];
         uint64_t texcoord;
         if (!get_size(transform["texCoord"].is_null() ? info["texCoord"] : transform["texCoord"], 0, &texcoord) || texcoord >= MAX_TEXCOORD_SETS) {
             warn(material + " names a set of texture coordinates past TEXCOORD_7, its texture is left out");
-            return -1;
+            return false;
         }
         uv->set = static_cast<int>(texcoord);
 
@@ -1003,10 +1055,28 @@ struct reader_t {
         const double c = std::isfinite(rotation) ? std::cos(rotation) : 1.0;
         const double s = std::isfinite(rotation) ? std::sin(rotation) : 0.0;
         uv->transform = {{c * scaling[0], s * scaling[1], offset[0], -s * scaling[0], c * scaling[1], offset[1]}};
-        return texture_image(texture, normal_map, scale, library);
+
+        if (!get_index(doc["textures"][texture]["source"], doc["images"].size(), image)) {
+            warn("texture " + number_text(texture) + " has no PNG or JPEG image (KTX2 and WebP are not supported), its materials get no texture");
+            return false;
+        }
+        return source(*image) != nullptr;
+    }
+
+    /**
+     * @brief a number of a material from 0 to 1, fallback when it isn't there
+     */
+    static float share_of(const json_t &json, const double fallback) {
+        const double v = json.number_or(fallback);
+        return std::isfinite(v) ? static_cast<float>(std::max(0.0, std::min(v, 1.0))) : static_cast<float>(fallback);
     }
 
     void add_materials(material_library_t *library, std::vector<std::string> *names) {
+        // what the glTF specification says a material without any numbers is like
+        library->default_surface.metallic = 1.0f;
+        library->default_surface.roughness = 1.0f;
+
+        sources.resize(doc["images"].size());
         const json_t &materials = doc["materials"];
         for (size_t i = 0; i < materials.size(); ++i) {
             const json_t &json = materials[i];
@@ -1015,38 +1085,70 @@ struct reader_t {
             const std::string label = named ? "material " + name : name; // in warnings
             names->push_back(name);
 
-            // the base color of the metal and roughness model. a material of the older specular and glossiness model
-            // without one has its diffuse color: OpenRast shades without specular light, the diffuse color is what
-            // the base color stands for there
+            // the image of a texture the material has, -1 when there is none or it can't be used. all of them are read
+            // with the texture coordinates of the first one
+            material_use_t use;
+            const char *first = nullptr;
+            const auto image_of = [&](const json_t &info, const char *what) {
+                size_t image;
+                texture_uv_t uv;
+                if (!info.is_object() || !texture_of(info, label, &image, &uv)) return -1;
+                if (!first) {
+                    first = what;
+                    use.uv = uv;
+                } else if (uv.set != use.uv.set) {
+                    warn(label + " reads its " + what + " with other texture coordinates than its " + first + ", the " + what + " is left out");
+                    return -1;
+                } else if (!std::equal(std::begin(uv.transform.m), std::end(uv.transform.m), std::begin(use.uv.transform.m))) {
+                    warn(label + " has another KHR_texture_transform on its " + what + " than on its " + first + ", it uses the " + first + "'s");
+                }
+                return static_cast<int>(image);
+            };
+
+            // the metallic and roughness model, or the older specular and glossiness one when the material only has that
             material_t material;
-            material_uv_t uv;
             const json_t &pbr = json["pbrMetallicRoughness"];
             const json_t &glossy = json["extensions"]["KHR_materials_pbrSpecularGlossiness"];
-            const bool diffuse = glossy.is_object() && pbr["baseColorFactor"].is_null() && pbr["baseColorTexture"].is_null();
-            const json_t &factor_json = diffuse ? glossy["diffuseFactor"] : pbr["baseColorFactor"];
-            const json_t &texture_json = diffuse ? glossy["diffuseTexture"] : pbr["baseColorTexture"];
+            const bool convert = glossy.is_object() && pbr["baseColorFactor"].is_null() && pbr["baseColorTexture"].is_null();
             double factor[4] = {1.0, 1.0, 1.0, 1.0};
-            if (get_numbers(factor_json, 4, factor)) {
-                material.diffuse = {linear_to_srgb(factor[0]), linear_to_srgb(factor[1]), linear_to_srgb(factor[2])};
-            }
-            if (texture_json.is_object()) material.image = texture_of(texture_json, false, 1.0f, label, library, &uv);
+            const bool has_factor = get_numbers(convert ? glossy["diffuseFactor"] : pbr["baseColorFactor"], 4, factor);
+            const int color = image_of(convert ? glossy["diffuseTexture"] : pbr["baseColorTexture"], "texture");
+            if (!convert && has_factor) material.diffuse = {linear_to_srgb(factor[0]), linear_to_srgb(factor[1]), linear_to_srgb(factor[2])};
+            if (!convert && color >= 0) material.image = add_plain_image(color, library);
 
             const json_t &normal = json["normalTexture"];
-            if (normal.is_object()) {
-                material_uv_t normal_uv;
-                const float scale = static_cast<float>(normal["scale"].number_or(1.0));
-                material.normal_image = texture_of(normal, true, std::isfinite(scale) ? scale : 1.0f, label, library, &normal_uv);
-                if (material.image < 0) {
-                    uv = normal_uv;
-                } else if (material.normal_image >= 0 && normal_uv.set != uv.set) {
-                    // one set of texture coordinates per material, the texture's
-                    warn(label + " reads its normal map with other texture coordinates than its texture, the normal map is left out");
-                    material.normal_image = -1;
-                } else if (material.normal_image >= 0 &&
-                           !std::equal(std::begin(normal_uv.transform.m), std::end(normal_uv.transform.m), std::begin(uv.transform.m))) {
-                    // and one transform of them
-                    warn(label + " has another KHR_texture_transform on its normal map than on its texture, it uses the texture's");
-                }
+            const int normals = image_of(normal, "normal map");
+            if (normals >= 0) {
+                const float number = static_cast<float>(normal["scale"].number_or(1.0));
+                const float scale = std::isfinite(number) ? number : 1.0f;
+                material.normal_image = add_image({FROM_NORMALS, static_cast<uint32_t>(normals), bits_of(scale)}, static_cast<size_t>(normals), library,
+                                                  [&] { return normal_map_from_normals(*decoded(normals), scale); });
+            }
+
+            // the first map says which texture coordinates count, so the order of these lines matters
+            const int shine = image_of(convert ? glossy["specularGlossinessTexture"] : pbr["metallicRoughnessTexture"], convert ? "specular map" : "roughness map");
+            const float occlusion_strength = share_of(json["occlusionTexture"]["strength"], 1.0);
+            const int occlusion = occlusion_strength > 0.0f ? image_of(json["occlusionTexture"], "occlusion map") : -1;
+            if (convert) {
+                add_specular_glossiness(glossy, factor, color, shine, occlusion, occlusion_strength, library, &material);
+            } else {
+                material.surface.metallic = share_of(pbr["metallicFactor"], 1.0);
+                material.surface.roughness = share_of(pbr["roughnessFactor"], 1.0);
+                material.surface.surface_map = add_surface_image(occlusion, occlusion_strength, shine, library);
+            }
+
+            // the light it gives off. without a color there is none, whatever the texture says
+            double emissive[3] = {0.0, 0.0, 0.0};
+            get_numbers(json["emissiveFactor"], 3, emissive);
+            const double strength = json["extensions"]["KHR_materials_emissive_strength"]["emissiveStrength"].number_or(1.0);
+            const auto light = [&](const double c) { return static_cast<float>(std::max(0.0, std::min(c * (std::isfinite(strength) ? strength : 1.0), 1e6))); };
+            const vec3f_t emitted = {light(emissive[0]), light(emissive[1]), light(emissive[2])};
+            if (emitted.x > 0.0f || emitted.y > 0.0f || emitted.z > 0.0f) {
+                const json_t &emissive_json = json["emissiveTexture"];
+                const int image = image_of(emissive_json, "emissive map");
+                if (image >= 0) material.surface.emissive_map = add_plain_image(image, library);
+                // a map that is missing only had some places shine, not everything
+                if (image >= 0 || !emissive_json.is_object()) material.surface.emissive = emitted;
             }
 
             // a cutout: solid where the alpha of the factor times the texture is at least alphaCutoff. the
@@ -1058,7 +1160,7 @@ struct reader_t {
                 if (!(cutoff >= 0.0) || !std::isfinite(cutoff)) {
                     warn(label + " has a bad alphaCutoff, it is drawn solid");
                 } else if (alpha < cutoff) {
-                    uv.hidden = true;
+                    use.hidden = true;
                 } else if (material.image >= 0 && cutoff > 0.0) {
                     material.alpha_cutoff = static_cast<float>(cutoff / alpha);
                 }
@@ -1068,8 +1170,61 @@ struct reader_t {
 
             // the texture coordinates carry the transform, see add_primitive()
             library->materials.push_back(material);
-            material_uvs.push_back(uv);
+            material_uses.push_back(use);
         }
+        sources = {}; // what the materials need of them is in the library now
+    }
+
+    /**
+     * @brief a material of the specular and glossiness model (KHR_materials_pbrSpecularGlossiness)
+     * @param diffuse its diffuseFactor
+     * @param color, specular, occlusion its images, -1 for none
+     */
+    void add_specular_glossiness(const json_t &json, const double (&diffuse)[4], const int color, const int specular, const int occlusion,
+                                 const float occlusion_strength, material_library_t *library, material_t *material) {
+        const auto linear = [](const double v) { return static_cast<float>(std::max(0.0, std::min(v, 1.0))); };
+        double mirrored[3] = {1.0, 1.0, 1.0};
+        get_numbers(json["specularFactor"], 3, mirrored);
+        specular_glossiness_t s;
+        s.diffuse = {linear(diffuse[0]), linear(diffuse[1]), linear(diffuse[2])};
+        s.specular = {linear(mirrored[0]), linear(mirrored[1]), linear(mirrored[2])};
+        s.glossiness = share_of(json["glossinessFactor"], 1.0);
+        s.diffuse_image = decoded(color);
+        s.specular_image = decoded(specular);
+
+        surface_t &surface = material->surface;
+        const vec3f_t base = metallic_from_specular(s.diffuse, s.specular, &surface.metallic);
+        surface.roughness = 1.0f - s.glossiness;
+        if (specular < 0 && (color < 0 || surface.metallic == 0.0f)) {
+            // one specular color for all of it: either there are no images, or it is no metal whatever the diffuse color is
+            material->diffuse = {linear_to_srgb(base.x), linear_to_srgb(base.y), linear_to_srgb(base.z)};
+            if (color >= 0) material->image = add_plain_image(color, library);
+            surface.surface_map = add_surface_image(occlusion, occlusion_strength, -1, library);
+            return;
+        }
+
+        // the images get the numbers of the material too
+        image_t base_image, surface_image;
+        const auto convert = [&] {
+            if (base_image.pixels.empty()) metallic_from_specular(s, &base_image, &surface_image);
+        };
+        std::vector<uint32_t> recipe = {CONVERTED_COLOR, static_cast<uint32_t>(color), static_cast<uint32_t>(specular), bits_of(s.diffuse.x),
+                                        bits_of(s.diffuse.y), bits_of(s.diffuse.z), bits_of(s.specular.x), bits_of(s.specular.y), bits_of(s.specular.z),
+                                        bits_of(s.glossiness)};
+        const size_t first = static_cast<size_t>(color >= 0 ? color : specular);
+        material->image = add_image(recipe, first, library, [&] {
+            convert();
+            return base_image;
+        });
+        recipe[0] = CONVERTED_SURFACE;
+        recipe.push_back(static_cast<uint32_t>(occlusion));
+        recipe.push_back(bits_of(occlusion_strength));
+        surface.surface_map = add_image(recipe, first, library, [&] {
+            convert();
+            return occlusion >= 0 ? surface_map_build({decoded(occlusion), 16}, occlusion_strength, {&surface_image, 8}, {&surface_image, 0}) : surface_image;
+        });
+        surface.metallic = 1.0f;
+        surface.roughness = 1.0f;
     }
 };
 
@@ -1139,7 +1294,7 @@ bool parse(const uint8_t *data, const size_t size, const std::string &directory,
         return false;
     }
 
-    reader_t reader{doc, directory, bin, bin_size, warnings, error, max_triangles, {}, {}, {}, 0, {}, {}};
+    reader_t reader{doc, directory, bin, bin_size, warnings, error, max_triangles, {}, {}, {}, 0, {}, {}, {}};
 
     // extensions a file can't be read without: those OpenRast reads, those it can show the model without (saying
     // what is left out), and the others: compressed meshes, for example, can't be shown at all
@@ -1148,7 +1303,7 @@ bool parse(const uint8_t *data, const size_t size, const std::string &directory,
         if (!required[i].is_string()) continue; // names nothing
         const std::string &extension = required[i].string;
         if (extension == "KHR_mesh_quantization" || extension == "KHR_texture_transform" || extension == "EXT_mesh_gpu_instancing" ||
-            extension == "KHR_materials_pbrSpecularGlossiness") {
+            extension == "KHR_materials_pbrSpecularGlossiness" || extension == "KHR_materials_emissive_strength") {
             continue;
         }
         if (extension.compare(0, 14, "KHR_materials_") == 0) {

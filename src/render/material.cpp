@@ -6,11 +6,13 @@
 #include "material.hpp"
 #include "c_numbers.hpp"
 #include "normal_map.hpp"
+#include "surface_map.hpp"
 #include <dirent.h>
 #include <sys/stat.h>
 #include <algorithm>
 #include <cerrno>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
@@ -42,22 +44,26 @@ bool parse_float(const std::string &token, float *out) {
 }
 
 /**
- * @brief what a texture statement of an mtl file says
+ * @brief the numbers after a keyword, Kd r g b for example
+ * @return false when there are fewer or one of them isn't a number
  */
-struct texture_statement_t {
-    std::string file;
-    vec2f_t scale = {1.0f, 1.0f};
-    vec2f_t offset = {0.0f, 0.0f};
-    float bump_multiplier = 1.0f;
-    char channel = 0; // -imfchan, 0 when not given
-};
+template <size_t N>
+bool parse_numbers(const std::vector<std::string> &tokens, float (&out)[N]) {
+    if (tokens.size() < N + 1) return false;
+    for (size_t i = 0; i < N; ++i) {
+        if (!parse_float(tokens[i + 1], &out[i])) return false;
+    }
+    return true;
+}
 
 /**
- * @brief map_Kd [options] file and the like: takes the -s, -o and -bm options, skips the others with their
+ * @brief map_Kd [options] file and the like: takes the -s, -o, -imfchan and -bm options, skips the others with their
  *        arguments. whatever is left is the file name, it can contain blanks
+ * @param bump_multiplier when not null, gets -bm, 1 without one
  */
-texture_statement_t parse_texture_statement(const std::vector<std::string> &tokens) {
-    texture_statement_t statement;
+mtl_map_t parse_map(const std::vector<std::string> &tokens, float *bump_multiplier = nullptr) {
+    mtl_map_t map;
+    if (bump_multiplier) *bump_multiplier = 1.0f;
     size_t i = 1;
     while (i < tokens.size() && tokens[i].size() > 1 && tokens[i][0] == '-' && !std::isdigit(static_cast<unsigned char>(tokens[i][1])) && tokens[i][1] != '.') {
         const std::string &option = tokens[i++];
@@ -67,7 +73,7 @@ texture_statement_t parse_texture_statement(const std::vector<std::string> &toke
         int count = 0;
         if (option == "-blendu" || option == "-blendv" || option == "-clamp" || option == "-cc" || option == "-imfchan" ||
             option == "-type" || option == "-texres") {
-            if (option == "-imfchan" && i < tokens.size() && tokens[i].size() == 1) statement.channel = tokens[i][0];
+            if (option == "-imfchan" && i < tokens.size() && tokens[i].size() == 1) map.channel = tokens[i][0];
             if (i < tokens.size()) ++i; // one word argument
             continue;
         }
@@ -76,21 +82,64 @@ texture_statement_t parse_texture_statement(const std::vector<std::string> &toke
             ++i;
         }
 
-        if (option == "-s" && count >= 1) statement.scale = {numbers[0], count >= 2 ? numbers[1] : 1.0f};
-        if (option == "-o" && count >= 1) statement.offset = {numbers[0], count >= 2 ? numbers[1] : 0.0f};
-        if (option == "-bm" && count >= 1) statement.bump_multiplier = numbers[0];
+        if (option == "-s" && count >= 1) map.uv_scale = {numbers[0], count >= 2 ? numbers[1] : 1.0f};
+        if (option == "-o" && count >= 1) map.uv_offset = {numbers[0], count >= 2 ? numbers[1] : 0.0f};
+        if (option == "-bm" && count >= 1 && bump_multiplier) *bump_multiplier = numbers[0];
     }
 
-    std::string name;
     for (; i < tokens.size(); ++i) {
-        if (!name.empty()) name += ' ';
-        name += tokens[i];
+        if (!map.file.empty()) map.file += ' ';
+        map.file += tokens[i];
     }
-    for (char &c : name) {
+    for (char &c : map.file) {
         if (c == '\\') c = '/';
     }
-    statement.file = name;
-    return statement;
+    return map;
+}
+
+/**
+ * @brief the statements that say how shiny a material is, -1 for those it doesn't have
+ */
+struct shine_t {
+    float exponent = -1.0f;  // Ns
+    float roughness = -1.0f; // Pr
+    float metallic = -1.0f;  // Pm
+    float ambient = -1.0f;   // Ka, the average
+    float highlight = -1.0f; // Ks, the brightest channel
+    int illumination = -1;   // illum
+};
+
+/**
+ * @brief how rough and how metallic a material is, see mtl_material_t
+ * @param from_blender its file was written by Blender 3 or later, with the exporter that says its version in the first line
+ */
+void put_shine(const shine_t &shine, const bool from_blender, mtl_material_t *material) {
+    const auto share = [](const float v) { return v > 0.0f ? std::min(v, 1.0f) : 0.0f; };
+    if (shine.roughness >= 0.0f) {
+        material->roughness = share(shine.roughness);
+    } else if (shine.highlight == 0.0f || shine.illumination == 0 || shine.illumination == 1) {
+        material->roughness = 1.0f;
+    } else if (shine.exponent >= 0.0f) {
+        material->roughness = from_blender ? 1.0f - std::sqrt(share(shine.exponent / 1000.0f)) : std::pow(2.0f / (shine.exponent + 2.0f), 0.25f);
+    }
+
+    if (shine.metallic >= 0.0f) {
+        material->metallic = share(shine.metallic);
+    } else if (from_blender && (shine.illumination == 3 || shine.illumination == 6)) {
+        material->metallic = share(shine.ambient);
+    }
+}
+
+/**
+ * @brief the light a material gives off, linear, from the color of its Ke statement
+ * @note up to 1 it is a color of the screen like Kd, brighter ones only make sense as light
+ */
+vec3f_t emissive_light(const vec3f_t color) {
+    const auto light = [](const float c) {
+        if (!(c > 0.0f)) return 0.0f;
+        return c <= 0.04045f ? c / 12.92f : c < 1.0f ? std::pow((c + 0.055f) / 1.055f, 2.4f) : std::min(c, 1e6f);
+    };
+    return {light(color.x), light(color.y), light(color.z)};
 }
 
 bool is_file(const std::string &path) {
@@ -108,8 +157,23 @@ std::string file_name_of(const std::string &path) {
     return slash == std::string::npos ? path : path.substr(slash + 1);
 }
 
-bool same_transform(const vec2f_t a, const vec2f_t b) {
-    return a.x == b.x && a.y == b.y;
+bool same_transform(const mtl_map_t &a, const mtl_map_t &b) {
+    return a.uv_scale.x == b.uv_scale.x && a.uv_scale.y == b.uv_scale.y && a.uv_offset.x == b.uv_offset.x && a.uv_offset.y == b.uv_offset.y;
+}
+
+/**
+ * @brief the channel of a roughness or metallic map: the one -imfchan names. without it the image is gray, any channel will
+ *        do, or it has both of them in different channels
+ * @param packed where it is then, as glTF has it: 8 (green) for roughness, 0 (blue) for metallic
+ */
+image_channel_t map_channel(const image_t &image, const char channel, const int packed) {
+    switch (channel) {
+        case 'r': return {&image, 16};
+        case 'g': return {&image, 8};
+        case 'b': return {&image, 0};
+        case 'm': return {&image, 24};
+        default: return {&image, packed};
+    }
 }
 
 /**
@@ -152,8 +216,14 @@ std::string locate(const std::string &base_directory, const std::string &name) {
 std::vector<mtl_material_t> mtl_parse(const std::string &text) {
     const c_numbers_t c_numbers;
     std::vector<mtl_material_t> materials;
+    std::vector<shine_t> shines; // of the materials
     std::istringstream stream(text);
     std::string line;
+
+    // "# Blender 4.2.0 MTL File: 'scene.blend'". older exporters have no version there, and wrote Ns in other ways
+    constexpr char BLENDER[] = "# Blender ";
+    const bool from_blender = text.compare(0, sizeof(BLENDER) - 1, BLENDER) == 0 && text.size() > sizeof(BLENDER) - 1 &&
+                              std::isdigit(static_cast<unsigned char>(text[sizeof(BLENDER) - 1]));
 
     while (std::getline(stream, line)) {
         const size_t comment = line.find('#');
@@ -169,40 +239,57 @@ std::vector<mtl_material_t> mtl_parse(const std::string &text) {
             const size_t end = line.find_last_not_of(" \t\r");
             if (start != std::string::npos && end != std::string::npos && end >= start) material.name = line.substr(start, end - start + 1);
             materials.push_back(material);
+            shines.emplace_back();
             continue;
         }
         if (materials.empty()) continue;
 
         mtl_material_t &material = materials.back();
-        if (keyword == "Kd" && tokens.size() >= 4) {
-            float rgb[3];
-            if (parse_float(tokens[1], &rgb[0]) && parse_float(tokens[2], &rgb[1]) && parse_float(tokens[3], &rgb[2])) {
-                material.diffuse = {rgb[0], rgb[1], rgb[2]};
-            }
+        shine_t &shine = shines.back();
+        float number[1];
+        float rgb[3];
+        if (keyword == "Kd") {
+            if (parse_numbers(tokens, rgb)) material.diffuse = {rgb[0], rgb[1], rgb[2]};
+        } else if (keyword == "Ka") {
+            if (parse_numbers(tokens, rgb)) shine.ambient = (rgb[0] + rgb[1] + rgb[2]) / 3.0f;
+        } else if (keyword == "Ks") {
+            if (parse_numbers(tokens, rgb)) shine.highlight = std::max({rgb[0], rgb[1], rgb[2]});
+        } else if (keyword == "Ke") {
+            if (parse_numbers(tokens, rgb)) material.emissive = {rgb[0], rgb[1], rgb[2]};
+        } else if (keyword == "Ns") {
+            if (parse_numbers(tokens, number)) shine.exponent = number[0];
+        } else if (keyword == "Pr") {
+            if (parse_numbers(tokens, number)) shine.roughness = number[0];
+        } else if (keyword == "Pm") {
+            if (parse_numbers(tokens, number)) shine.metallic = number[0];
+        } else if (keyword == "illum") {
+            if (parse_numbers(tokens, number)) shine.illumination = number[0] >= 0.0f && number[0] <= 10.0f ? static_cast<int>(number[0]) : -1;
         } else if (keyword == "map_Kd") {
-            const texture_statement_t statement = parse_texture_statement(tokens);
-            material.diffuse_map = statement.file;
-            material.uv_scale = statement.scale;
-            material.uv_offset = statement.offset;
+            material.diffuse_map = parse_map(tokens);
         } else if (strcasecmp(keyword.c_str(), "map_Bump") == 0 || strcasecmp(keyword.c_str(), "bump") == 0 || keyword == "norm") {
             // an explicit normal map (norm) wins over a bump map that may hold heights
             const bool normal_map = keyword == "norm";
             if (material.bump_is_normal_map && !normal_map) continue;
-            const texture_statement_t statement = parse_texture_statement(tokens);
-            material.bump_map = statement.file;
+            material.bump_map = parse_map(tokens, &material.bump_multiplier);
             material.bump_is_normal_map = normal_map;
-            material.bump_multiplier = statement.bump_multiplier;
-            material.bump_uv_scale = statement.scale;
-            material.bump_uv_offset = statement.offset;
         } else if (keyword == "map_d") {
-            const texture_statement_t statement = parse_texture_statement(tokens);
-            material.alpha_map = statement.file;
-            material.alpha_channel = statement.channel;
-            material.alpha_uv_scale = statement.scale;
-            material.alpha_uv_offset = statement.offset;
+            material.alpha_map = parse_map(tokens);
+        } else if (keyword == "map_Pr") {
+            material.roughness_map = parse_map(tokens);
+        } else if (keyword == "map_Pm") {
+            material.metallic_map = parse_map(tokens);
+        } else if (keyword == "map_Ke") {
+            material.emissive_map = parse_map(tokens);
         }
     }
 
+    for (size_t i = 0; i < materials.size(); ++i) {
+        mtl_material_t &material = materials[i];
+        put_shine(shines[i], from_blender, &material);
+        // black times a map would be a lot of trouble for nothing: files without a Ke mean the colors of the map
+        const vec3f_t e = material.emissive;
+        if (!material.emissive_map.file.empty() && !(e.x > 0.0f) && !(e.y > 0.0f) && !(e.z > 0.0f)) material.emissive = {1.0f, 1.0f, 1.0f};
+    }
     return materials;
 }
 
@@ -332,6 +419,56 @@ bool materials_load(const char *obj_path, const obj_model *model, material_libra
         return index;
     };
 
+    // roughness and metallic maps, each combination once
+    struct surface_maps_t {
+        std::string roughness_path;
+        std::string metallic_path;
+        char roughness_channel;
+        char metallic_channel;
+        int image;
+        bool has_roughness; // the file could be read
+        bool has_metallic;
+    };
+    std::vector<surface_maps_t> surface_maps;
+
+    // puts them into one image in library->images
+    const auto load_surface_map = [&](const std::string &directory, const mtl_material_t &mtl, const char *material_name) -> surface_maps_t {
+        const auto locate_map = [&](const mtl_map_t &map, const char *kind) {
+            const std::string path = locate(directory, map.file);
+            if (path.empty() && !map.file.empty()) warnings->push_back(std::string(kind) + " map " + map.file + " of material " + material_name + " not found");
+            return path;
+        };
+        surface_maps_t maps = {locate_map(mtl.roughness_map, "roughness"), locate_map(mtl.metallic_map, "metallic"), mtl.roughness_map.channel,
+                               mtl.metallic_map.channel, -1, false, false};
+        for (const surface_maps_t &m : surface_maps) {
+            if (m.roughness_path == maps.roughness_path && m.metallic_path == maps.metallic_path && m.roughness_channel == maps.roughness_channel &&
+                m.metallic_channel == maps.metallic_channel) {
+                return m;
+            }
+        }
+
+        image_t images[2];
+        const auto load_map = [&](const std::string &path, const char *kind, image_t *image) {
+            std::string error;
+            if (path.empty()) return false;
+            if (image_load(path.c_str(), image, &error)) return true;
+            warnings->push_back(std::string(kind) + " map " + path + ": " + error);
+            return false;
+        };
+        const bool same_file = maps.roughness_path == maps.metallic_path;
+        maps.has_roughness = load_map(maps.roughness_path, "roughness", &images[0]);
+        maps.has_metallic = same_file ? maps.has_roughness : load_map(maps.metallic_path, "metallic", &images[1]);
+        if (maps.has_roughness || maps.has_metallic) {
+            const image_t &metallic = images[same_file ? 0 : 1];
+            maps.image = static_cast<int>(library->images.size());
+            library->images.push_back(surface_map_build({}, 0.0f, maps.has_roughness ? map_channel(images[0], maps.roughness_channel, 8) : image_channel_t{},
+                                                        maps.has_metallic ? map_channel(metallic, maps.metallic_channel, 0) : image_channel_t{}));
+            library->image_paths.push_back(maps.has_roughness ? maps.roughness_path : maps.metallic_path);
+        }
+        surface_maps.push_back(maps);
+        return maps;
+    };
+
     // cutout textures, each combination once: the color of map_Kd (white without one) and the alpha of map_d
     struct cutout_t {
         std::string color_path;
@@ -395,35 +532,56 @@ bool materials_load(const char *obj_path, const obj_model *model, material_libra
         const mtl_material_t &mtl = source->material;
         material.diffuse = mtl.diffuse;
 
-        // the texture: map_Kd, for a cutout with the alpha of map_d, which also makes one on its own (white). its
-        // texture coordinates are those of the first of them
-        const bool cutout = !mtl.alpha_map.empty();
-        const bool textured = cutout || !mtl.diffuse_map.empty();
-        const char *texture_keyword = mtl.diffuse_map.empty() ? "map_d" : "map_Kd";
-        material.uv_scale = mtl.diffuse_map.empty() && cutout ? mtl.alpha_uv_scale : mtl.uv_scale;
-        material.uv_offset = mtl.diffuse_map.empty() && cutout ? mtl.alpha_uv_offset : mtl.uv_offset;
-        if (cutout && !mtl.diffuse_map.empty() &&
-            (!same_transform(mtl.uv_scale, mtl.alpha_uv_scale) || !same_transform(mtl.uv_offset, mtl.alpha_uv_offset))) {
-            warnings->push_back(std::string("the alpha map of material ") + name + " has other -s or -o options than its map_Kd, it uses those of map_Kd");
-        }
-        if (cutout) {
-            const int image = cutout_texture(source->directory, mtl.diffuse_map, mtl.alpha_map, mtl.alpha_channel, name);
+        // the -s and -o of the first map a material has count for all of them
+        const mtl_map_t *first = nullptr;
+        const char *first_name = nullptr;
+        const auto use = [&](const mtl_map_t &map, const char *map_name, const char *statement) {
+            if (map.file.empty()) return false;
+            if (!first) {
+                first = &map;
+                first_name = statement;
+                material.uv_scale = map.uv_scale;
+                material.uv_offset = map.uv_offset;
+            } else if (!same_transform(map, *first)) {
+                warnings->push_back(std::string("the ") + map_name + " of material " + name + " has other -s or -o options than its " + first_name +
+                                    ", it uses those of " + first_name);
+            }
+            return true;
+        };
+
+        // the texture: map_Kd, for a cutout with the alpha of map_d, which also makes one on its own (white)
+        const bool textured = use(mtl.diffuse_map, "texture", "map_Kd");
+        if (use(mtl.alpha_map, "alpha map", "map_d")) {
+            const int image = cutout_texture(source->directory, mtl.diffuse_map.file, mtl.alpha_map.file, mtl.alpha_map.channel, name);
             if (image >= 0) {
                 material.image = image;
                 material.alpha_cutoff = 0.5f;
             }
         }
-        if (material.image < 0 && !mtl.diffuse_map.empty()) material.image = load_texture(source->directory, mtl.diffuse_map, name, false, false, 1.0f);
+        if (textured && material.image < 0) material.image = load_texture(source->directory, mtl.diffuse_map.file, name, false, false, 1.0f);
 
-        if (mtl.bump_map.empty()) continue;
-        if (!textured) {
-            material.uv_scale = mtl.bump_uv_scale;
-            material.uv_offset = mtl.bump_uv_offset;
-        } else if (!same_transform(material.uv_scale, mtl.bump_uv_scale) || !same_transform(material.uv_offset, mtl.bump_uv_offset)) {
-            warnings->push_back(std::string("the bump map of material ") + name + " has other -s or -o options than its " + texture_keyword +
-                                ", it uses those of " + texture_keyword);
+        if (use(mtl.bump_map, "bump map", "bump map")) {
+            material.normal_image = load_texture(source->directory, mtl.bump_map.file, name, true, mtl.bump_is_normal_map, mtl.bump_multiplier);
         }
-        material.normal_image = load_texture(source->directory, mtl.bump_map, name, true, mtl.bump_is_normal_map, mtl.bump_multiplier);
+
+        // how it reflects light, a map takes the place of its number
+        surface_t &surface = material.surface;
+        surface.roughness = mtl.roughness;
+        surface.metallic = mtl.metallic;
+        surface.emissive = emissive_light(mtl.emissive);
+        const bool rough_map = use(mtl.roughness_map, "roughness map", "map_Pr");
+        const bool metal_map = use(mtl.metallic_map, "metallic map", "map_Pm");
+        if (rough_map || metal_map) {
+            const surface_maps_t maps = load_surface_map(source->directory, mtl, name);
+            surface.surface_map = maps.image;
+            if (maps.has_roughness) surface.roughness = 1.0f;
+            if (maps.has_metallic) surface.metallic = 1.0f;
+        }
+        if (use(mtl.emissive_map, "emissive map", "map_Ke")) {
+            surface.emissive_map = load_texture(source->directory, mtl.emissive_map.file, name, false, false, 1.0f);
+            // without its map a material would shine all over
+            if (surface.emissive_map < 0) surface.emissive = {0.0f, 0.0f, 0.0f};
+        }
     }
 
     return true;

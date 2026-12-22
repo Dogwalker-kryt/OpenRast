@@ -8,9 +8,12 @@
 #include "test_common.hpp"
 #include "../src/gltf/gltf.hpp"
 #include "../src/gltf/json.hpp"
+#include "../src/image/deflate.hpp"
 #include "../src/image/image.hpp"
+#include "../src/image/inflate.hpp"
 #include "../src/render/material.hpp"
 #include "../src/render/mesh.hpp"
+#include "../src/render/surface_map.hpp"
 #include <clocale>
 #include <cmath>
 #include <cstdint>
@@ -521,6 +524,44 @@ std::vector<uint8_t> png_of(const std::vector<uint32_t> &pixels, const uint32_t 
     return png;
 }
 
+/**
+ * @brief a png with an alpha channel, which png_encode() leaves out. not compressed, at most 65535 bytes
+ */
+std::vector<uint8_t> rgba_png_of(const std::vector<uint32_t> &pixels, const uint32_t width, const uint32_t height) {
+    std::vector<uint8_t> png = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
+    const auto u32 = [](std::vector<uint8_t> *to, const uint32_t v) {
+        for (int shift = 24; shift >= 0; shift -= 8) to->push_back(static_cast<uint8_t>(v >> shift));
+    };
+    const auto chunk = [&](const char *type, const std::vector<uint8_t> &data) {
+        u32(&png, static_cast<uint32_t>(data.size()));
+        const size_t start = png.size();
+        png.insert(png.end(), type, type + 4);
+        png.insert(png.end(), data.begin(), data.end());
+        u32(&png, crc32(png.data() + start, png.size() - start));
+    };
+    std::vector<uint8_t> header;
+    u32(&header, width);
+    u32(&header, height);
+    header.insert(header.end(), {8, 6, 0, 0, 0}); // 8 bits, rgba
+
+    std::vector<uint8_t> rows;
+    for (uint32_t y = 0; y < height; ++y) {
+        rows.push_back(0); // no filter
+        for (uint32_t x = 0; x < width; ++x) {
+            const uint32_t p = pixels[y * width + x];
+            for (const int shift : {16, 8, 0, 24}) rows.push_back(static_cast<uint8_t>(p >> shift));
+        }
+    }
+    const uint32_t n = static_cast<uint32_t>(rows.size());
+    std::vector<uint8_t> data = {0x78, 0x01, 1, static_cast<uint8_t>(n), static_cast<uint8_t>(n >> 8), static_cast<uint8_t>(~n), static_cast<uint8_t>(~n >> 8)};
+    data.insert(data.end(), rows.begin(), rows.end());
+    u32(&data, adler32(rows.data(), rows.size()));
+    chunk("IHDR", header);
+    chunk("IDAT", data);
+    chunk("IEND", {});
+    return png;
+}
+
 void test_materials() {
     // a .glb with a png inside: base colors, a texture with KHR_texture_transform, normal maps of two strengths
     doc_t d;
@@ -547,7 +588,7 @@ void test_materials() {
     d.meshes.push_back("{\"primitives\":[" + primitives + "]}");
     d.nodes.push_back("{\"mesh\":0}");
     d.scenes = "[{\"nodes\":[0]}]";
-    d.extra = "\"extensionsRequired\":[\"KHR_texture_transform\",\"KHR_materials_emissive_strength\"],";
+    d.extra = "\"extensionsRequired\":[\"KHR_texture_transform\",\"KHR_materials_emissive_strength\",\"KHR_materials_clearcoat\"],";
 
     loaded_t l(d.glb());
     CHECK(l.ok, "%s", l.error.c_str());
@@ -583,7 +624,7 @@ void test_materials() {
     // what is left out says so
     // texCoord 1 reads TEXCOORD_1, which this primitive lacks: no texture coordinates for it
     CHECK(library.materials[4].image == 0 && l.model.corners[12].vt == OBJ_IDX_NONE && l.model.corners[9].vt != OBJ_IDX_NONE, "texCoord 1");
-    CHECK(l.warned("KHR_materials_emissive_strength"), "material extension");
+    CHECK(l.warned("KHR_materials_clearcoat") && !l.warned("KHR_materials_emissive_strength"), "material extensions");
     CHECK(l.model.faces[5].material == OBJ_IDX_NONE && l.warned("names a material that doesn't exist"), "material 9");
     CHECK(l.model.faces[1].material == 1 && l.model.faces[4].material == 4, "face materials");
 
@@ -897,7 +938,7 @@ void test_texture_rotation() {
     doc_t d;
     const size_t positions = d.floats({0, 0, 0, 1, 0, 0, 0, 1, 0}, "VEC3");
     const size_t texcoords = d.floats({0, 0, 1, 0, 0, 1}, "VEC2");
-    d.images.push_back("{\"uri\":\"missing.png\"}");
+    d.images.push_back("{\"bufferView\":" + text_of(d.view_of_bytes(png_of({0xFFFFFFFFu}, 1, 1))) + "}");
     d.textures.push_back("{\"source\":0}");
     d.materials.push_back("{\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0,\"extensions\":{\"KHR_texture_transform\":"
                           "{\"rotation\":1.5707963267948966,\"offset\":[0.5,0],\"scale\":[2,1]}}}}}");
@@ -961,23 +1002,149 @@ void test_texcoord_sets() {
     CHECK(l.library.materials[2].image == -1 && l.warned("past TEXCOORD_7"), "set 8");
 }
 
-void test_specular_glossiness() {
-    // the older material model: its diffuse color is the base color
+void test_surfaces() {
+    // how materials reflect light: the numbers, and the images they come in
     doc_t d;
-    const size_t positions = d.floats({0, 0, 0, 1, 0, 0, 0, 1, 0}, "VEC3");
-    d.mesh("\"POSITION\":" + text_of(positions), ",\"material\":0");
-    d.materials.push_back("{\"extensions\":{\"KHR_materials_pbrSpecularGlossiness\":{\"diffuseFactor\":[0.25,0.5,0,1],\"glossinessFactor\":0.5}},"
-                          "\"pbrMetallicRoughness\":{\"metallicFactor\":0}}");
+    const std::vector<uint32_t> colors = {0xFFFF0000u, 0xFF00FF00u, 0xFF0000FFu, 0xFFFFFFFFu};
+    const std::vector<uint32_t> packed = {0xFF102030u, 0xFF405060u, 0xFF708090u, 0xFFA0B0C0u};
+    const std::vector<uint32_t> occlusion = {0xFF000000u, 0xFF646464u, 0xFFC8C8C8u, 0xFFFFFFFFu, 0xFF000000u, 0xFF646464u, 0xFFC8C8C8u, 0xFFFFFFFFu,
+                                             0xFF000000u, 0xFF646464u, 0xFFC8C8C8u, 0xFFFFFFFFu, 0xFF000000u, 0xFF646464u, 0xFFC8C8C8u, 0xFFFFFFFFu};
+    for (const std::vector<uint8_t> &png : {png_of(colors, 2, 2), png_of(packed, 2, 2), png_of(occlusion, 4, 4)}) {
+        d.images.push_back("{\"bufferView\":" + text_of(d.view_of_bytes(png)) + "}");
+        d.textures.push_back("{\"source\":" + text_of(d.textures.size()) + "}");
+    }
+    d.images.push_back("{\"uri\":\"missing.png\"}");
+    d.textures.push_back("{\"source\":3}");
+    const char *roughness = "\"pbrMetallicRoughness\":{\"metallicRoughnessTexture\":{\"index\":1}}";
+    d.materials = {
+        "{}",
+        "{\"pbrMetallicRoughness\":{\"metallicFactor\":0.25,\"roughnessFactor\":0.75},\"emissiveFactor\":[1,0.5,0],"
+        "\"extensions\":{\"KHR_materials_emissive_strength\":{\"emissiveStrength\":4}}}",
+        "{" + std::string(roughness) + "}",
+        "{" + std::string(roughness) + ",\"occlusionTexture\":{\"index\":1}}",
+        "{" + std::string(roughness) + ",\"occlusionTexture\":{\"index\":2,\"strength\":0.5}}",
+        "{\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0}},\"occlusionTexture\":{\"index\":2,\"texCoord\":1}}",
+        "{\"emissiveTexture\":{\"index\":0}}",
+        "{\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0}},\"emissiveTexture\":{\"index\":0},\"emissiveFactor\":[0.5,1,1]}",
+        "{\"emissiveTexture\":{\"index\":3},\"emissiveFactor\":[1,1,1]}",
+        "{" + std::string(roughness) + ",\"occlusionTexture\":{\"index\":2,\"strength\":0.5}}",
+        "{\"occlusionTexture\":{\"index\":2,\"strength\":0}}",
+        "{\"pbrMetallicRoughness\":{\"metallicFactor\":-3,\"roughnessFactor\":\"rough\"},\"emissiveFactor\":[-1,1e300,0.5],\"emissiveTexture\":7}",
+        "{\"occlusionTexture\":{\"index\":2}}",
+        "{" + std::string(roughness) + ",\"occlusionTexture\":{\"index\":2}}",
+        "{" + std::string(roughness) + ",\"occlusionTexture\":{\"index\":1,\"strength\":0.5}}",
+    };
+    const std::string attributes = "{\"POSITION\":" + text_of(d.floats({0, 0, 0, 1, 0, 0, 0, 1, 0}, "VEC3")) + ",\"TEXCOORD_0\":" +
+                                   text_of(d.floats({0, 0, 1, 0, 0, 1}, "VEC2")) + "}";
+    d.meshes.push_back("{\"primitives\":[{\"attributes\":" + attributes + "},{\"attributes\":" + attributes + ",\"material\":4},{\"attributes\":" + attributes +
+                       ",\"material\":7}]}");
+    d.extra = "\"extensionsRequired\":[\"KHR_materials_emissive_strength\"],";
+    loaded_t l(d.glb());
+    CHECK(l.ok && l.library.materials.size() == 15, "surfaces: %s", l.error.c_str());
+    if (!l.ok || l.library.materials.size() != 15) return;
+    const auto surface = [&l](const size_t material) { return l.library.materials[material].surface; };
+    const auto pixels = [&l](const int image) { return image >= 0 ? l.library.images[static_cast<size_t>(image)].pixels : std::vector<uint32_t>(); };
+
+    // a material that says nothing is a dull white metal, and so is what has no material
+    CHECK(surface(0).metallic == 1.0f && surface(0).roughness == 1.0f && surface(0).surface_map == -1 && surface(0).emissive.x == 0.0f, "surfaces: the default");
+    CHECK(l.library.default_surface.metallic == 1.0f && l.library.default_surface.roughness == 1.0f, "surfaces: without a material");
+    CHECK(surface(1).metallic == 0.25f && surface(1).roughness == 0.75f && near(surface(1).emissive, {4, 2, 0}), "surfaces: numbers");
+
+    // the red of a roughness map means nothing, unless it is the occlusion map as well
+    CHECK(pixels(surface(2).surface_map) == (std::vector<uint32_t>{0xFFFF2030u, 0xFFFF5060u, 0xFFFF8090u, 0xFFFFB0C0u}), "surfaces: roughness map");
+    CHECK(pixels(surface(3).surface_map) == packed, "surfaces: one image for both");
+    // another image for the occlusion, bigger and only half as strong
+    const std::vector<uint32_t> both = pixels(surface(4).surface_map);
+    CHECK(both.size() == 16 && both[0] == 0xFF802030u && (both[1] & 0xFFFF0000u) == 0xFFB20000u && (both[3] & 0xFFFFu) == 0x5060u && both[15] == 0xFFFFB0C0u,
+          "surfaces: two images, %zu texels, %08x %08x", both.size(), both.empty() ? 0 : both[0], both.empty() ? 0 : both[1]);
+    CHECK(surface(9).surface_map == surface(4).surface_map, "surfaces: the same images were put together again");
+    CHECK(pixels(surface(13).surface_map).size() == 16 && pixels(surface(13).surface_map)[0] == 0xFF002030u, "surfaces: the same images, the occlusion twice as strong");
+    CHECK(pixels(surface(14).surface_map) == (std::vector<uint32_t>{0xFF882030u, 0xFFA05060u, 0xFFB88090u, 0xFFD0B0C0u}), "surfaces: one image for both, half as strong");
+    CHECK(surface(5).surface_map == -1 && l.library.materials[5].image >= 0 &&
+              l.warned("material 5 reads its occlusion map with other texture coordinates than its texture, the occlusion map is left out"),
+          "surfaces: occlusion with other texture coordinates");
+    CHECK(surface(10).surface_map == -1, "surfaces: occlusion of no strength");
+    CHECK(pixels(surface(12).surface_map).size() == 16 && pixels(surface(12).surface_map)[1] == 0xFF64FFFFu && surface(12).roughness == 1.0f, "surfaces: only occlusion");
+
+    // the emissive map is a texture like any other, black times a map is black, and without its map nothing shines
+    CHECK(surface(6).emissive_map == -1 && surface(6).emissive.x == 0.0f, "surfaces: an emissive map times black");
+    CHECK(surface(7).emissive_map >= 0 && surface(7).emissive_map == l.library.materials[7].image && near(surface(7).emissive, {0.5f, 1, 1}), "surfaces: emissive map %d",
+          surface(7).emissive_map);
+    CHECK(surface(8).emissive_map == -1 && surface(8).emissive.x == 0.0f && l.warned("image 3: missing.png not found"), "surfaces: missing emissive map");
+
+    // nonsense
+    CHECK(surface(11).metallic == 0.0f && surface(11).roughness == 1.0f && surface(11).emissive.x == 0.0f && surface(11).emissive.y == 1e6f && surface(11).emissive.z == 0.5f,
+          "surfaces: nonsense gives %g %g, %g", surface(11).metallic, surface(11).roughness, surface(11).emissive.y);
+
+    // into the mesh
+    mesh_t mesh;
+    CHECK(mesh_build(&l.model, &l.library, MESH_DEFAULT_CREASE_ANGLE, &mesh) && mesh.surfaces.size() == 3 && mesh.triangle_surfaces.size() == 3, "surfaces: %zu in the mesh",
+          mesh.surfaces.size());
+    if (mesh.surfaces.size() != 3 || mesh.triangle_surfaces.size() != 3) return;
+    const surface_t &s = mesh.surfaces[mesh.triangle_surfaces[1]];
+    CHECK(mesh.surfaces[mesh.triangle_surfaces[0]].metallic == 1.0f && mesh.surfaces[mesh.triangle_surfaces[0]].surface_map == -1, "surfaces: the first triangle");
+    CHECK(s.surface_map > 0 && mesh.textures[static_cast<size_t>(s.surface_map)].texels[0] == 0xFF802030u, "surfaces: the texture of the second triangle");
+    CHECK(mesh.surfaces[mesh.triangle_surfaces[2]].emissive_map == static_cast<int>(mesh.triangle_textures[2]), "surfaces: the texture of the third triangle");
+}
+
+void test_specular_glossiness() {
+    // the older material model, a color that is scattered and one that is mirrored
+    doc_t d;
+    const std::string attributes = "{\"POSITION\":" + text_of(d.floats({0, 0, 0, 1, 0, 0, 0, 1, 0}, "VEC3")) + "}";
+    d.meshes.push_back("{\"primitives\":[{\"attributes\":" + attributes + ",\"material\":0}]}");
+    const std::vector<uint32_t> diffuse = {0xFF804020u, 0xFF000000u, 0x80C0C0C0u, 0xFFFFFFFFu};
+    const std::vector<uint32_t> specular = {0xC0101010u, 0xFFFFC040u, 0x00000000u, 0x40FFFFFFu};
+    const std::vector<uint32_t> occlusion = {0xFF000000u, 0xFF404040u, 0xFF808080u, 0xFFFFFFFFu};
+    for (const std::vector<uint32_t> *image : {&diffuse, &specular, &occlusion}) {
+        d.images.push_back("{\"bufferView\":" + text_of(d.view_of_bytes(rgba_png_of(*image, 2, 2))) + "}");
+        d.textures.push_back("{\"source\":" + text_of(d.textures.size()) + "}");
+    }
+    const auto material = [&d](const std::string &numbers, const std::string &more = "") {
+        d.materials.push_back("{\"extensions\":{\"KHR_materials_pbrSpecularGlossiness\":{" + numbers + "}}" + more + "}");
+    };
+    const char *textures = "\"diffuseTexture\":{\"index\":0},\"specularGlossinessTexture\":{\"index\":1}";
+    const char *plastic = "\"diffuseTexture\":{\"index\":0},\"specularFactor\":[0.03,0.03,0.03],\"glossinessFactor\":0.25";
+    material("\"diffuseFactor\":[0.25,0.5,0,1],\"specularFactor\":[0.04,0.04,0.04],\"glossinessFactor\":0.75", ",\"pbrMetallicRoughness\":{\"metallicFactor\":0}");
     // with a base color as well, as a fallback for viewers without the extension: OpenRast takes that one
-    d.materials.push_back("{\"extensions\":{\"KHR_materials_pbrSpecularGlossiness\":{\"diffuseFactor\":[0.25,0.5,0,1]}},"
-                          "\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,0,0,1]}}");
+    material("\"diffuseFactor\":[0.25,0.5,0,1]", ",\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,0,0,1]}");
+    material("\"diffuseFactor\":[0,0,0,1],\"specularFactor\":[1,0.5,0.25]");
+    material("");
+    material(textures);
+    material(textures, ",\"occlusionTexture\":{\"index\":2,\"strength\":0.5}");
+    material(plastic);
+    material(plastic, ",\"occlusionTexture\":{\"index\":2}");
+    material("\"diffuseTexture\":{\"index\":0},\"specularFactor\":[0.5,0.5,0.5]");
     d.extra = "\"extensionsRequired\":[\"KHR_materials_pbrSpecularGlossiness\"],";
     loaded_t l(d.json());
-    CHECK(l.ok && l.library.materials.size() == 2 && l.warnings.empty(), "%s", l.error.c_str());
-    if (l.ok && l.library.materials.size() == 2) {
-        CHECK(near(l.library.materials[0].diffuse, {0.53709871f, 0.73535699f, 0.0f}), "diffuse factor");
-        CHECK(near(l.library.materials[1].diffuse, {1, 0, 0}), "the base color first");
-    }
+    CHECK(l.ok && l.library.materials.size() == 9 && l.warnings.empty(), "specular: %s, %zu warnings", l.error.c_str(), l.warnings.size());
+    if (!l.ok || l.library.materials.size() != 9) return;
+    const auto &m = l.library.materials;
+    const auto pixels = [&l](const int image) { return image >= 0 ? l.library.images[static_cast<size_t>(image)].pixels : std::vector<uint32_t>(); };
+    CHECK(near(m[0].diffuse, {0.53709871f, 0.73535699f, 0.0f}) && m[0].surface.metallic == 0.0f && m[0].surface.roughness == 0.25f, "specular: plastic");
+    CHECK(near(m[1].diffuse, {1, 0, 0}) && m[1].surface.metallic == 1.0f && m[1].surface.roughness == 1.0f, "specular: the base color first");
+    CHECK(near(m[2].diffuse, {1.0f, 0.73535699f, 0.53709871f}) && near({m[2].surface.metallic, m[2].surface.roughness, 0}, {1, 0, 0}), "specular: a copper mirror");
+    CHECK(near(m[3].diffuse, {1, 1, 1}) && near({m[3].surface.metallic, m[3].surface.roughness, 0}, {1, 0, 0}), "specular: without any numbers it is a mirror");
+
+    // two images become two others, like metallic_from_specular() makes them
+    specular_glossiness_t both;
+    image_t images[2], base, surface;
+    for (image_t &image : images) image.width = image.height = 2;
+    images[0].pixels = diffuse;
+    images[1].pixels = specular;
+    both.diffuse_image = &images[0];
+    both.specular_image = &images[1];
+    metallic_from_specular(both, &base, &surface);
+    CHECK(pixels(m[4].image) == base.pixels && pixels(m[4].surface.surface_map) == surface.pixels && m[4].surface.metallic == 1.0f && near(m[4].diffuse, {1, 1, 1}),
+          "specular: images");
+    CHECK(m[5].image == m[4].image, "specular: the same images were converted again");
+    std::vector<uint32_t> dimmed = surface.pixels;
+    const uint32_t around[4] = {0x80u, 0xA0u, 0xC0u, 0xFFu};
+    for (size_t i = 0; i < 4; ++i) dimmed[i] = (dimmed[i] & 0xFF00FFFFu) | around[i] << 16;
+    CHECK(pixels(m[5].surface.surface_map) == dimmed, "specular: with occlusion");
+    // plastic of any color keeps its image, what mirrors more doesn't
+    CHECK(pixels(m[6].image) == diffuse && m[6].surface.surface_map == -1 && m[6].surface.metallic == 0.0f && m[6].surface.roughness == 0.75f, "specular: a texture of plastic");
+    CHECK(m[7].image == m[6].image && pixels(m[7].surface.surface_map)[1] == 0xFF40FFFFu && m[7].surface.roughness == 0.75f, "specular: plastic with occlusion");
+    CHECK(m[8].image != m[6].image && pixels(m[8].surface.surface_map).size() == 4 && (pixels(m[8].surface.surface_map)[1] & 0xFFu) > 0xF0u, "specular: half a mirror");
 }
 
 void test_required_extensions() {
@@ -1119,6 +1286,7 @@ void run_gltf_tests() {
     test_texture_rotation();
     test_texcoord_sets();
     test_instancing();
+    test_surfaces();
     test_specular_glossiness();
     test_required_extensions();
     test_warnings();

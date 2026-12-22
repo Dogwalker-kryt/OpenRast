@@ -339,7 +339,7 @@ void test_locale() {
 
     const std::vector<mtl_material_t> materials = mtl_parse("newmtl a\nKd 0.5 0.25 0.125\nmap_Kd -s 1.5 2.5 1 tex.png\n");
     CHECK(materials.size() == 1 && materials[0].diffuse.x == 0.5f && materials[0].diffuse.y == 0.25f && materials[0].diffuse.z == 0.125f &&
-          materials[0].uv_scale.x == 1.5f && materials[0].uv_scale.y == 2.5f, "locale: the mtl numbers differ with %s", found);
+          materials[0].diffuse_map.uv_scale.x == 1.5f && materials[0].diffuse_map.uv_scale.y == 2.5f, "locale: the mtl numbers differ with %s", found);
 
     // only the parsers' own thread switched, and back: the program still writes a comma
     char written[16];

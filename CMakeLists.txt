@@ -79,6 +79,7 @@ set(OPENRAST_CORE_SOURCES
     src/render/environment.cpp
     src/render/thread_pool.cpp
     src/render/material.cpp
+    src/render/surface_map.cpp
     src/render/texture.cpp
     src/image/inflate.cpp
     src/image/deflate.cpp
@@ -145,6 +146,7 @@ if(OPENRAST_BUILD_TESTS)
         tests/test_gltf.cpp
         tests/test_environment.cpp
         tests/test_pbr.cpp
+        tests/test_materials.cpp
     )
     target_compile_options(openrast_tests PRIVATE ${OPENRAST_COMPILE_OPTIONS})
     target_link_libraries(openrast_tests PRIVATE openrast::core)

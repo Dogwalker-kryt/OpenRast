@@ -569,12 +569,12 @@ void test_mtl_parse() {
     if (m.size() != 3) return;
     CHECK(m[0].name == "Red Paint", "mtl: name '%s'", m[0].name.c_str());
     CHECK(m[0].diffuse.x == 0.8f && m[0].diffuse.y == 0.1f && m[0].diffuse.z == 0.05f, "mtl: Kd %g %g %g", m[0].diffuse.x, m[0].diffuse.y, m[0].diffuse.z);
-    CHECK(m[0].diffuse_map == "textures/Red Wood.png", "mtl: map '%s'", m[0].diffuse_map.c_str());
-    CHECK(m[0].uv_scale.x == 2.0f && m[0].uv_scale.y == 3.0f, "mtl: -s %g %g", m[0].uv_scale.x, m[0].uv_scale.y);
-    CHECK(m[0].uv_offset.x == 0.5f && m[0].uv_offset.y == -0.25f, "mtl: -o %g %g", m[0].uv_offset.x, m[0].uv_offset.y);
-    CHECK(m[1].name == "plain" && m[1].diffuse.y == 0.5f && m[1].diffuse_map.empty(), "mtl: plain is '%s' map '%s'", m[1].name.c_str(), m[1].diffuse_map.c_str());
-    CHECK(m[2].name == "empty" && m[2].diffuse.x == 1.0f && m[2].diffuse_map.empty() && m[2].uv_scale.x == 1.0f,
-          "mtl: empty got Kd %g map '%s'", m[2].diffuse.x, m[2].diffuse_map.c_str());
+    CHECK(m[0].diffuse_map.file == "textures/Red Wood.png", "mtl: map '%s'", m[0].diffuse_map.file.c_str());
+    CHECK(m[0].diffuse_map.uv_scale.x == 2.0f && m[0].diffuse_map.uv_scale.y == 3.0f, "mtl: -s %g %g", m[0].diffuse_map.uv_scale.x, m[0].diffuse_map.uv_scale.y);
+    CHECK(m[0].diffuse_map.uv_offset.x == 0.5f && m[0].diffuse_map.uv_offset.y == -0.25f, "mtl: -o %g %g", m[0].diffuse_map.uv_offset.x, m[0].diffuse_map.uv_offset.y);
+    CHECK(m[1].name == "plain" && m[1].diffuse.y == 0.5f && m[1].diffuse_map.file.empty(), "mtl: plain is '%s' map '%s'", m[1].name.c_str(), m[1].diffuse_map.file.c_str());
+    CHECK(m[2].name == "empty" && m[2].diffuse.x == 1.0f && m[2].diffuse_map.file.empty() && m[2].diffuse_map.uv_scale.x == 1.0f,
+          "mtl: empty got Kd %g map '%s'", m[2].diffuse.x, m[2].diffuse_map.file.c_str());
 }
 
 void test_obj_materials() {
@@ -1616,11 +1616,11 @@ void test_alpha_maps() {
     CHECK(parsed.size() == 3, "alpha maps: %zu materials parsed", parsed.size());
     if (parsed.size() == 3) {
         const mtl_material_t &a = parsed[0];
-        CHECK(a.alpha_map == "leaf/mask one.png" && a.alpha_channel == 'r' && a.alpha_uv_scale.x == 2.0f && a.alpha_uv_scale.y == 3.0f &&
-                  a.alpha_uv_offset.x == 0.5f && a.alpha_uv_offset.y == 0.25f && a.diffuse_map.empty() && a.uv_scale.x == 1.0f,
-              "alpha maps: map_d of a is '%s', channel %d", a.alpha_map.c_str(), a.alpha_channel);
-        CHECK(parsed[1].alpha_map == "x.png" && parsed[1].alpha_channel == 0, "alpha maps: -imfchan rg gives channel %d", parsed[1].alpha_channel);
-        CHECK(parsed[2].alpha_map.empty(), "alpha maps: c has an alpha map");
+        CHECK(a.alpha_map.file == "leaf/mask one.png" && a.alpha_map.channel == 'r' && a.alpha_map.uv_scale.x == 2.0f && a.alpha_map.uv_scale.y == 3.0f &&
+                  a.alpha_map.uv_offset.x == 0.5f && a.alpha_map.uv_offset.y == 0.25f && a.diffuse_map.file.empty() && a.diffuse_map.uv_scale.x == 1.0f,
+              "alpha maps: map_d of a is '%s', channel %d", a.alpha_map.file.c_str(), a.alpha_map.channel);
+        CHECK(parsed[1].alpha_map.file == "x.png" && parsed[1].alpha_map.channel == 0, "alpha maps: -imfchan rg gives channel %d", parsed[1].alpha_map.channel);
+        CHECK(parsed[2].alpha_map.file.empty(), "alpha maps: c has an alpha map");
     }
 
     char dir_template[] = "/tmp/openrast_alpha_XXXXXX";

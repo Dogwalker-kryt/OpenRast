@@ -8,6 +8,7 @@
 #include "../gltf/gltf.hpp"
 #include <strings.h>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <map>
@@ -316,26 +317,24 @@ bool mesh_build(const obj_model *model, const material_library_t *library, const
         }
     }
 
-    // the image of a material, -1 for none, also for numbers the library has no image for
-    const auto image_of = [library](const uint32_t material) {
-        if (material == NONE) return -1;
-        const int image = library->materials[material].image;
-        return image >= 0 && static_cast<size_t>(image) < library->images.size() ? image : -1;
+    // the images of a material, -1 for none, also for numbers the library has no image for
+    const auto known_image = [library](const int image) { return image >= 0 && static_cast<size_t>(image) < library->images.size() ? image : -1; };
+    const auto image_of = [&](const uint32_t material) { return material == NONE ? -1 : known_image(library->materials[material].image); };
+    const auto normal_map_of = [&](const uint32_t material) { return material == NONE ? -1 : known_image(library->materials[material].normal_image); };
+    // whether it has an image of any kind, so it needs texture coordinates
+    const auto has_image = [&](const uint32_t material) {
+        if (material == NONE) return false;
+        const surface_t &surface = library->materials[material].surface;
+        return image_of(material) >= 0 || normal_map_of(material) >= 0 || known_image(surface.surface_map) >= 0 || known_image(surface.emissive_map) >= 0;
     };
 
-    const auto normal_map_of = [library](const uint32_t material) {
-        if (material == NONE) return -1;
-        const int image = library->materials[material].normal_image;
-        return image >= 0 && static_cast<size_t>(image) < library->images.size() ? image : -1;
-    };
-
-    // textures only when at least one triangle has one or a normal map, otherwise the mesh renders without.
-    // tangents only with a normal map
+    // textures only when at least one triangle has one of any kind, otherwise the mesh renders without. tangents only
+    // with a normal map
     bool textured = false;
     bool normal_mapped = false;
     for (const uint32_t m : triangle_materials) {
-        if (image_of(m) >= 0) textured = true;
-        if (normal_map_of(m) >= 0) textured = normal_mapped = true;
+        if (has_image(m)) textured = true;
+        if (normal_map_of(m) >= 0) normal_mapped = true;
     }
 
     const incidence_t inc = build_incidence(corners, position_count);
@@ -446,7 +445,7 @@ bool mesh_build(const obj_model *model, const material_library_t *library, const
     if (textured) {
         for (size_t i = 0; i < corners.size(); ++i) {
             const uint32_t material = triangle_materials[i / 3];
-            if (corners[i].vt == OBJ_IDX_NONE || (image_of(material) < 0 && normal_map_of(material) < 0)) continue;
+            if (corners[i].vt == OBJ_IDX_NONE || !has_image(material)) continue;
             const material_t &m = library->materials[material];
             const vec2f_t t = model->texcoords[corners[i].vt];
             corner_uvs[i] = {t.x * m.uv_scale.x + m.uv_offset.x, 1.0f - (t.y * m.uv_scale.y + m.uv_offset.y)};
@@ -567,6 +566,42 @@ bool mesh_build(const obj_model *model, const material_library_t *library, const
             if (dot(t, t) == 0.0f) t = any_perpendicular(n);
             mesh->tangents[v] = {t.x, t.y, t.z, vertex_handedness[v]};
         }
+    }
+
+    // how the triangles reflect light: each of the materials' surfaces once
+    {
+        // textures[image + 1] is the image's, like above
+        const auto texture_index = [&](const int image) { return known_image(image) >= 0 ? image + 1 : -1; };
+        std::map<std::array<uint32_t, sizeof(surface_t) / sizeof(uint32_t)>, uint32_t> known;
+        const auto index_of = [&](const uint32_t material) {
+            surface_t surface;
+            if (material != NONE) {
+                surface = library->materials[material].surface;
+                surface.surface_map = texture_index(surface.surface_map);
+                surface.emissive_map = texture_index(surface.emissive_map);
+            } else if (library) {
+                surface = library->default_surface;
+                surface.surface_map = surface.emissive_map = -1; // these triangles have no texture coordinates
+            }
+            std::array<uint32_t, sizeof(surface_t) / sizeof(uint32_t)> bits;
+            static_assert(sizeof(bits) == sizeof(surface_t), "all of the surface has to be compared");
+            std::memcpy(bits.data(), &surface, sizeof(surface));
+            const auto entry = known.try_emplace(bits, static_cast<uint32_t>(mesh->surfaces.size()));
+            if (entry.second) mesh->surfaces.push_back(surface);
+            return entry.first->second;
+        };
+
+        // one more for the triangles without a material
+        std::vector<uint32_t> surface_of((library ? library->materials.size() : 0) + 1, NONE);
+        mesh->triangle_surfaces.resize(triangle_count);
+        for (size_t t = 0; t < triangle_count; ++t) {
+            const uint32_t material = triangle_materials[t];
+            uint32_t &surface = surface_of[material == NONE ? surface_of.size() - 1 : material];
+            if (surface == NONE) surface = index_of(material);
+            mesh->triangle_surfaces[t] = surface;
+        }
+        if (mesh->surfaces.size() <= 1) mesh->triangle_surfaces = {};
+        if (mesh->surfaces.empty()) mesh->surfaces.emplace_back();
     }
 
     mesh->face_colors.resize(triangle_count);
