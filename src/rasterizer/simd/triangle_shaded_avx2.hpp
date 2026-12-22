@@ -468,7 +468,8 @@ struct shader_depth_only<Shader, std::void_t<decltype(Shader::DEPTH_ONLY)>> {
 
 /**
  * @brief a shader that has static constexpr bool POSITION = true gets told where its pixels are, with
- *        shade(var, ddx, ddy, x, y): the leftmost of the 8 pixels. ddx and ddy are null without DERIVATIVES
+ *        shade(var, ddx, ddy, w, x, y): the w of the surface there, how far ahead of the camera it is, and the leftmost of
+ *        the 8 pixels. ddx and ddy are null without DERIVATIVES
  */
 template <typename Shader, typename = void>
 struct shader_position {
@@ -693,9 +694,10 @@ inline void fill_triangle_core(const sample_target_t &target, const raster_trian
                 [[maybe_unused]] __m256 var[N > 0 ? N : 1];
                 [[maybe_unused]] __m256 ddx[D > 0 ? D : 1];
                 [[maybe_unused]] __m256 ddy[D > 0 ? D : 1];
+                [[maybe_unused]] __m256 w = one;
                 if constexpr (N > 0) {
                     const __m256 inv_w = _mm256_fmadd_ps(inv_w_step1, ev20, _mm256_fmadd_ps(inv_w_step2, ev01, inv_w0));
-                    const __m256 w = _mm256_div_ps(one, inv_w);
+                    w = _mm256_div_ps(one, inv_w);
                     const __m256 b1 = _mm256_mul_ps(_mm256_mul_ps(ev20, weight1), w);
                     const __m256 b2 = _mm256_mul_ps(_mm256_mul_ps(ev01, weight2), w);
 
@@ -741,7 +743,7 @@ inline void fill_triangle_core(const sample_target_t &target, const raster_trian
                 if constexpr (!DEPTH_ONLY) {
                     __m256i color;
                     if constexpr (shader_position<Shader>::value) {
-                        color = shader.shade(var, D > 0 ? ddx : nullptr, D > 0 ? ddy : nullptr, tile_x, y);
+                        color = shader.shade(var, D > 0 ? ddx : nullptr, D > 0 ? ddy : nullptr, w, tile_x, y);
                     } else if constexpr (N == 0) {
                         color = shader.shade(nullptr);
                     } else if constexpr (D > 0) {

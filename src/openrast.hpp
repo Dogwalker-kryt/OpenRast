@@ -31,5 +31,6 @@
 #include "render/renderer.hpp"
 #include "render/shadow_map.hpp"
 #include "render/sky.hpp"
+#include "render/soft_shadows.hpp"
 #include "render/surface_map.hpp"
 #include "render/texture.hpp"

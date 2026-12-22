@@ -317,6 +317,16 @@ gboolean on_key(GtkEventControllerKey *, const guint keyval, guint, GdkModifierT
             log_gtk("shadows " ANSI_BOLD "%s" ANSI_RESET, state->shadows ? "on" : "off");
             break;
 
+        case GDK_KEY_o:
+            state->soft = !state->soft;
+            log_gtk("soft shadows " ANSI_BOLD "%s" ANSI_RESET "%s", state->soft ? "on" : "off", only_for_pbr(state));
+            break;
+
+        case GDK_KEY_i:
+            state->bounces = state->bounces == 0 ? SOFT_SHADOWS_BOUNCES : 0;
+            log_gtk("bounced light " ANSI_BOLD "%s" ANSI_RESET "%s", state->bounces > 0 ? "on" : "off", only_for_pbr(state));
+            break;
+
         case GDK_KEY_n:
             state->settings.normal_maps = !state->settings.normal_maps;
             log_gtk("normal maps " ANSI_BOLD "%s" ANSI_RESET "%s", state->settings.normal_maps ? "on" : "off",
@@ -364,7 +374,8 @@ gboolean realtime_tick(GtkWidget *widget, GdkFrameClock *clock, gpointer data) {
 
     if (state->needs_render) {
         const double raster_ms = rasterize_frame_timed(state);
-        state->needs_render = false;
+        // the next soft shadows want to be finished
+        state->needs_render = soft_shadows_visible(state) && state->next_soft_scene.directions != 0;
         state->stats_raster_ms += raster_ms;
         state->stats_frames++;
         state->realtime_raster_ms += raster_ms;
@@ -445,6 +456,8 @@ void activate(GtkApplication *, gpointer data) {
 
     rasterize_frame(state);
     state->needs_render = false;
+    // from now on a change of the light must not stop the picture
+    if (state->renderer) state->soft_per_frame = 2 * state->renderer->threads();
     gtk_widget_add_tick_callback(state->area_, realtime_tick, state, nullptr);
 
     g_unix_signal_add(SIGINT, quit_on_signal, state->gtk_app_);

@@ -11,6 +11,7 @@
 #include "lighting.hpp"
 #include "mesh.hpp"
 #include "shadow_map.hpp"
+#include "soft_shadows.hpp"
 #include "../rasterizer/colors.h"
 #include <cstdint>
 #include <memory>
@@ -57,6 +58,9 @@ struct render_settings_t {
     // every shading but normals: the light of lighting this map was aimed with gets blocked where the map says so.
     // null = no shadows. the map is read, not copied, it has to stay as it is during render_mesh()
     const shadow_map_t *shadows = nullptr;
+    // pbr shading and the ground of render_background(): the light from all around gets blocked where these say so, once they
+    // are ready. null = no soft shadows. read, not copied, like shadows
+    const soft_shadows_t *soft_shadows = nullptr;
 
     // pbr shading: the light from all around and what polished surfaces mirror. null = environment_studio(). it is
     // read, not copied, like shadows
@@ -121,7 +125,8 @@ public:
      *        any shading
      * @param settings environment_turn, environment_brightness and exposure count for the panorama too, it gets the tone
      *        mapping of SHADE_PBR. the lights that have a disc can be seen
-     * @param ground null = none. a model that stands on it throws the shadows of settings->shadows onto it
+     * @param ground null = none. a model that stands on it throws the shadows of settings->shadows onto it, and those of
+     *        settings->soft_shadows when they were made for ground at that height
      * @note call it after the last render_mesh() of a frame, then the pixels behind the meshes cost nothing. after
      *       draws with msaa it fills the samples no mesh covers and resolves them, so the edges stay smooth
      */
@@ -134,6 +139,15 @@ public:
      *       shadows goes in with one call, then render_mesh() with render_settings_t::shadows set to map
      */
     void render_shadow_map(shadow_map_t *map, const mesh_t *mesh, const mat4f_t *model_matrix);
+
+    /**
+     * @brief goes on with the soft shadows of some meshes
+     * @param most how much to do at most, for a window that spreads the work over several pictures: looking at the meshes from
+     *        one of the directions counts 1, and so does everything else that takes about as long. the result is bit for bit
+     *        the same however the work is split up, and for any number of threads
+     * @return true when there is nothing left to do: soft is ready then, if soft_shadows_aim() returned true for it
+     */
+    bool render_soft_shadows(soft_shadows_t *soft, uint32_t most = UINT32_MAX);
 
 private:
     struct state_t;

@@ -2,7 +2,7 @@
  * @file
  * @brief what the model fuzzers do with a mesh they could build: render it into a small framebuffer with 2 threads,
  *        the flag byte of the input picks the shading, culling, filter, camera, lights, shadows and the background. the
- *        tests run it with every flag byte
+ *        tests run it with every flag byte. only a few of them have soft shadows, those take longer than all the rest
  */
 #pragma once
 
@@ -10,6 +10,8 @@
 #include "../../src/render/mesh.hpp"
 #include "../../src/render/renderer.hpp"
 #include "../../src/render/shadow_map.hpp"
+#include "../../src/render/soft_shadows.hpp"
+#include <cmath>
 #include <cstdint>
 
 inline void fuzz_render(const openrast::mesh_t &mesh, const uint8_t flags) {
@@ -40,6 +42,26 @@ inline void fuzz_render(const openrast::mesh_t &mesh, const uint8_t flags) {
             settings.shadows = &shadow_map;
         }
     }
+
+    constexpr float GROUND = -0.8f;
+    const bool background = (((flags >> 1) ^ (flags >> 7)) & 1) != 0, on_ground = background && (flags & 1);
+    soft_shadows_t soft;
+    if (settings.shade == SHADE_PBR && flags % 13 == 3) {
+        // a triangle far away makes the grid coarse, which is many times as quick
+        static const mesh_t far_away = [] {
+            mesh_t triangle;
+            triangle.positions = {{12.0f, 0.0f, 0.0f}, {12.0f, 0.2f, 0.0f}, {12.0f, 0.0f, 0.2f}};
+            triangle.normals.assign(3, {-1.0f, 0.0f, 0.0f});
+            triangle.indexes = {0, 1, 2};
+            triangle.face_normals = {{-1.0f, 0.0f, 0.0f}};
+            triangle.face_colors = {{0.8f, 0.5f, 0.2f}};
+            return triangle;
+        }();
+        const placed_mesh_t placed[] = {{&mesh, matrix}, {&far_away, mat4f_identity()}};
+        soft_shadows_aim(&soft, placed, 2, on_ground ? GROUND : -INFINITY, settings, SOFT_SHADOWS_MIN_DIRECTIONS, (flags >> 4) & 3);
+        while (!renderer.render_soft_shadows(&soft, 1 + flags % 7)) {}
+        settings.soft_shadows = &soft;
+    }
     const color_t clear = 0xFF000000u;
     renderer.render_mesh(fb, db, &mesh, &matrix, &camera, &settings, &clear);
 
@@ -51,11 +73,11 @@ inline void fuzz_render(const openrast::mesh_t &mesh, const uint8_t flags) {
         for (uint32_t i = 0; i < image.width * image.height; ++i) image.pixels.push_back((i + 1) * 0x9E3779B9u);
         return image;
     }();
-    if (((flags >> 1) ^ (flags >> 7)) & 1) {
+    if (background) {
         ground_t ground;
-        ground.height = -0.8f;
+        ground.height = GROUND;
         ground.eye = (flags & 8) ? 1.5f : 0.0f;
         if (flags & 16) ground.shadow = {0.9f, 0.6f, 0.3f};
-        renderer.render_background(fb, db, &noise, &camera, &settings, (flags & 1) ? &ground : nullptr);
+        renderer.render_background(fb, db, &noise, &camera, &settings, on_ground ? &ground : nullptr);
     }
 }

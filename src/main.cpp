@@ -47,6 +47,10 @@ void print_usage() {
         "  -msaa <1|4>        samples per pixel, 4 smooths the edges (default 1)\n"
         "  -lights <preset>   camera (one light moving with the camera), sun, studio (three colored lights) or none\n"
         "  -shadows           the first light casts shadows\n"
+        "  -softshadows <on|off|directions>  pbr: soft shadows in the light from all around, looked at from 256 directions\n"
+        "                     or as many as you say, %u to %u (default on)\n"
+        "  -bounces <n>       pbr: how often light goes on from one surface to the next, up to %u, 0 = never (default %u).\n"
+        "                     only together with soft shadows\n"
         "  -floor             a floor under the model, catches the shadows. with a background its ground does that\n"
         "  -env <what>        pbr: the light from all around: studio (a photo studio, the default), sky (computed, with a\n"
         "                     sun) or a panorama, a .hdr file. a sun in it becomes a light of its own\n"
@@ -77,9 +81,10 @@ void print_usage() {
         "and for pbr:\n"
         "  e          next environment                 b   background off / sharp / blurred\n"
         "  left right turn the environment             up down  the sun of the sky\n"
-        "  + -        exposure\n"
+        "  + -        exposure                         o   soft shadows on / off\n"
+        "  i          bounced light on / off\n"
         "\n",
-        WIDTH, HEIGHT);
+        WIDTH, HEIGHT, SOFT_SHADOWS_MIN_DIRECTIONS, SOFT_SHADOWS_MAX_DIRECTIONS, SOFT_SHADOWS_MAX_BOUNCES, SOFT_SHADOWS_BOUNCES);
 }
 
 /**
@@ -280,6 +285,30 @@ bool parse_args(const int argc, char **argv, application_t *state, bool *show_he
             ++i;
         } else if (is("-shadows")) {
             state->shadows = true;
+        } else if (is("-softshadows")) {
+            unsigned long directions = SOFT_SHADOWS_DIRECTIONS;
+            if (!need_value("on, off or a number of directions")) return false;
+            state->soft = strcmp(value, "off") != 0;
+            if (state->soft && strcmp(value, "on") != 0 && !parse_uint(value, SOFT_SHADOWS_MIN_DIRECTIONS, SOFT_SHADOWS_MAX_DIRECTIONS, &directions)) {
+                log_error(ANSI_BOLD "-softshadows" ANSI_RESET " needs " ANSI_BOLD "on" ANSI_RESET ", " ANSI_BOLD "off" ANSI_RESET " or a number of directions between "
+                          ANSI_BOLD "%u" ANSI_RESET " and " ANSI_BOLD "%u" ANSI_RESET ", got " ANSI_BOLD "%s" ANSI_RESET,
+                          SOFT_SHADOWS_MIN_DIRECTIONS, SOFT_SHADOWS_MAX_DIRECTIONS, value);
+                return false;
+            }
+            state->soft_directions = static_cast<uint32_t>(directions);
+            pbr_wanted = true;
+            ++i;
+        } else if (is("-bounces")) {
+            unsigned long bounces = 0;
+            if (!need_value("a number")) return false;
+            if (!parse_uint(value, 0, SOFT_SHADOWS_MAX_BOUNCES, &bounces)) {
+                log_error(ANSI_BOLD "-bounces" ANSI_RESET " needs a number between " ANSI_BOLD "0" ANSI_RESET " and " ANSI_BOLD "%u" ANSI_RESET ", got " ANSI_BOLD "%s" ANSI_RESET,
+                          SOFT_SHADOWS_MAX_BOUNCES, value);
+                return false;
+            }
+            state->bounces = static_cast<uint32_t>(bounces);
+            pbr_wanted = true;
+            ++i;
         } else if (is("-floor")) {
             state->show_floor = true;
         } else if (is("-threads")) {
@@ -375,13 +404,15 @@ int run(application_t *state, const int argc, char **argv) {
     if (state->has_model) {
         state->renderer = std::make_unique<renderer_t>(state->threads);
         log_info("shading       " ANSI_BOLD "%s" ANSI_RESET ANSI_GRAY " · back face culling " ANSI_RESET "%s%s%s%s%s" ANSI_GRAY " · msaa " ANSI_RESET "%s"
-                 ANSI_GRAY " · lights " ANSI_RESET "%s" ANSI_GRAY " · shadows " ANSI_RESET "%s%s%s%s",
+                 ANSI_GRAY " · lights " ANSI_RESET "%s" ANSI_GRAY " · shadows " ANSI_RESET "%s%s%s%s%s%s",
                  shade_mode_name(state->settings.shade), state->settings.cull_backfaces ? "on" : "off",
                  state->mesh.textured() ? ANSI_GRAY " · texture filter " ANSI_RESET : "",
                  state->mesh.textured() ? texture_filter_name(state->settings.filter) : "",
                  state->mesh.normal_mapped() ? ANSI_GRAY " · normal maps " ANSI_RESET : "",
                  state->mesh.normal_mapped() ? (state->settings.normal_maps ? "on" : "off") : "",
                  state->settings.msaa == 4 ? "4x" : "off", current_lights_name(state).c_str(), state->shadows ? "on" : "off",
+                 state->settings.shade == SHADE_PBR ? ANSI_GRAY " · soft shadows " ANSI_RESET : "",
+                 state->settings.shade == SHADE_PBR ? (state->soft ? "on" : "off") : "",
                  state->show_floor ? ANSI_GRAY " · floor" ANSI_RESET : "",
                  state->settings.shade == SHADE_PBR ? ANSI_GRAY " · background " ANSI_RESET : "",
                  state->settings.shade == SHADE_PBR ? background_name(state->background) : "");

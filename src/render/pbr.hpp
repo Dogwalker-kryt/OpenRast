@@ -12,6 +12,7 @@
 #include "environment_sample.hpp"
 #include "lighting.hpp"
 #include "shading.hpp"
+#include "soft_shadows_sample.hpp"
 #include "srgb.hpp"
 #include "texture_sample.hpp"
 #include <immintrin.h>
@@ -148,6 +149,7 @@ struct pbr_frame_t {
         vec3f_t color;     // linear, what a white dull surface facing the light looks like
     } lights[MAX_LIGHTS];
     const shadow8_t *shadow;
+    soft_lookup_t soft; // its points are null when there are no soft shadows
 };
 
 /**
@@ -172,6 +174,7 @@ struct pbr_pixels_t {
     const __m256 *ddy;
     const __m256 *color;   // rgb, sRGB from 0 to 1
     const __m256 *shadow;  // shadow map coordinates
+    __m256 w;              // how far ahead of the camera they are
     int32_t x, y;          // the leftmost of the 8 pixels
     const pbr_surface_t *surface;
     const texture_t *texture;    // null = white
@@ -212,6 +215,8 @@ struct background_frame_t {
     vec3f_t shadow_camera;   // where the camera is in the shadow map: texel x and y, and depth
     vec3f_t shadow_view[3];  // and how that changes along view
     shadow8_t shadow;        // its depth is null when there are no shadows
+    vec3f_t around_share;    // how much of the light comes from all around, what soft shadows can take away
+    soft_lookup_t soft;      // its ground is null when there are none
 };
 
 /**
@@ -255,7 +260,7 @@ struct pbr_shader_t {
         return alpha_cover_slope(*texture, var[UV], var[UV + 1], ddx, ddy, frame->filter, cutoff);
     }
 
-    __always_inline __m256i shade(const __m256 *var, const __m256 *ddx, const __m256 *ddy, const int32_t x, const int32_t y) const {
+    __always_inline __m256i shade(const __m256 *var, const __m256 *ddx, const __m256 *ddy, const __m256 w, const int32_t x, const int32_t y) const {
         pbr_pixels_t pixels;
         pixels.normal = var;
         pixels.tangent = NormalMap ? var + TANGENT : nullptr;
@@ -264,6 +269,7 @@ struct pbr_shader_t {
         pixels.ddy = ddy;
         pixels.color = VertexColor ? var + COLOR : nullptr;
         pixels.shadow = Shadow ? var + SHADOW : nullptr;
+        pixels.w = w;
         pixels.x = x;
         pixels.y = y;
         pixels.surface = surface;

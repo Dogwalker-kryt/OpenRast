@@ -19,6 +19,8 @@ The model is picked by the file name:
                         lattice_torus.mtl, brass.png and holes.png next to it
     material_spheres.obj  rows of gold, copper and blue plastic spheres, polished on the left and dull on the
                         right (Pm and Pr), for -shade pbr. writes material_spheres.mtl next to it
+    room.obj            a room with a red and a blue wall, open to the front and with a hole in the ceiling for the
+                        sun, for the light that surfaces give each other. writes room.mtl next to it
 """
 
 import math
@@ -421,6 +423,57 @@ def checker_plane(f, size=20.0, repeats=12):
     f.write("f 1/1/1 4/4/1 3/3/1 2/2/1\n")
 
 
+def room(f):
+    with open(os.path.join(os.path.dirname(f.name), "room.mtl"), "w") as m:
+        m.write("# made by gen_test_models.py\n")
+        for name, color in (("white", "0.88 0.87 0.84"), ("floor", "0.8 0.76 0.7"), ("red", "0.85 0.2 0.14"), ("blue", "0.18 0.42 0.8")):
+            m.write(f"newmtl {name}\nKd {color}\nPr 1\n")
+
+    f.write("# a room with colored walls\nmtllib room.mtl\n")
+    count = 0
+
+    def box(low, high, material, left=None, right=None):
+        # all walls are boxes, so that no light comes through where they meet
+        nonlocal count
+        for i in range(8):
+            f.write("v " + " ".join(f"{(high if i >> axis & 1 else low)[axis]:.3f}" for axis in range(3)) + "\n")
+        for name, face in ((left, "1 5 7 3"), (right, "2 4 8 6"), (None, "1 2 6 5"), (None, "3 7 8 4"), (None, "1 3 4 2"), (None, "5 6 8 7")):
+            f.write(f"usemtl {name or material}\nf " + " ".join(str(count + int(k)) for k in face.split()) + "\n")
+        count += 8
+
+    # it reaches from -x to x, from 0 to y and from -z to z
+    x, y, z, wall = 1.1, 1.6, 1.0, 0.12
+    box((-x - wall, -wall, -z - wall), (x + wall, 0, z), "floor")
+    box((-x - wall, 0, -z - wall), (-x, y, z), "white", right="red")
+    box((x, 0, -z - wall), (x + wall, y, z), "white", left="blue")
+    box((-x, 0, -z - wall), (x, y, -z), "white")
+    hole = (-0.35, -0.55, 0.45, 0.35)
+    box((-x - wall, y, -z - wall), (hole[0], y + wall, z), "white")
+    box((hole[2], y, -z - wall), (x + wall, y + wall, z), "white")
+    box((hole[0], y, -z - wall), (hole[2], y + wall, hole[1]), "white")
+    box((hole[0], y, hole[3]), (hole[2], y + wall, z), "white")
+
+    box((0.25, 0, -0.65), (0.75, 0.8, -0.15), "white")
+    center, r, N, M = (-0.45, 0.32, 0.1), 0.32, 64, 32
+    f.write("usemtl white\n")
+    for j in range(1, M):
+        v = math.pi * j / M
+        for i in range(N):
+            u = 2 * math.pi * i / N
+            f.write(f"v {center[0] + r * math.sin(v) * math.sin(u):.4f} {center[1] + r * math.cos(v):.4f} {center[2] + r * math.sin(v) * math.cos(u):.4f}\n")
+    f.write(f"v {center[0]} {center[1] + r} {center[2]}\nv {center[0]} {center[1] - r} {center[2]}\n")
+    top, bottom = count + (M - 1) * N + 1, count + (M - 1) * N + 2
+
+    def ring(j, i):
+        return count + 1 + (j - 1) * N + i % N
+
+    for i in range(N):
+        f.write(f"f {top} {ring(1, i)} {ring(1, i + 1)}\n")
+        for j in range(1, M - 1):
+            f.write(f"f {ring(j, i)} {ring(j + 1, i)} {ring(j + 1, i + 1)} {ring(j, i + 1)}\n")
+        f.write(f"f {ring(M - 1, i)} {bottom} {ring(M - 1, i + 1)}\n")
+
+
 MODELS = {
     "torus.obj": torus,
     "cube.obj": cube,
@@ -431,6 +484,7 @@ MODELS = {
     "bumpy_torus.obj": bumpy_torus,
     "lattice_torus.obj": lattice_torus,
     "material_spheres.obj": material_spheres,
+    "room.obj": room,
 }
 
 

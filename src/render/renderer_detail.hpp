@@ -109,6 +109,33 @@ constexpr float SHADOW_NORMAL_OFFSET = 1.5f;
 constexpr float SHADOW_DEPTH_BIAS = 1.0f;
 
 /**
+ * @return whether something can be looked up in map
+ */
+inline bool shadow_map_ready(const shadow_map_t *map) {
+    return map && map->light >= 0 && !map->empty && map->size > 0 && map->depth.size() == static_cast<size_t>(map->size) * map->size;
+}
+
+inline shadow8_t shadow_lookup(const shadow_map_t &map) {
+    return {map.depth.data(), _mm256_set1_epi32(static_cast<int>(map.size)), _mm256_set1_ps(SHADOW_DEPTH_BIAS * map.texel / map.radius)};
+}
+
+/**
+ * @brief turns v the other way round than the rotation m
+ */
+inline vec3f_t turn_back(const mat4f_t &m, const vec3f_t v) {
+    return {m.m[0][0] * v.x + m.m[1][0] * v.y + m.m[2][0] * v.z,
+            m.m[0][1] * v.x + m.m[1][1] * v.y + m.m[2][1] * v.z,
+            m.m[0][2] * v.x + m.m[1][2] * v.y + m.m[2][2] * v.z};
+}
+
+/**
+ * @brief the environment of SHADE_PBR
+ */
+inline const environment_t &environment_of(const render_settings_t &settings) {
+    return settings.environment && !settings.environment->empty() ? *settings.environment : environment_studio();
+}
+
+/**
  * @brief everything the triangle stage needs for one frame
  */
 struct frame_t {
@@ -118,6 +145,7 @@ struct frame_t {
     int samples;                            // per pixel, 1 or openrast::simd::MSAA_SAMPLES
     float sample_reach;                     // 0, or openrast::simd::MSAA_REACH with msaa
     const mesh_t *mesh;
+    const uint32_t *indexes; // those of the mesh, or as many others
     const render_scratch_t *scratch;
     mat4f_t mvp;
     mat3f_t normal_matrix; // model space -> view space (that of the environment for SHADE_PBR), without the scale
@@ -191,6 +219,27 @@ inline void transform_vertices(const frame_t &frame, const bool need_normals, re
         const float side = n.x * light.x + n.y * light.y + n.z * light.z >= 0.0f ? 1.0f : -1.0f;
         shadow[i] = {s.x + o.x * side, s.y + o.y * side, s.z + o.z * side};
     }
+}
+
+/**
+ * @brief the frame of a mesh of which only the depth gets drawn, as a light sees it
+ * @param depth size * size
+ */
+inline frame_t make_depth_frame(const mesh_t &mesh, const mat4f_t &mvp, float *depth, const uint32_t size, const render_scratch_t *scratch) {
+    frame_t frame{};
+    frame.target = {nullptr, depth, size, static_cast<size_t>(size) * size};
+    frame.samples = 1;
+    frame.sample_reach = 0.0f;
+    frame.mesh = &mesh;
+    frame.indexes = mesh.indexes.data();
+    frame.scratch = scratch;
+    frame.mvp = mvp;
+    frame.half_width = static_cast<float>(size) * 0.5f;
+    frame.half_height = frame.half_width;
+    // the first surface the light meets is always a front face of a closed mesh, an open one casts with both sides,
+    // and so does one with cutout textures: the light comes in through their holes
+    frame.cull_backfaces = mesh.closed && !mesh.has_cutouts();
+    return frame;
 }
 
 // a policy says which varyings a shade mode needs and builds its shader
@@ -784,7 +833,7 @@ __attribute__((noinline, cold)) void clip_triangle(const frame_t &frame, const P
  */
 template <typename Policy, typename Sink>
 void walk_triangles(const frame_t &frame, const Policy &policy, const size_t first, const size_t last, Sink &sink) {
-    const uint32_t *indexes = frame.mesh->indexes.data();
+    const uint32_t *indexes = frame.indexes;
     const uint16_t *outcodes = frame.scratch->outcodes.data();
 
     for (size_t t = first; t < last; ++t) {
@@ -1120,7 +1169,7 @@ void draw_tile(const frame_t &frame, const Policy &policy, const std::vector<bin
     pixel_rect_t drawn = EMPTY_RECT;
     pixel_rect_t *track = msaa ? &drawn : nullptr;
 
-    const uint32_t *indexes = frame.mesh->indexes.data();
+    const uint32_t *indexes = frame.indexes;
     const vec4f_t *screen = frame.scratch->screen.data();
     for (size_t c = 0; c < chunk_count; ++c) {
         const bin_chunk_t &chunk = chunks[c];

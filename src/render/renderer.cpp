@@ -4,6 +4,7 @@
  */
 
 #include "renderer_detail.hpp"
+#include "soft_shadows_detail.hpp"
 
 namespace openrast {
 
@@ -65,12 +66,11 @@ mat3f_t rotation_of(const mat4f_t &m) {
 }
 
 /**
- * @brief turns v the other way round than the rotation m
+ * @brief where the camera is in world space
  */
-vec3f_t turn_back(const mat4f_t &m, const vec3f_t v) {
-    return {m.m[0][0] * v.x + m.m[1][0] * v.y + m.m[2][0] * v.z,
-            m.m[0][1] * v.x + m.m[1][1] * v.y + m.m[2][1] * v.z,
-            m.m[0][2] * v.x + m.m[1][2] * v.y + m.m[2][2] * v.z};
+vec3f_t place_of(const camera_t *camera) {
+    // that far from its target, towards the viewer
+    return vec3f_add(camera->target, turn_back(camera_rotation(camera), {0.0f, 0.0f, camera->distance}));
 }
 
 /**
@@ -82,7 +82,7 @@ mat4f_t environment_to_view(const camera_t *camera, const render_settings_t &set
 
 /**
  * @brief out[0] + out[1] * x + out[2] * y points from the pixel (x, y) towards the camera, in the space of the environment
- * @param to_view from environment_to_view()
+ * @param to_view from environment_to_view(). or camera_rotation(), for world space
  */
 void pixels_to_camera(const openrast::FB2 *fb, const mat4f_t &to_view, const mat4f_t &projection, vec3f_t *out) {
     // the pixel (x, y) lies at (x / half_width - 1) / projection[0][0] to the right and (1 - y / half_height) /
@@ -95,17 +95,18 @@ void pixels_to_camera(const openrast::FB2 *fb, const mat4f_t &to_view, const mat
 }
 
 /**
- * @return whether something can be looked up in map
+ * @brief what the pixels of fb need to look up the soft shadows of settings. its points are null when there are none
  */
-bool shadow_map_ready(const shadow_map_t *map) {
-    return map && map->light >= 0 && !map->empty && map->size > 0 && map->depth.size() == static_cast<size_t>(map->size) * map->size;
-}
-
-/**
- * @brief how far behind the stored depth a surface has to be to lie in the shadow
- */
-shadow8_t shadow_lookup(const shadow_map_t &map) {
-    return {map.depth.data(), _mm256_set1_epi32(static_cast<int>(map.size)), _mm256_set1_ps(SHADOW_DEPTH_BIAS * map.texel / map.radius)};
+soft_lookup_t soft_shadows_of(const openrast::FB2 *fb, const camera_t *camera, const mat4f_t &projection, const render_settings_t &settings) {
+    const soft_shadows_t *soft = settings.soft_shadows;
+    if (!soft || !soft_shadows_ready(*soft)) return {};
+    soft_lookup_t out = soft_lookup(*soft, settings.environment_turn);
+    const float scale = 1.0f / soft->step;
+    pixels_to_camera(fb, camera_rotation(camera), projection, out.view);
+    for (vec3f_t &v : out.view) v = {v.x * scale, v.y * scale, v.z * scale};
+    const vec3f_t from_low = vec3f_sub(place_of(camera), soft->low);
+    out.camera = {from_low.x * scale, from_low.y * scale, from_low.z * scale};
+    return out;
 }
 
 /**
@@ -136,42 +137,12 @@ void add_discs(const lighting_t &lighting, const mat4f_t &to_view, const float t
     }
 }
 
-/**
- * @brief the environment of SHADE_PBR
- */
-const environment_t &environment_of(const render_settings_t &settings) {
-    return settings.environment && !settings.environment->empty() ? *settings.environment : environment_studio();
-}
 
 /**
- * @brief how much of the light on level ground comes from the light with the shadow map, per channel
- */
-vec3f_t shadow_on_level(const render_settings_t &settings, const mat4f_t &rotation) {
-    const __m256 zero = _mm256_setzero_ps();
-    const rgb8_t around = environment_irradiance(environment_of(settings), zero, _mm256_set1_ps(1.0f), zero);
-    const float brightness = settings.environment_brightness;
-    vec3f_t all = {_mm256_cvtss_f32(around.r) * brightness, _mm256_cvtss_f32(around.g) * brightness, _mm256_cvtss_f32(around.b) * brightness};
-    vec3f_t missing = {0.0f, 0.0f, 0.0f};
-    for (int i = 0; i < std::clamp(settings.lighting.count, 0, MAX_LIGHTS); ++i) {
-        const directional_light_t &light = settings.lighting.lights[i];
-        const vec3f_t d = light.follow_camera ? turn_back(rotation, light.direction) : light.direction;
-        const float length = std::sqrt(vec3f_dot(d, d));
-        if (!(length > 0.0f) || !(d.y > 0.0f)) continue;
-        const vec3f_t part = {light.diffuse.x * d.y / length, light.diffuse.y * d.y / length, light.diffuse.z * d.y / length};
-        all = vec3f_add(all, part);
-        if (i == settings.shadows->light) missing = part;
-    }
-    const auto share = [](const float part, const float total) { return total > 0.0f ? std::min(part / total, 1.0f) : 0.0f; };
-    return {share(missing.x, all.x), share(missing.y, all.y), share(missing.z, all.z)};
-}
-
-/**
- * @brief the ground and what is needed to look up the shadows on it, out->view has to be there
+ * @brief the ground and what is needed to look up the shadows on it, out->view and out->soft have to be there
  */
 void add_ground(const ground_t &ground, const camera_t *camera, const render_settings_t &settings, background_frame_t *out) {
-    // the camera is this far from its target, towards the viewer
-    const vec3f_t from_target = turn_back(camera_rotation(camera), {0.0f, 0.0f, camera->distance});
-    const vec3f_t place = {camera->target.x + from_target.x, camera->target.y + from_target.y, camera->target.z + from_target.z};
+    const vec3f_t place = place_of(camera);
     const float above = place.y - ground.height;
     if (!(above > 0.0f) || !std::isfinite(above)) return;
     const mat4f_t turn = mat4f_rotate_y(settings.environment_turn);
@@ -180,10 +151,23 @@ void add_ground(const ground_t &ground, const camera_t *camera, const render_set
     out->eye = ground.eye;
     out->camera = turn_back(turn, place);
 
-    const shadow_map_t *map = settings.shadows;
-    if (!shadow_map_ready(map)) return;
+    // soft shadows on another ground than the one they were made for would be in the wrong places
+    if (out->soft.ground && !(std::fabs(ground.height - settings.soft_shadows->ground) < SOFT_FLOOR_HEIGHT * settings.soft_shadows->step)) out->soft.ground = nullptr;
+    const shadow_map_t *map = shadow_map_ready(settings.shadows) ? settings.shadows : nullptr;
+    if (!map && !out->soft.ground) return;
+
+    // the shares of the light on the ground: that of the light with the shadow map, which ground can say itself, and that of
+    // the environment in the rest
+    const level_light_t level = light_on_level(environment_of(settings), settings.environment_brightness, settings.lighting, camera_rotation(camera));
+    const vec3f_t sun = map && map->light < MAX_LIGHTS ? level.lights[map->light] : vec3f_t{0.0f, 0.0f, 0.0f};
     const bool computed = ground.shadow.x < 0.0f || ground.shadow.y < 0.0f || ground.shadow.z < 0.0f;
-    const vec3f_t missing = computed ? shadow_on_level(settings, camera_rotation(camera)) : ground.shadow;
+    const auto share = [](const float part, const float total) { return total > 0.0f ? std::min(part / total, 1.0f) : 0.0f; };
+    const auto missing_of = [&](const float part, const float all, const float said) { return !map ? 0.0f : computed ? share(part, all) : said; };
+    const vec3f_t missing = {missing_of(sun.x, level.all.x, ground.shadow.x), missing_of(sun.y, level.all.y, ground.shadow.y),
+                             missing_of(sun.z, level.all.z, ground.shadow.z)};
+    const auto around_of = [&](const float around, const float rest, const float gone) { return std::max(1.0f - gone, 0.0f) * share(around, rest); };
+    out->around_share = {around_of(level.around.x, level.all.x - sun.x, missing.x), around_of(level.around.y, level.all.y - sun.y, missing.y),
+                         around_of(level.around.z, level.all.z - sun.z, missing.z)};
     if (!(missing.x > 0.0f || missing.y > 0.0f || missing.z > 0.0f)) return;
     const mat4f_t to_texel = mat4f_mul(map->world_to_texel, turn);
     const auto along = [&to_texel](const vec3f_t v, const float w) -> vec3f_t {
@@ -200,7 +184,7 @@ void add_ground(const ground_t &ground, const camera_t *camera, const render_set
  * @brief everything SHADE_PBR needs that is the same for all pixels: from the settings, the camera and frame.lights
  * @param to_view from environment_to_view()
  */
-pbr_frame_t make_pbr_frame(const frame_t &frame, const render_settings_t &settings, const mat4f_t &to_view, const mat4f_t &projection) {
+pbr_frame_t make_pbr_frame(const frame_t &frame, const camera_t *camera, const render_settings_t &settings, const mat4f_t &to_view, const mat4f_t &projection) {
     const auto linear = [](const float c) { return _mm256_cvtss_f32(base_color_to_linear(_mm256_set1_ps(c))); };
 
     pbr_frame_t out{};
@@ -215,6 +199,7 @@ pbr_frame_t make_pbr_frame(const frame_t &frame, const render_settings_t &settin
     out.shadowed = frame.lights.shadowed;
     for (int i = 0; i < frame.lights.count; ++i) out.lights[i] = {turn_back(to_view, frame.lights.lights[i].direction), frame.lights.lights[i].diffuse};
     out.shadow = &frame.shadow;
+    out.soft = soft_shadows_of(frame.fb, camera, projection, settings);
     return out;
 }
 
@@ -291,19 +276,7 @@ void renderer_t::render_shadow_map(shadow_map_t *map, const mesh_t *mesh, const 
     const pixel_rect_t screen = {0, 0, last, last};
     const tile_grid_t grid = tile_grid_t::make(screen);
 
-    frame_t frame{};
-    frame.target = {nullptr, map->depth.data(), map->size, texels};
-    frame.samples = 1;
-    frame.sample_reach = 0.0f;
-    frame.mesh = mesh;
-    frame.scratch = &state_->scratch;
-    frame.mvp = mat4f_mul(map->view_projection, *model_matrix);
-    frame.half_width = static_cast<float>(map->size) * 0.5f;
-    frame.half_height = frame.half_width;
-    // the first surface the light meets is always a front face of a closed mesh, an open one casts with both sides,
-    // and so does one with cutout textures: the light comes in through their holes
-    const bool cutouts = mesh->has_cutouts();
-    frame.cull_backfaces = mesh->closed && !cutouts;
+    const frame_t frame = make_depth_frame(*mesh, mat4f_mul(map->view_projection, *model_matrix), map->depth.data(), map->size, &state_->scratch);
 
     // the first mesh after shadow_map_aim() clears the map, every thread its own tiles
     const color_t unused = 0;
@@ -318,11 +291,16 @@ void renderer_t::render_shadow_map(shadow_map_t *map, const mesh_t *mesh, const 
     state_->transform(frame, false);
     const bool threaded = state_->pool.size() > 1;
     if (!threaded && clear) std::fill(map->depth.begin(), map->depth.end(), INFINITY);
-    if (cutouts) {
+    if (mesh->has_cutouts()) {
         state_->draw(frame, depth_cutout_policy_t{}, grid, threaded, threaded ? clear : nullptr, nullptr);
     } else {
         state_->draw(frame, depth_policy_t{}, grid, threaded, threaded ? clear : nullptr, nullptr);
     }
+}
+
+bool renderer_t::render_soft_shadows(soft_shadows_t *soft, const uint32_t most) {
+    soft_go_on(soft, &state_->pool, most);
+    return !soft->work;
 }
 
 void renderer_t::render_background(openrast::FB2 *fb, const openrast::DB *db, const hdr_image_t *panorama, const camera_t *camera,
@@ -340,7 +318,10 @@ void renderer_t::render_background(openrast::FB2 *fb, const openrast::DB *db, co
     frame.brightness = settings->environment_brightness;
     frame.exposure = settings->exposure;
     add_discs(settings->lighting, to_view, settings->environment_turn, settings->exposure, 2.0f / (projection.m[1][1] * static_cast<float>(fb->height)), &frame);
-    if (ground) add_ground(*ground, camera, *settings, &frame);
+    if (ground) {
+        frame.soft = soft_shadows_of(fb, camera, projection, *settings);
+        add_ground(*ground, camera, *settings, &frame);
+    }
 
     const tile_grid_t grid = tile_grid_t::make({0, 0, static_cast<int32_t>(fb->width) - 1, static_cast<int32_t>(fb->height) - 1});
     const size_t pixels = static_cast<size_t>(fb->width) * fb->height;
@@ -434,6 +415,7 @@ void renderer_t::render_mesh(openrast::FB2 *fb, openrast::DB *db, const mesh_t *
     const mat4f_t projection = camera_projection(camera, aspect);
     frame.mvp = mat4f_mul(projection, model_view);
     frame.mesh = mesh;
+    frame.indexes = mesh->indexes.data();
     frame.scratch = &state_->scratch;
     frame.half_width = static_cast<float>(fb->width) * 0.5f;
     frame.half_height = static_cast<float>(fb->height) * 0.5f;
@@ -475,7 +457,7 @@ void renderer_t::render_mesh(openrast::FB2 *fb, openrast::DB *db, const mesh_t *
 
     msaa_buffers_t *samples = use_msaa ? &msaa : nullptr;
     if (pbr) {
-        const pbr_frame_t pbr_frame = make_pbr_frame(frame, *settings, environment_to_view(camera, *settings), projection);
+        const pbr_frame_t pbr_frame = make_pbr_frame(frame, camera, *settings, environment_to_view(camera, *settings), projection);
         make_pbr_surfaces(*mesh, &state_->surfaces);
         draw_pbr({state_.get(), &frame, &grid, tiled, clear_color, samples, &pbr_frame});
         return;

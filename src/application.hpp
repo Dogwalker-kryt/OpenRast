@@ -16,6 +16,7 @@
 #include "render/renderer.hpp"
 #include "render/shadow_map.hpp"
 #include "render/sky.hpp"
+#include "render/soft_shadows.hpp"
 #include "log.h"
 #if OPENRAST_HAVE_GTK
 #include <gtk/gtk.h>
@@ -54,6 +55,25 @@ constexpr float PANORAMA_EYE = 3.0f;
 enum environment_kind_t : uint8_t { ENVIRONMENT_STUDIO, ENVIRONMENT_SKY, ENVIRONMENT_FILE, ENVIRONMENT_KIND_COUNT };
 // how it looks behind the model
 enum background_t : uint8_t { BACKGROUND_OFF, BACKGROUND_SHARP, BACKGROUND_BLURRED, BACKGROUND_COUNT };
+
+/**
+ * @brief what soft shadows depend on, besides the model
+ */
+struct soft_scene_t {
+    uint32_t directions = 0;  // 0 = there is no scene
+    uint32_t bounces = 0;
+    uint32_t environment = 0; // application_t::environment_number
+    float turn = 0.0f;        // of the environment
+    bool ground = false;
+    bool shadows = false;     // of the first light
+    bool sun = false;         // the environment has one, that is the first light then
+    lighting_preset_t lights = LIGHTING_NONE;
+
+    bool operator==(const soft_scene_t &other) const {
+        return directions == other.directions && bounces == other.bounces && environment == other.environment && turn == other.turn &&
+               ground == other.ground && shadows == other.shadows && sun == other.sun && lights == other.lights;
+    }
+};
 
 struct application_t {
     openrast::FB2 *frame_buffer_ = nullptr;
@@ -94,10 +114,17 @@ struct application_t {
     directional_light_t sun;       // before the environment gets turned. its disc is 0 when panorama shows it already
     float metallic = -1.0f;        // -metallic and -roughness of all materials, below 0: what they say
     float roughness = -1.0f;
+    uint32_t environment_number = 0; // of the environment load_environment() made last
     bool shadows = false;    // -shadows: the first light casts shadows
     bool show_floor = false; // -floor: a floor under the model
     shadow_map_t shadow_map;
     mesh_t floor_mesh;
+    bool soft = true;        // -softshadows: those in the light of the environment
+    uint32_t soft_directions = SOFT_SHADOWS_DIRECTIONS;
+    uint32_t bounces = SOFT_SHADOWS_BOUNCES; // -bounces: how often light goes on from surface to surface
+    uint32_t soft_per_frame = UINT32_MAX;    // see render_soft_shadows(). the window spreads the work over frames
+    soft_shadows_t soft_shadows, next_soft_shadows; // the frames use the first until the next are done
+    soft_scene_t soft_scene, next_soft_scene;       // and what they are for
     unsigned threads = 0; // 0 = one per cpu core
     std::unique_ptr<renderer_t> renderer;
 
@@ -201,6 +228,10 @@ inline bool background_visible(const application_t *state) {
     return state->settings.shade == SHADE_PBR && state->background != BACKGROUND_OFF;
 }
 
+inline bool soft_shadows_visible(const application_t *state) {
+    return state->settings.shade == SHADE_PBR && state->soft;
+}
+
 /**
  * @brief a square floor at height y, side 2 * half, facing up
  */
@@ -231,6 +262,7 @@ inline void override_surface(const application_t *state, surface_t *surface) {
  */
 inline bool load_environment(application_t *state) {
     const auto start = std::chrono::steady_clock::now();
+    ++state->environment_number;
     if (state->environment_kind == ENVIRONMENT_SKY) {
         const float up = state->sun_height / RADIANS_TO_DEGREES, side = SUN_SIDE / RADIANS_TO_DEGREES;
         sky_t sky = sky_build({std::cos(up) * std::sin(side), std::sin(up), -std::cos(up) * std::cos(side)});
@@ -434,6 +466,49 @@ inline void draw_triangles(openrast::FB2 *fb) {
 }
 
 /**
+ * @brief hands settings the soft shadows, and brings them up to date. until that is done the old ones stay
+ * @param settings everything else is there already, the shadow map too
+ */
+inline void update_soft_shadows(application_t *state, render_settings_t *settings) {
+    if (!soft_shadows_visible(state)) return;
+    soft_scene_t scene;
+    scene.directions = state->soft_directions;
+    scene.bounces = state->bounces;
+    scene.environment = state->environment_number;
+    scene.turn = settings->environment_turn;
+    scene.ground = state->show_floor;
+    scene.shadows = settings->shadows != nullptr;
+    scene.sun = sun_shines(state);
+    scene.lights = current_lights(state);
+
+    const auto start = std::chrono::steady_clock::now();
+    if (state->next_soft_scene.directions == 0 && !(scene == state->soft_scene)) {
+        const placed_mesh_t mesh = {&state->mesh, state->model_matrix};
+        soft_shadows_aim(&state->next_soft_shadows, &mesh, 1, scene.ground ? state->floor_mesh.positions[0].y : -INFINITY, *settings, scene.directions, scene.bounces);
+        state->next_soft_scene = scene;
+    }
+    if (state->next_soft_scene.directions != 0) {
+        const bool done = state->renderer->render_soft_shadows(&state->next_soft_shadows, state->soft_per_frame);
+        const double ms = elapsed_ms(start);
+        if (done) {
+            std::swap(state->soft_shadows, state->next_soft_shadows);
+            state->soft_scene = state->next_soft_scene;
+            state->next_soft_scene = {};
+        }
+        if (state->soft_per_frame == UINT32_MAX) {
+            log_info("soft shadows  " ANSI_BOLD "%u" ANSI_RESET ANSI_GRAY " directions · " ANSI_RESET ANSI_BOLD "%u" ANSI_RESET ANSI_GRAY " bounces of light · computed in %.0f ms" ANSI_RESET,
+                     scene.directions, scene.bounces, ms);
+        } else {
+            // as much as fits into every frame without anyone noticing, but something for every thread
+            const uint32_t threads = state->renderer->threads();
+            if (ms > 10.0) state->soft_per_frame = std::max(state->soft_per_frame - std::min(threads, state->soft_per_frame), threads);
+            if (ms < 5.0 && !done) state->soft_per_frame += threads;
+        }
+    }
+    settings->soft_shadows = &state->soft_shadows;
+}
+
+/**
  * @brief clears the buffers and draws one frame, the loaded model or the demo triangles
  */
 inline void rasterize_frame(application_t *state) {
@@ -449,6 +524,7 @@ inline void rasterize_frame(application_t *state) {
             state->renderer->render_shadow_map(&state->shadow_map, &state->mesh, &state->model_matrix);
             settings.shadows = &state->shadow_map;
         }
+        update_soft_shadows(state, &settings);
 
         // the renderer clears its tiles itself, every thread its own
         const color_t clear_color = BLACK;
@@ -500,12 +576,13 @@ inline void run_benchmark(application_t *state) {
 
     log_bench(ANSI_BOLD "%u" ANSI_RESET " frames" ANSI_GRAY " (+%u warmup) · " ANSI_RESET
               ANSI_BOLD "%lu × %lu" ANSI_RESET ANSI_GRAY " · " ANSI_RESET "%s" ANSI_GRAY " shading · culling " ANSI_RESET "%s"
-              ANSI_GRAY " · msaa " ANSI_RESET "%s" ANSI_GRAY " · lights " ANSI_RESET "%s" ANSI_GRAY " · shadows " ANSI_RESET "%s%s%s"
+              ANSI_GRAY " · msaa " ANSI_RESET "%s" ANSI_GRAY " · lights " ANSI_RESET "%s" ANSI_GRAY " · shadows " ANSI_RESET "%s%s%s%s"
               ANSI_GRAY " · " ANSI_RESET ANSI_BOLD "%u" ANSI_RESET ANSI_GRAY " threads · " ANSI_RESET
               ANSI_BOLD "%zu" ANSI_RESET ANSI_GRAY " triangles per frame" ANSI_RESET,
               frames, warmup_frames, state->width, state->height,
               shade_mode_name(state->settings.shade), state->settings.cull_backfaces ? "on" : "off",
               state->settings.msaa == 4 ? "4x" : "off", current_lights_name(state).c_str(), state->shadows ? "on" : "off",
+              soft_shadows_visible(state) ? ANSI_GRAY " · soft shadows" ANSI_RESET : "",
               state->show_floor ? ANSI_GRAY " · floor" ANSI_RESET : "", background_visible(state) ? ANSI_GRAY " · background" ANSI_RESET : "",
               state->renderer ? state->renderer->threads() : 1u, frame_triangle_count(state));
 

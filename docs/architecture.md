@@ -19,6 +19,8 @@ flowchart TD
         mesh --> tex["texture_build()<br/>render/texture.cpp: mip levels"]
         tex --> fit["fit_model_matrix(), fit_camera_distance()<br/>render/camera.hpp"]
         pano["hdr_load() or sky_build(): a panorama<br/>image/hdr.cpp, render/sky.cpp"] --> env["environment_from_panorama()<br/>render/environment.cpp: blurred for every roughness"]
+        fit --> soft["renderer_t::render_soft_shadows(), again when the light moves<br/>render/soft_shadows.cpp, soft_bounces.cpp"]
+        env --> soft
     end
 
     subgraph frame["Every frame: renderer_t::render_mesh(), render/renderer.cpp, renderer_detail.hpp"]
@@ -38,9 +40,11 @@ flowchart TD
 
     fit --> setup
     env -.->|pbr| shade
+    soft -.->|pbr| shade
     shade --> fb[("FB2 framebuffer + DB depth buffer<br/>rasterizer/Framebuffer/Framebuffer.hpp")]
     resolve -.-> fb
     pano -.->|background| behind["renderer_t::render_background()<br/>where no mesh is"]
+    soft -.-> behind
     behind -.-> fb
     fb --> png["-png: png_write()<br/>image/png.cpp, deflate.cpp"]
     fb --> ppm["-ppm: write_ppm_FB2()"]
@@ -77,6 +81,8 @@ flowchart TD
 | `src/render/renderer_pbr.cpp` | Compiles the pbr draws, in parallel with `renderer.cpp` |
 | `src/render/srgb.hpp`, `lanes.hpp` | Small AVX2 helpers: screen colors to linear light and back, masks for the last lanes |
 | `src/render/shadow_map.*` | Shadow maps: aiming one at the scene from a light |
+| `src/render/soft_shadows.*`, `soft_bounces.cpp`, `soft_shadows_detail.hpp` | Soft shadows in the light from all around, and the light that surfaces give each other |
+| `src/render/soft_shadows_sample.hpp` | Looking both up for 8 pixels at a time |
 | `src/render/shading.hpp` | Lights in view space, Blinn-Phong, shadow lookups and the per-pixel shaders |
 | `src/render/thread_pool.*` | Persistent worker threads |
 | `src/render/cpus.*` | How many CPUs and cores the process may use |
@@ -446,8 +452,10 @@ from the position of the pixel.
 - **Lights**: the directional lights come on top, with the same formulas for one direction, and one can have a shadow. Their
   `diffuse` is linear here: 1 makes a white dull surface that faces them white. They get a roughness of at least 0.045, the
   highlight of a perfect mirror would be a point.
-- **Occlusion** maps dim only the light from all around, a lamp is either blocked or not. What a surface **gives off** is
-  added at the end; it lights nothing else.
+- **Occlusion** maps dim only the light from all around, a lamp is either blocked or not. So do
+  [soft shadows](#soft-shadows-and-bounced-light), which are computed instead of painted. Such a map has the small folds and
+  soft shadows the big ones, and often both have the same, so the darker one of them counts. What a surface **gives off** is
+  added at the end, and lights the surfaces around it as bounced light.
 - **Tone mapping**: light has no upper end, a screen has. After the exposure `tone_map()` leaves colors up to about 0.8 as
   they are, so a base color looks like it was chosen, and squeezes everything brighter into what is left, with less and
   less color. It is the PBR neutral tone mapper of the Khronos group.
@@ -520,6 +528,66 @@ from all around still arrives; the program makes it half as bright beside lights
 flat shading a triangle's color is computed with and without that light, and each pixel blends between the two. The
 policies are templates over whether there are shadows, so a frame without them runs the same code as before.
 
+### Soft shadows and bounced light
+
+A shadow map knows about the light from one direction. The light of the environment comes from all of them, and most
+places don't see all of it: not the inside of a fold, not the ground below the model. What they see instead is another
+surface, which sends some light of its own color. Both stay the same however the camera moves, so `soft_shadows_t` has
+them for the whole scene, and they are only computed again when a mesh or the light moves. `soft_shadows_aim()` prepares
+that, `renderer_t::render_soft_shadows()` does it, all at once or a part per frame: while the sun of the viewer moves, the
+pictures keep coming, with the soft shadows of a moment ago.
+
+Five stages (`soft_stage_t`) come one after the other. The first two are in `src/render/soft_shadows.cpp`, those for the
+bounced light in `src/render/soft_bounces.cpp`:
+
+1. **Places** (`soft_find_places()`). What is stored are the points of a grid, 64 along the longest side of the scene. Only
+   those count that a surface looks up, 25,000 for a knot, and each stands for the middle of the places that do, with the
+   average of their normals. When surfaces that face different ways look up the same point, a floor and what hangs above it or
+   the sides of a corner, up to three groups of them get a place each: in the middle between them there is a light that
+   none of them has.
+2. **Directions** (`soft_add_directions()`). 256 of them, close together where the environment is bright and further apart
+   where it is dark, each for about the same amount of light. For each the scene is drawn into a depth map of 256 × 256
+   texels, as for a shadow map, and every place looks up what is between it and the light. A direction stands for a small
+   cone, not for a ray: 13 looks into the depth map find out how far away the things in the way are, which says how wide
+   the cone is there, and 12 more how much of it they cover. That makes 256 directions look like thousands. Depth maps this
+   coarse could make a surface seem to be in its own way, so only what lies above its plane counts for the light from its
+   front. Most triangles are smaller than a texel here, `draw_opaque()` tests 8 of them at a time.
+3. **Sides** (`soft_find_sides()`): what the surfaces in every cell of the grid look like, separately for the six sides they
+   can face: a piece of a plane with the average of their colors, the light they give off, and the light of the lamps.
+4. **Hits** (`soft_find_hits()`): 64 rays from every place, from cell to cell until they meet a side that faces them. Each
+   is followed once, the bounces only need to know where it ended. The places of a cube of 3 × 3 × 3 have different rays.
+5. **Bounces** (`soft_bounce()`): every side gives back its color times the light it gets, the places add up what their rays
+   bring, and that light goes into the next round. By default there are 4 rounds. Each of them brings about the same share of
+   what the one before it brought, so the last one gets multiplied by what an endless row of them would add up to.
+   It also takes the average with its neighbors, which have other rays. That removes the noise that is left of 64 rays, less so
+   where something bright is close.
+
+What is stored of a place isn't one number, since a wall next to it takes light from the surfaces that face it and none from
+those that face away. It is the share of the light that gets there for any normal n as `a + b · n`, 4 numbers, fitted to the
+average normal and 4 that are tilted by 40° (`soft_fit()`). Several places at one point are joined to 4 numbers that are
+right for the normal of each of them (`soft_join()`). That is there twice: weighted by how much light comes from where, which
+is right for dull surfaces, and as if it came evenly from everywhere, for what surfaces mirror, where the light from one side
+matters. Bounced light has such 4 numbers for red, green and blue. A pixel blends the numbers of the 8 points around it
+(`soft_blend()`) and puts its normal in at the end. That gives the same as blending the light at each of the points, so a point
+that is bright for surfaces facing up doesn't light up the wall next to it.
+
+- **Looking it up**: `pbr_shade()` knows where in the world a pixel lies, and looks a step of the grid in front of the
+  surface, so that points behind it don't count. The other ways of shading have no light from all around, and no use for it.
+- **The ground** has two squares of values instead, a fine one around the scene and a wide one with the far ends of the
+  shadow, which fade into each other and into the open ground. `render_background()` takes them away from the ground of a
+  panorama. A floor that is a mesh finds them too: triangles that lie on the ground and face up are a part of it, whichever
+  mesh they are in. Light that comes from below comes from the ground, so there is less of it above its shadow. That is
+  why the directions from above come first.
+- **The same bits**: threads add up whole numbers, and lists of what they found are put together in the order of the
+  triangles. So the result doesn't depend on how many threads there are and how the work is split over frames.
+
+It is not exact. Compared with a path tracer, which follows hundreds of random light paths from every pixel, the light from
+around is up to 1.5 % off on average for models that stand in the open, and what surfaces give each other 2 to 6 % in rooms
+with colored walls. Folds much smaller than the cells of the grid get no soft shadow, that is what occlusion maps are for.
+Where walls without any thickness meet, a little light gets around their edges, because the light is tested some way off the
+surface. Deep in a building, where less than a hundredth of the light gets to, that can be half as much again. A floor on
+the ground only gets the light from around, nothing from the surfaces above it.
+
 ### The background
 
 `renderer_t::render_background()` puts a panorama behind the meshes. It comes last and only fills the pixels whose depth
@@ -536,11 +604,11 @@ subtracts the 4 % every surface mirrors: the sky isn't a surface.
   tone mapping would turn it white at any time of the day. So it gets no brighter than 8, and a low sun is orange.
 - **The ground** (`ground_t`): below the horizon a pixel shows the level ground. Where the view hits it is known, so the
   shadow map can tell whether that place lies in a shadow. How much darker it is there follows from the lights: the part of
-  the light on level ground that comes from the one with the shadow is missing (`shadow_on_level()`). The panorama itself
-  is infinitely far away at first, its ground slides along under the model when the camera moves. With `ground_t::eye`, how
-  high above the ground it was taken, a pixel shows what the panorama has in the direction of the place it hits, seen from
-  there, and the ground stays under the model. What stands upright in the picture gets laid flat on that ground, which can
-  only be seen close by.
+  the light on level ground that comes from the one with the shadow is missing (`light_on_level()`), and of the light from
+  around the part that [soft shadows](#soft-shadows-and-bounced-light) take. The panorama itself is infinitely far away at
+  first, its ground slides along under the model when the camera moves. With `ground_t::eye`, how high above the ground it was
+  taken, a pixel shows what the panorama has in the direction of the place it hits, seen from there, and the ground stays
+  under the model. What stands upright in the picture gets laid flat on that ground, which can only be seen close by.
 - **A sun in a photo** is a few pixels in the panorama. As a part of the light from all around it lights the model but
   can't cast a shadow, so `panorama_take_sun()` (`src/render/panorama.cpp`) looks for it: it adds up the light of the
   panorama in 18,000 parts about 1.5° wide, takes the strongest, and finds the middle of the light in the circle of 3°

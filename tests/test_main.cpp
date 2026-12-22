@@ -1220,6 +1220,8 @@ constexpr test_group_t GROUPS[] = {
     {"threads_normal_map", [] { test_threads_match_single_textured("normal mapped soup", true, false); }},
     {"threads_normal_map_white", [] { test_threads_match_single_textured("white normal mapped soup", true, true); }},
     {"threads", test_threads_match_single},
+    {"bounced_light", run_bounced_light_tests},
+    {"soft_shadows", run_soft_shadow_tests},
     {"raster", run_raster_tests},
     {"render", run_render_tests},
     {"image", run_image_tests},

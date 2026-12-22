@@ -76,6 +76,8 @@ set(OPENRAST_CORE_SOURCES
     src/render/renderer_pbr.cpp
     src/render/pbr.cpp
     src/render/shadow_map.cpp
+    src/render/soft_bounces.cpp
+    src/render/soft_shadows.cpp
     src/render/environment.cpp
     src/render/panorama.cpp
     src/render/sky.cpp
@@ -150,6 +152,7 @@ if(OPENRAST_BUILD_TESTS)
         tests/test_environment.cpp
         tests/test_pbr.cpp
         tests/test_background.cpp
+        tests/test_soft_shadows.cpp
         tests/test_sky.cpp
         tests/test_materials.cpp
         tests/test_thread_pool.cpp
@@ -185,6 +188,7 @@ if(OPENRAST_INSTALL)
             PATTERN "application.hpp" EXCLUDE
             PATTERN "log.h" EXCLUDE
             PATTERN "renderer_detail.hpp" EXCLUDE
+            PATTERN "soft_shadows_detail.hpp" EXCLUDE
             PATTERN "c_numbers.hpp" EXCLUDE
     )
     install(FILES ${PROJECT_BINARY_DIR}/generated/openrast_version.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/openrast)

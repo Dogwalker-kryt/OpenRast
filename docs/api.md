@@ -2,9 +2,9 @@
 
 OpenRast renders Wavefront OBJ and glTF 2.0 models on the CPU: one mesh with its materials and textures, a perspective
 camera, clipping, a depth buffer and flat, smooth (per-pixel Blinn-Phong), physically based or normal-visualizing shading
-with up to 4 colored lights and shadows, in front of a computed sky or a panorama, on all cores with AVX2. This reference
-lists every type and function with its comment. How they work together, from the model file to the finished image, is
-described in
+with up to 4 colored lights, shadows and the light that surfaces give each other, in front of a computed sky or a
+panorama, on all cores with AVX2. This reference lists every type and function with its comment. How they work together,
+from the model file to the finished image, is described in
 [docs/architecture.md](https://github.com/Dogwalker-kryt/OpenRast/blob/main/docs/architecture.md); building and
 running the program in the [README](https://github.com/Dogwalker-kryt/OpenRast#readme).
 
@@ -22,6 +22,7 @@ The C++ names are in namespace `openrast`, which the tables and the text here le
 | Rasterize a triangle yourself | `simd::fill_triangle_shaded()` in `rasterizer/simd/triangle_shaded_avx2.hpp` |
 | Lights | `lighting_t`, `directional_light_t`, `lighting_preset()` in `render/lighting.hpp`, `render_settings_t::lighting` |
 | Shadows | `shadow_map_t`, `shadow_map_aim()` in `render/shadow_map.hpp`, `renderer_t::render_shadow_map()` |
+| Soft shadows, light from other surfaces | `soft_shadows_t`, `soft_shadows_aim()` in `render/soft_shadows.hpp`, `renderer_t::render_soft_shadows()` |
 | Physically based shading | `SHADE_PBR`, `render_settings_t::environment`, `render_settings_t::exposure`, `surface_t` in `render/material.hpp`; the shader in `render/pbr.hpp` |
 | Light from all around | `environment_load()`, `environment_from_panorama()`, `environment_build()`, `environment_studio()` in `render/environment.hpp` |
 | A sky with a sun | `sky_build()` and `sky_t` in `render/sky.hpp` |
@@ -166,6 +167,33 @@ Textures for it go into the library like a normal map: `surface_t::surface_map` 
 with the roughness, its blue one with how metallic it is, and its red one says how much light from all around gets there;
 `surface_map_build()` puts one together from separate images. `surface_t::emissive_map` is a color, times `emissive`. In the
 built mesh the surfaces are in `mesh_t::surfaces`, and can still be changed between frames.
+
+## Soft shadows and bounced light
+
+An environment lights every place as if nothing else was there. `soft_shadows_t` knows how much of that light gets to the
+places of a scene, and how much the surfaces there give each other instead. It is computed for a list of meshes with their
+matrices, and then holds for every camera, until a mesh or the light moves:
+
+```cpp
+const openrast::placed_mesh_t scene[] = {{&mesh, model_matrix}, {&floor, floor_matrix}};
+openrast::soft_shadows_t soft; // the settings point to it: it has to live as long as frames are drawn with it
+if (openrast::soft_shadows_aim(&soft, scene, 2, -0.6f, settings)) { // the ground is at y = -0.6
+    renderer.render_soft_shadows(&soft);
+    settings.soft_shadows = &soft;
+}
+renderer.render_mesh(fb, db, &mesh, &model_matrix, &camera, &settings, &background);
+renderer.render_mesh(fb, db, &floor, &floor_matrix, &camera, &settings, nullptr);
+```
+
+The settings say where the light comes from: `environment`, `environment_brightness`, `environment_turn` and `lighting`
+have to be there already, and `shadows` with its map drawn, since light that is blocked can't go on to other surfaces.
+What lights that follow the camera shine on gives nothing to others. The ground is the one `render_background()` draws, or a
+floor among the meshes; without one it is `-INFINITY`. Two more arguments say from how many directions the scene is looked
+at (256), and how often light goes on from surface to surface (4, 0 for soft shadows alone).
+
+It takes a fraction of a second. A window can do a part of it per frame instead, `render_soft_shadows(&soft, 8)` for
+example, until that returns true; before that they don't show. To keep the old ones in the meantime, aim another
+`soft_shadows_t` and swap the two when it is done. Only `SHADE_PBR` and `render_background()` use them.
 
 ## Sky and background
 

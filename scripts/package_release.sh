@@ -31,7 +31,7 @@ fi
 
 rm -rf "$STAGE" "$OUT/$NAME.zip"
 mkdir -p "$STAGE/models"
-for model in torus cube knot_100k textured_torus checker_plane bumpy_torus lattice_torus material_spheres; do
+for model in torus cube knot_100k textured_torus checker_plane bumpy_torus lattice_torus material_spheres room; do
     python3 scripts/gen_test_models.py "$STAGE/models/$model.obj" >/dev/null
 done
 
@@ -41,6 +41,8 @@ done
     -png "$BUILD/check.png" >/dev/null
 "$BUILD/openrast" -model "$STAGE/models/material_spheres.obj" -w 320 -h 240 -shade pbr -png "$BUILD/check.png" >/dev/null
 "$BUILD/openrast" -model "$STAGE/models/lattice_torus.obj" -w 320 -h 240 -sun 10 -shadows -floor -png "$BUILD/check.png" >/dev/null
+"$BUILD/openrast" -model "$STAGE/models/room.obj" -w 320 -h 240 -sun 57 -envturn 75 -shadows -yaw 0 -pitch 3 -zoom 0.6 \
+    -png "$BUILD/check.png" >/dev/null
 
 cp "$BUILD/openrast" "$STAGE/"
 strip "$STAGE/openrast"
@@ -65,6 +67,8 @@ Try it
   ./openrast -gtk -model models/bumpy_torus.obj -lights sun -shadows -floor
   ./openrast -gtk -model models/lattice_torus.obj -env sky -shadows -floor          up and down move the sun
   ./openrast -gtk -model models/material_spheres.obj -shade pbr                     gold, copper and plastic
+  ./openrast -gtk -model models/room.obj -sun 57 -shadows -yaw 0 -pitch 3 -zoom 0.6   space stops the turning, left and
+                                                                                    right move the sun around the room
   ./openrast -model models/textured_torus.obj -w 1920 -h 1080 -msaa 4 -png torus.png  render into an image
   ./openrast -model models/knot_100k.obj -bench 200                                 benchmark
   ./openrast -help lists all options.
@@ -81,7 +85,8 @@ In the window
 With 4, physically based shading, also
   e             environment: studio, sky    b        show it behind the model: off, sharp, blurred
   left right    turn it                     up down  the sun of the sky
-  + -           exposure
+  + -           exposure                    o        soft shadows
+  i             light that bounces off other surfaces
 
 Your own .obj, .gltf and .glb models work too, with their materials and PNG, JPEG, TGA or PNM textures, and your own
 surroundings: -env photo.hdr -shadows -floor puts the model into a panorama (https://polyhaven.com/hdris has free ones).
