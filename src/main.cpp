@@ -59,6 +59,8 @@ void print_usage() {
         "  -envturn <degrees> pbr: turns the environment around the model, its sun too\n"
         "  -background <off|sharp|blurred>  pbr: the environment behind the model (default sharp with -env, else off)\n"
         "  -exposure <factor> pbr: all light times this (default 1)\n"
+        "  -glow <on|off|0-1> pbr: very bright things shine onto what is around them in the picture. a number says with how\n"
+        "                     much of their light (default on, which is %.1f)\n"
         "  -metallic <0-1>    pbr: how metallic all materials are, instead of what they say (maps still vary it)\n"
         "  -roughness <0-1>   pbr: the same, from polished (0) to dull (1)\n"
         "  -threads <n>       render threads, 0 = one per cpu core it may use (default 0)\n"
@@ -83,9 +85,9 @@ void print_usage() {
         "  e          next environment                 b   background off / sharp / blurred\n"
         "  left right turn the environment             up down  the sun of the sky\n"
         "  + -        exposure                         o   soft shadows on / off\n"
-        "  i          bounced light on / off\n"
+        "  i          bounced light on / off           g   glow on / off\n"
         "\n",
-        WIDTH, HEIGHT, SOFT_SHADOWS_MIN_DIRECTIONS, SOFT_SHADOWS_MAX_DIRECTIONS, SOFT_SHADOWS_MAX_BOUNCES, SOFT_SHADOWS_BOUNCES);
+        WIDTH, HEIGHT, SOFT_SHADOWS_MIN_DIRECTIONS, SOFT_SHADOWS_MAX_DIRECTIONS, SOFT_SHADOWS_MAX_BOUNCES, SOFT_SHADOWS_BOUNCES, static_cast<double>(GLOW));
 }
 
 /**
@@ -240,6 +242,16 @@ bool parse_args(const int argc, char **argv, application_t *state, bool *show_he
             if (!parse_float(value, MIN_EXPOSURE, MAX_EXPOSURE, &state->settings.exposure)) {
                 log_error(ANSI_BOLD "-exposure" ANSI_RESET " needs a factor between " ANSI_BOLD "%g" ANSI_RESET " and " ANSI_BOLD "%g" ANSI_RESET ", got " ANSI_BOLD "%s" ANSI_RESET,
                           MIN_EXPOSURE, MAX_EXPOSURE, value);
+                return false;
+            }
+            pbr_wanted = true;
+            ++i;
+        } else if (is("-glow")) {
+            if (!need_value("on, off or a number from 0 to 1")) return false;
+            state->glow = strcmp(value, "on") == 0 ? GLOW : 0.0f;
+            if (strcmp(value, "on") != 0 && strcmp(value, "off") != 0 && !parse_float(value, 0.0f, 1.0f, &state->glow)) {
+                log_error(ANSI_BOLD "-glow" ANSI_RESET " needs " ANSI_BOLD "on" ANSI_RESET ", " ANSI_BOLD "off" ANSI_RESET " or a number from " ANSI_BOLD "0" ANSI_RESET " to "
+                          ANSI_BOLD "1" ANSI_RESET ", got " ANSI_BOLD "%s" ANSI_RESET, value);
                 return false;
             }
             pbr_wanted = true;
@@ -407,7 +419,7 @@ int run(application_t *state, const int argc, char **argv) {
     if (state->has_model) {
         state->renderer = std::make_unique<renderer_t>(state->threads);
         log_info("shading       " ANSI_BOLD "%s" ANSI_RESET ANSI_GRAY " · back face culling " ANSI_RESET "%s%s%s%s%s" ANSI_GRAY " · msaa " ANSI_RESET "%s"
-                 ANSI_GRAY " · lights " ANSI_RESET "%s" ANSI_GRAY " · shadows " ANSI_RESET "%s%s%s%s%s%s",
+                 ANSI_GRAY " · lights " ANSI_RESET "%s" ANSI_GRAY " · shadows " ANSI_RESET "%s%s%s%s%s%s%s%s",
                  shade_mode_name(state->settings.shade), culling_name(state->settings.culling),
                  state->mesh.textured() ? ANSI_GRAY " · texture filter " ANSI_RESET : "",
                  state->mesh.textured() ? texture_filter_name(state->settings.filter) : "",
@@ -418,7 +430,9 @@ int run(application_t *state, const int argc, char **argv) {
                  state->settings.shade == SHADE_PBR ? (state->soft ? "on" : "off") : "",
                  state->show_floor ? ANSI_GRAY " · floor" ANSI_RESET : "",
                  state->settings.shade == SHADE_PBR ? ANSI_GRAY " · background " ANSI_RESET : "",
-                 state->settings.shade == SHADE_PBR ? background_name(state->background) : "");
+                 state->settings.shade == SHADE_PBR ? background_name(state->background) : "",
+                 state->settings.shade == SHADE_PBR ? ANSI_GRAY " · glow " ANSI_RESET : "",
+                 state->settings.shade == SHADE_PBR ? (state->glow > 0.0f ? "on" : "off") : "");
         log_info("threads       " ANSI_BOLD "%u" ANSI_RESET "%s", state->renderer->threads(),
                  state->renderer->threads() > 1 ? ANSI_GRAY " · screen split into 32 or 64 px tiles" ANSI_RESET : "");
     }

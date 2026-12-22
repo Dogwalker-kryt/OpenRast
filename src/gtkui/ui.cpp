@@ -327,6 +327,11 @@ gboolean on_key(GtkEventControllerKey *, const guint keyval, guint, GdkModifierT
             log_gtk("bounced light " ANSI_BOLD "%s" ANSI_RESET "%s", state->bounces > 0 ? "on" : "off", only_for_pbr(state));
             break;
 
+        case GDK_KEY_g:
+            state->glow = state->glow > 0.0f ? 0.0f : GLOW;
+            log_gtk("glow " ANSI_BOLD "%s" ANSI_RESET "%s", state->glow > 0.0f ? "on" : "off", only_for_pbr(state));
+            break;
+
         case GDK_KEY_n:
             state->settings.normal_maps = !state->settings.normal_maps;
             log_gtk("normal maps " ANSI_BOLD "%s" ANSI_RESET "%s", state->settings.normal_maps ? "on" : "off",

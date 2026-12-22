@@ -28,6 +28,7 @@ The C++ names are in namespace `openrast`, which the tables and the text here le
 | A sky with a sun | `sky_build()` and `sky_t` in `render/sky.hpp` |
 | Panoramas | `hdr_load()` in `image/image.hpp`; `panorama_build()`, `panorama_take_sun()`, `panorama_add_disc()`, `panorama_blur()` in `render/panorama.hpp` |
 | Something behind the meshes | `renderer_t::render_background()`, `ground_t` in `render/renderer.hpp` |
+| A glow around very bright things | `render_settings_t::glow`, `renderer_t::render_glow()` |
 | Metallic and roughness maps | `surface_t::surface_map`, `surface_map_build()`, `metallic_from_specular()` in `render/surface_map.hpp` |
 | Normal maps | `material_t::normal_image`, `normal_map_from_heights()`, `normal_map_from_normals()` in `render/normal_map.hpp`, `mesh_t::tangents`, `render_settings_t::normal_maps` |
 | Hidden sides | `render_settings_t::culling`, `culling_t`, `mesh_t::closed`, `mesh_t::triangle_sides`, `material_t::one_sided` |
@@ -246,6 +247,23 @@ ground.eye = 3.0f; // how far above the ground it was taken, compared to the siz
 turn with it, turn its direction the same way with `mat4f_rotate_y()`. `panorama_blur()` makes a panorama look out of focus,
 `panorama_add_disc()` puts the sun of a computed sky into it first, and `panorama_build()` makes one from any function, as
 `environment_build()` does for the light alone.
+
+## Glow
+
+Lamps, the sun and what mirrors them are brighter than anything a screen can show. In a camera or an eye some of that light
+gets onto what is around them in the picture. `render_glow()` does that, last in a frame, for everything `SHADE_PBR` and
+`render_background()` have drawn with `render_settings_t::glow` above 0:
+
+```cpp
+settings.glow = 0.2f; // a fifth of the light that is too bright, as the program does it. 0, the default, is no glow
+renderer.render_mesh(fb, db, &mesh, &model_matrix, &camera, &settings, &background);
+renderer.render_background(fb, db, &sky.panorama, &camera, &settings, &ground);
+renderer.render_glow(fb, &settings);
+```
+
+Until then the pixels remember how bright they are in the byte that is their alpha otherwise, it isn't 255 where something is
+too bright. Things that are to glow need a `surface_t::emissive` well above 1, a lamp about 4 to 10. In an MTL file that is
+`Ke`, in a glTF file it takes `KHR_materials_emissive_strength`.
 
 ## Normal maps
 

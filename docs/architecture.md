@@ -46,6 +46,7 @@ flowchart TD
     pano -.->|background| behind["renderer_t::render_background()<br/>where no mesh is"]
     soft -.-> behind
     behind -.-> fb
+    fb <-.->|pbr| shine["renderer_t::render_glow()<br/>the last step, render/glow.cpp"]
     fb --> png["-png: png_write()<br/>image/png.cpp, deflate.cpp"]
     fb --> ppm["-ppm: write_ppm_FB2()"]
     fb --> gtk["-gtk: cairo draws the buffer<br/>gtkui/ui.cpp"]
@@ -79,6 +80,7 @@ flowchart TD
 | `src/render/sky.*` | The computed sky, its ground and its sun |
 | `src/render/pbr.*` | The physically based shader, its table of how much microfacets reflect, tone mapping |
 | `src/render/renderer_pbr.cpp` | Compiles the pbr draws, in parallel with `renderer.cpp` |
+| `src/render/glow.*` | How bright a pixel really is, kept in its alpha, and the glow around what is too bright for the screen |
 | `src/render/srgb.hpp`, `lanes.hpp` | Small AVX2 helpers: screen colors to linear light and back, masks for the last lanes |
 | `src/render/shadow_map.*` | Shadow maps: aiming one at the scene from a light |
 | `src/render/soft_shadows.*`, `soft_bounces.cpp`, `soft_shadows_detail.hpp` | Soft shadows in the light from all around, and the light that surfaces give each other |
@@ -683,6 +685,32 @@ subtracts the 4 % every surface mirrors: the sky isn't a surface.
 - **Blurred**: `panorama_blur()` makes every pixel the average of a circle, like a lens that is focused on the model,
   with the octahedral maps of the environments. The sun would become a disc still a thousand times as bright as white
   then, with an edge like a staircase, so lights get dimmed to 64 times the average beforehand.
+
+### The glow
+
+Tone mapping makes light of any brightness fit into a pixel, but then a lamp looks like white paper in the sun. In a camera or
+an eye the light of a lamp also gets scattered a bit, and that glow around it is how one sees how bright it is.
+`renderer_t::render_glow()` adds it at the end of a frame, to what pbr shading and the background have drawn
+(`src/render/glow.cpp`).
+
+- **How bright a pixel is** has to survive until then. The alpha of a pixel is free, so it is 255 as long as the screen can show
+  the light, and every step below that means 2^(1/64) times as much light in the brightest channel (`keep_brightness()`). The
+  last one is 16 times as bright as white. More doesn't count, or small highlights would flicker when they move. With MSAA a
+  pixel gets the average of the light of its samples, not of these bytes, which are logarithms.
+- **Which light glows**: all that is above white, in the color the pixel had before the tone mapping (`tone_map_back()`). A
+  pixel at the edge of a lamp is a mix of the lamp and what is behind it, so it is darker than a lamp that bright would look.
+  By how much says what share of the pixel the lamp has, and with that which color it is.
+- **Its shape** is a sum of bell curves, from 0.3 to 12 % of the height of the picture wide, each twice as wide as the one before
+  and with two thirds of its light. Wide ones would take forever pixel by pixel. So the light is gathered in a picture with a
+  quarter of the width and height, which is halved again and again. On the way back up every size gives its share to the next
+  larger one. Each step is a small smooth filter, and many of those after each other are close to a bell curve: there
+  are no squares to be seen, and the glow of a lamp hardly changes when it moves by a pixel.
+- **Adding it** happens before the tone mapping, as if the light had been there all along: the colors go back to light, get the
+  glow, and through the tone mapping again. So a red lamp has a red glow, and only the brightest part of it becomes white.
+  Pixels no light gets to aren't touched, and when nothing is too bright, which looking at all pixels tells in 0.2 ms,
+  nothing else happens.
+- **Threads** share the picture in strips of 32 rows. Some of the light of a strip belongs to a row of texels of the next one.
+  It waits in a row of its own until both are done, so all sums come in the same order with any number of threads.
 
 ### Threads
 

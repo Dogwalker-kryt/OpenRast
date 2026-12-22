@@ -34,6 +34,10 @@ Each version's section is also the text of its GitHub release.
   to surface. A red wall in the sun makes a white one next to it reddish, and glowing surfaces are lamps. The ground gets
   that light too, also the one in a photo, and gives some of it back. `-bounces <n>`, `i` in the viewer. Both together take
   a quarter to half a second on 4 cores for the test models, and the viewer spreads that over several frames
+- Glow: what is brighter than white in a pbr picture, a lamp, the sun or a highlight, shines onto the picture around it in its
+  own color, as in a camera. `-glow on|off|<0-1>` and `g` in the viewer, where it is on by default;
+  `render_settings_t::glow` and `renderer_t::render_glow()` in the library. It adds about 1 ms to a frame of 1280 × 720 on 4
+  cores, and nothing changes in a picture without anything that bright
 - `-envturn` or the arrow keys left and right turn the surroundings around the model, `e` in the viewer switches between
   the studio, the sky and the file of `-env`
 - Materials say how metallic and rough they are, what they give off and where light from all around doesn't get to:

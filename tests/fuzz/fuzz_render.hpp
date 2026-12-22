@@ -1,8 +1,9 @@
 /**
  * @file
  * @brief what the model fuzzers do with a mesh they could build: render it into a small framebuffer with 2 threads,
- *        the flag byte of the input picks the shading, culling, filter, camera, lights, shadows and the background. the
- *        tests run it with every flag byte. only a few of them have soft shadows, those take longer than all the rest
+ *        the flag byte of the input picks the shading, culling, filter, camera, lights, shadows, the background and the
+ *        glow. the tests run it with every flag byte. only a few of them have soft shadows, those take longer than all the
+ *        rest
  */
 #pragma once
 
@@ -32,6 +33,7 @@ inline void fuzz_render(const openrast::mesh_t &mesh, const uint8_t flags) {
     settings.lighting = lighting_preset(static_cast<lighting_preset_t>((flags / 3) % LIGHTING_PRESET_COUNT));
     settings.lighting.lights[0].disc = 0.1f;
     settings.environment_turn = static_cast<float>(flags) * 0.4f;
+    settings.glow = static_cast<float>(flags % 5) * 0.4f;
 
     // shadows from one of the lights if there are any, into a small map of any size, not only powers of two
     static shadow_map_t shadow_map;
@@ -80,4 +82,5 @@ inline void fuzz_render(const openrast::mesh_t &mesh, const uint8_t flags) {
         if (flags & 16) ground.shadow = {0.9f, 0.6f, 0.3f};
         renderer.render_background(fb, db, &noise, &camera, &settings, on_ground ? &ground : nullptr);
     }
+    renderer.render_glow(fb, &settings);
 }

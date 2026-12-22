@@ -87,6 +87,9 @@ struct render_settings_t {
     float environment_brightness = 1.0f;
     float environment_turn = 0.0f; // turns the environment around the y axis, in radians, counterclockwise seen from above
     float exposure = 1.0f; // pbr shading: all light times this, like the exposure of a camera
+    // pbr shading and render_background(): how much of the light that is too bright for the screen render_glow() spreads around
+    // it, from 0 to 1. above 0 the pixels say how bright they are until then: the A of those that are too bright isn't 255
+    float glow = 0.0f;
 };
 
 /**
@@ -152,6 +155,15 @@ public:
      */
     void render_background(openrast::FB2 *fb, const openrast::DB *db, const hdr_image_t *panorama, const camera_t *camera,
                            const render_settings_t *settings, const ground_t *ground = nullptr);
+
+    /**
+     * @brief makes everything that is too bright for the screen shine onto the pixels around it, like it does in a camera or an
+     *        eye: things that glow, the sun and what mirrors it
+     * @param settings the ones of the draws into fb. the glow of the last one counts, 0 = nothing happens
+     * @note call it last, after render_background(). it costs little when nothing is that bright. a clear color needs an A
+     *       of 255
+     */
+    void render_glow(openrast::FB2 *fb, const render_settings_t *settings);
 
     /**
      * @brief draws the depth of mesh as the light of map sees it into map, so it casts shadows

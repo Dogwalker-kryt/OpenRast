@@ -75,6 +75,7 @@ set(OPENRAST_CORE_SOURCES
     src/render/renderer_textured_shadows.cpp
     src/render/renderer_pbr.cpp
     src/render/pbr.cpp
+    src/render/glow.cpp
     src/render/shadow_map.cpp
     src/render/soft_bounces.cpp
     src/render/soft_shadows.cpp
@@ -153,6 +154,7 @@ if(OPENRAST_BUILD_TESTS)
         tests/test_environment.cpp
         tests/test_pbr.cpp
         tests/test_background.cpp
+        tests/test_glow.cpp
         tests/test_culling.cpp
         tests/test_soft_shadows.cpp
         tests/test_sky.cpp

@@ -1285,6 +1285,7 @@ constexpr test_group_t GROUPS[] = {
     {"environment", run_environment_tests},
     {"pbr", run_pbr_tests},
     {"background", run_background_tests},
+    {"glow", run_glow_tests},
     {"culling", run_culling_tests},
     {"sky", run_sky_tests},
     {"materials", run_material_tests},

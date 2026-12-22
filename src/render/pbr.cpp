@@ -4,6 +4,7 @@
  */
 
 #include "pbr.hpp"
+#include "glow.hpp"
 #include "panorama_sample.hpp"
 #include "thread_pool.hpp"
 #include <algorithm>
@@ -183,12 +184,17 @@ __always_inline open8_t soft_shadows_open(const soft_lookup_t &soft, const pbr_p
 /**
  * @brief linear light as the screen shows it
  * @tparam Surface see tone_map()
+ * @param glow see pbr_frame_t
  */
 template <bool Surface>
-__always_inline __m256i develop(const rgb8_t &light, const float exposure) {
+__always_inline __m256i develop(const rgb8_t &light, const float exposure, const __m256i glow) {
     const __m256 e = _mm256_set1_ps(exposure);
-    const rgb8_t mapped = tone_map<Surface>({_mm256_mul_ps(light.r, e), _mm256_mul_ps(light.g, e), _mm256_mul_ps(light.b, e)});
-    return pack_rgb(linear_to_srgb(mapped.r), linear_to_srgb(mapped.g), linear_to_srgb(mapped.b));
+    const rgb8_t exposed = {_mm256_mul_ps(light.r, e), _mm256_mul_ps(light.g, e), _mm256_mul_ps(light.b, e)};
+    const rgb8_t mapped = tone_map<Surface>(exposed);
+    const __m256i pixels = pack_rgb(linear_to_srgb(mapped.r), linear_to_srgb(mapped.g), linear_to_srgb(mapped.b));
+    // max(nan, 0) is 0
+    const auto clean = [](const __m256 v) { return _mm256_max_ps(v, _mm256_setzero_ps()); };
+    return keep_brightness(pixels, _mm256_max_ps(clean(exposed.r), _mm256_max_ps(clean(exposed.g), clean(exposed.b))), glow);
 }
 
 } // namespace
@@ -347,7 +353,7 @@ __m256i pbr_shade(const pbr_frame_t &frame, const pbr_material_t &material, cons
         }
     }
 
-    return develop<true>({_mm256_add_ps(light[0], emitted.r), _mm256_add_ps(light[1], emitted.g), _mm256_add_ps(light[2], emitted.b)}, frame.exposure);
+    return develop<true>({_mm256_add_ps(light[0], emitted.r), _mm256_add_ps(light[1], emitted.g), _mm256_add_ps(light[2], emitted.b)}, frame.exposure, frame.glow);
 }
 
 __m256i pbr_background(const background_frame_t &frame, const int32_t first_x, const int32_t first_y) {
@@ -417,7 +423,7 @@ __m256i pbr_background(const background_frame_t &frame, const int32_t first_x, c
             color[2] = _mm256_fmadd_ps(share, _mm256_set1_ps(d.color.z), color[2]);
         }
     }
-    return develop<false>({color[0], color[1], color[2]}, frame.exposure);
+    return develop<false>({color[0], color[1], color[2]}, frame.exposure, frame.glow);
 }
 
 } // namespace openrast

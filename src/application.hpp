@@ -40,6 +40,7 @@ constexpr float FLOOR_GAP = 1e-3f;
 constexpr vec3f_t FLOOR_COLOR = {0.72f, 0.72f, 0.72f};
 
 constexpr float MIN_EXPOSURE = 0.001f, MAX_EXPOSURE = 1000.0f;
+constexpr float GLOW = 0.2f; // enough for a lamp to look like one, and hardly anything around a highlight
 // pbr shading with lights: this much of the environment and a light are together about as bright as the environment alone,
 // and shadows are dark enough to see
 constexpr float ENVIRONMENT_BESIDE_LIGHTS = 0.5f;
@@ -101,7 +102,7 @@ struct application_t {
     mat4f_t model_matrix = mat4f_identity();
     camera_t camera{};
     camera_t home_camera{}; // what R in the window resets to
-    render_settings_t settings{}; // rasterize_frame() fills in the lights, the shadows and the environment
+    render_settings_t settings{}; // rasterize_frame() fills in the lights, the shadows, the environment and the glow
     lighting_preset_t lights = LIGHTING_CAMERA;   // of flat and smooth shading
     lighting_preset_t pbr_lights = LIGHTING_NONE; // of pbr shading, on top of the light of the environment
     environment_kind_t environment_kind = ENVIRONMENT_STUDIO; // -env
@@ -125,6 +126,7 @@ struct application_t {
     bool soft = true;        // -softshadows: those in the light of the environment
     uint32_t soft_directions = SOFT_SHADOWS_DIRECTIONS;
     uint32_t bounces = SOFT_SHADOWS_BOUNCES; // -bounces: how often light goes on from surface to surface
+    float glow = GLOW; // -glow: how much light very bright things give what is around them in the picture, 0 = none. only with pbr
     uint32_t soft_per_frame = UINT32_MAX;    // see render_soft_shadows(). the window spreads the work over frames
     soft_shadows_t soft_shadows, next_soft_shadows; // the frames use the first until the next are done
     soft_scene_t soft_scene, next_soft_scene;       // and what they are for
@@ -233,6 +235,10 @@ inline bool background_visible(const application_t *state) {
 
 inline bool soft_shadows_visible(const application_t *state) {
     return state->settings.shade == SHADE_PBR && state->soft;
+}
+
+inline bool glow_visible(const application_t *state) {
+    return state->settings.shade == SHADE_PBR && state->glow > 0.0f;
 }
 
 /**
@@ -520,6 +526,7 @@ inline void rasterize_frame(application_t *state) {
         settings.environment = state->environment.empty() ? nullptr : &state->environment;
         if (current_lights(state) != LIGHTING_NONE) settings.environment_brightness = ENVIRONMENT_BESIDE_LIGHTS;
         settings.lighting = frame_lights(state, settings.environment_brightness);
+        settings.glow = glow_visible(state) ? state->glow : 0.0f;
         settings.shadows = nullptr;
         // the model fits into a sphere with radius 1 around the origin, everything that casts shadows. aimed every
         // frame, the light may follow the camera
@@ -546,6 +553,7 @@ inline void rasterize_frame(application_t *state) {
             state->renderer->render_mesh(state->frame_buffer_, state->depth_buffer, &state->floor_mesh, &identity,
                                          &state->camera, &settings, nullptr);
         }
+        state->renderer->render_glow(state->frame_buffer_, &settings);
         return;
     }
 
@@ -579,13 +587,13 @@ inline void run_benchmark(application_t *state) {
 
     log_bench(ANSI_BOLD "%u" ANSI_RESET " frames" ANSI_GRAY " (+%u warmup) · " ANSI_RESET
               ANSI_BOLD "%lu × %lu" ANSI_RESET ANSI_GRAY " · " ANSI_RESET "%s" ANSI_GRAY " shading · culling " ANSI_RESET "%s"
-              ANSI_GRAY " · msaa " ANSI_RESET "%s" ANSI_GRAY " · lights " ANSI_RESET "%s" ANSI_GRAY " · shadows " ANSI_RESET "%s%s%s%s"
+              ANSI_GRAY " · msaa " ANSI_RESET "%s" ANSI_GRAY " · lights " ANSI_RESET "%s" ANSI_GRAY " · shadows " ANSI_RESET "%s%s%s%s%s"
               ANSI_GRAY " · " ANSI_RESET ANSI_BOLD "%u" ANSI_RESET ANSI_GRAY " threads · " ANSI_RESET
               ANSI_BOLD "%zu" ANSI_RESET ANSI_GRAY " triangles per frame" ANSI_RESET,
               frames, warmup_frames, state->width, state->height,
               shade_mode_name(state->settings.shade), culling_name(state->settings.culling),
               state->settings.msaa == 4 ? "4x" : "off", current_lights_name(state).c_str(), state->shadows ? "on" : "off",
-              soft_shadows_visible(state) ? ANSI_GRAY " · soft shadows" ANSI_RESET : "",
+              soft_shadows_visible(state) ? ANSI_GRAY " · soft shadows" ANSI_RESET : "", glow_visible(state) ? ANSI_GRAY " · glow" ANSI_RESET : "",
               state->show_floor ? ANSI_GRAY " · floor" ANSI_RESET : "", background_visible(state) ? ANSI_GRAY " · background" ANSI_RESET : "",
               state->renderer ? state->renderer->threads() : 1u, frame_triangle_count(state));
 

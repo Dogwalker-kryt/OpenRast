@@ -214,6 +214,7 @@ pbr_frame_t make_pbr_frame(const frame_t &frame, const camera_t *camera, const r
     out.reflectance = &reflectance_table();
     out.environment_brightness = settings.environment_brightness;
     out.exposure = settings.exposure;
+    out.glow = _mm256_set1_epi32(settings.glow > 0.0f ? -1 : 0);
     out.base = {linear(frame.mesh->uniform_rgb.x), linear(frame.mesh->uniform_rgb.y), linear(frame.mesh->uniform_rgb.z)};
     out.filter = settings.filter;
     out.light_count = frame.lights.count;
@@ -339,6 +340,7 @@ void renderer_t::render_background(openrast::FB2 *fb, const openrast::DB *db, co
     frame.panorama = panorama;
     frame.brightness = settings->environment_brightness;
     frame.exposure = settings->exposure;
+    frame.glow = _mm256_set1_epi32(settings->glow > 0.0f ? -1 : 0);
     add_discs(settings->lighting, to_view, settings->environment_turn, settings->exposure, 2.0f / (projection.m[1][1] * static_cast<float>(fb->height)), &frame);
     if (ground) {
         frame.soft = soft_shadows_of(fb, camera, projection, *settings);
@@ -359,6 +361,10 @@ void renderer_t::render_background(openrast::FB2 *fb, const openrast::DB *db, co
         // samples that were only marked as cleared are what fb shows now
         if (samples) msaa.tiles[tile] = TILE_MIRROR;
     });
+}
+
+void renderer_t::render_glow(openrast::FB2 *fb, const render_settings_t *settings) {
+    if (settings->glow > 0.0f) add_glow(fb->buffer, fb->width, fb->height, std::min(settings->glow, 1.0f), &state_->pool, &state_->glow);
 }
 
 void renderer_t::render_mesh(openrast::FB2 *fb, openrast::DB *db, const mesh_t *mesh, const mat4f_t *model_matrix,

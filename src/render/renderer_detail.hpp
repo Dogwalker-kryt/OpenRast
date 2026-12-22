@@ -8,6 +8,7 @@
  */
 
 #include "renderer.hpp"
+#include "glow.hpp"
 #include "pbr.hpp"
 #include "shading.hpp"
 #include "../rasterizer/simd/triangle_shaded_avx2.hpp"
@@ -1171,7 +1172,8 @@ inline void materialize_samples(const frame_t &frame, const pixel_rect_t &rect, 
 }
 
 /**
- * @brief the average of 4 colors for 8 pixels, every channel rounded to nearest
+ * @brief the average of 4 colors for 8 pixels, every channel rounded to nearest. where some of them are too bright for the
+ *        screen, that light gets averaged and not the byte that says how much it is, see keep_brightness()
  */
 __always_inline __m256i average_samples(const __m256i a, const __m256i b, const __m256i c, const __m256i d) {
     const __m256i zero = _mm256_setzero_si256();
@@ -1183,7 +1185,12 @@ __always_inline __m256i average_samples(const __m256i a, const __m256i b, const 
                                     _mm256_add_epi16(_mm256_unpackhi_epi8(c, zero), _mm256_unpackhi_epi8(d, zero)));
     low = _mm256_srli_epi16(_mm256_add_epi16(low, two), 2);
     high = _mm256_srli_epi16(_mm256_add_epi16(high, two), 2);
-    return _mm256_packus_epi16(low, high);
+    const __m256i average = _mm256_packus_epi16(low, high);
+    if (__builtin_expect(!any_too_bright(_mm256_and_si256(_mm256_and_si256(a, b), _mm256_and_si256(c, d))), 1)) return average;
+
+    const __m256 sum = _mm256_add_ps(_mm256_add_ps(brightness_of(a), brightness_of(b)), _mm256_add_ps(brightness_of(c), brightness_of(d)));
+    const __m256i opaque = _mm256_set1_epi32(static_cast<int>(0xFF000000u));
+    return keep_brightness(_mm256_or_si256(average, opaque), _mm256_mul_ps(sum, _mm256_set1_ps(0.25f)), _mm256_set1_epi32(-1));
 }
 
 /**
@@ -1298,6 +1305,7 @@ struct render_state_t {
     std::vector<uint32_t> tile_entries;
     std::vector<pbr_surface_t> surfaces; // those of the mesh, for SHADE_PBR
     msaa_buffers_t msaa;
+    glow_buffers_t glow;
 
     explicit render_state_t(const unsigned threads) : pool(threads) {}
 

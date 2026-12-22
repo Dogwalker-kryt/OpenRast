@@ -25,6 +25,7 @@ OpenRast is an in-progress graphics project for experimenting with the fundament
 - **Culling that can't go wrong** (`-cull auto`, the default): loading a model finds out which of its connected pieces are closed. Seen from outside their back faces are always hidden, so they are left out, about half of all triangles; from inside, or when the near plane cuts a model open, everything is drawn. One-sided glTF materials only show their front. `-cull on` leaves out every back face, `-cull off` none.
 - **Physically based shading** (`-shade pbr`): a material is a color, how metallic and how rough it is. Surfaces consist of tiny mirrors (GGX microfacets, with the light that bounces between them) and are lit from all around, by a built-in photo studio, a computed sky or any Radiance `.hdr` panorama (`-env`), which polished ones mirror; directional lights and their shadow come on top. It works in linear light, with `-exposure` and tone mapping at the end. Of glTF materials it uses the metallic, roughness, occlusion and emissive values with their textures. MTL files can say it with `Pm`, `Pr` and `Ke` and their maps, otherwise the roughness comes from their highlight (`Ks`, `Ns`).
 - **Sky, sun and backgrounds**: `-env sky` computes a clear sky with the sun at any height (`-sun`), from noon to a sunset and the dusk after it: how air, haze and ozone scatter and swallow its light on the way around a round earth, and what gets scattered more than once. Its sun is a light that casts shadows. In a panorama the sun is found and becomes such a light too. `-background` shows the environment behind the model, sharp or blurred, and with `-floor` the model stands on its ground and throws its shadow there, in a photo as well.
+- **Glow**: a screen can't show how bright a lamp is, or the sun. What gets brighter than white in pbr shading shines onto the picture around it instead, as in a camera or an eye. That light is added before the tone mapping, so it keeps its color, and a picture with nothing that bright in it stays exactly as it is (`-glow`).
 - **Lights and shadows**: ambient light and up to 4 directional lights, each with its own diffuse and specular color, fixed in the world or moving with the camera; presets `camera`, `sun` and `studio`, and `none` for physically based shading (`-lights`). One light can cast shadows (`-shadows`): the renderer draws the depth seen from the light into a shadow map with the same rasterizer, and every pixel looks it up with 2 × 2 bilinear filtering (percentage-closer filtering). An offset along the normal keeps surfaces from shadowing themselves (no shadow acne). `-floor` puts a floor under the model to catch them.
 - **Soft shadows and bounced light**: with `-shade pbr` it gets darker where the light from all around doesn't get to, in folds, between the parts of a model and on the ground below it. What is in its way gives light of its own color instead, so a red wall makes the white one next to it and the ground in front of it reddish, and glowing surfaces are lamps. OpenRast looks at the model from 256 directions, more of them where more light comes from, and follows the light from surface to surface 4 times (`-softshadows`, `-bounces`). That takes a fraction of a second when the light or the model has changed, spread over several pictures in the viewer, and then holds for every camera.
 - **Textures**: MTL materials (`Kd`, `map_Kd` with its `-s`, `-o` and `-clamp` options), textures with mipmaps that repeat, end or get mirrored at their edges, nearest, bilinear, trilinear or anisotropic filtering (up to 16 samples along the pixel's footprint). The mip level comes from exact per-pixel derivatives of the texture coordinates, computed from the edge functions instead of from differences between neighbouring pixels. Pixel art stays pixel art: where a glTF file asks for it (`magFilter` `NEAREST`), the texels are squares up close, with smooth edges between them.
@@ -38,7 +39,7 @@ OpenRast is an in-progress graphics project for experimenting with the fundament
 - Interactive GTK4 viewer: orbit, pan, zoom, switch shading, culling, texture filtering and MSAA live
 - Headless benchmark mode, and PNG or PPM (P6) output: the PNG encoder is written from scratch too, with its own deflate, and its files are about as small as zlib's default level makes them
 - **Usable as a library** (`openrast::core`): one header, `add_subdirectory()`/`FetchContent`, `find_package(openrast)` or pkg-config; see [Use as a library](#use-as-a-library)
-- Unit tests for watertightness (per pixel and per MSAA sample), interpolation, mesh building, clipping, multithreaded determinism, MSAA, lights, shadows, soft shadows and bounced light, normal maps, physically based shading, environments, skies, backgrounds, cutouts, culling, image decoding, texture sampling and materials
+- Unit tests for watertightness (per pixel and per MSAA sample), interpolation, mesh building, clipping, multithreaded determinism, MSAA, lights, shadows, soft shadows and bounced light, normal maps, physically based shading, environments, skies, backgrounds, the glow, cutouts, culling, image decoding, texture sampling and materials
 
 ## Gallery
 
@@ -250,6 +251,7 @@ The model spins until you drag it. The window title shows the shading mode, the 
 | `+` `-` | In pbr shading: brighter or darker by a third of a stop |
 | `o` | In pbr shading: toggle soft shadows |
 | `i` | In pbr shading: toggle bounced light |
+| `g` | In pbr shading: toggle the glow around very bright things |
 | `r` | Reset the camera |
 | `p` | Save a screenshot, `openrast-<date>-<time>.png` in the working directory |
 | `q`, `Esc` | Quit |
@@ -279,7 +281,7 @@ Without `-model` the built-in triangle demo is drawn instead.
 | `-ppm <path>` | — | The same as a binary PPM (P6) file. |
 | `-width <pixels>` | `-w <pixels>` | Framebuffer width (default 1000). |
 | `-height <pixels>` | `-h <pixels>` | Framebuffer height (default 500). |
-| `-shade <mode>` | — | `flat`, `smooth`, `normals` or `pbr` (default `smooth`, or `pbr` with one of the next nine options). |
+| `-shade <mode>` | — | `flat`, `smooth`, `normals` or `pbr` (default `smooth`, or `pbr` with one of the next ten options). |
 | `-env <what>` | — | pbr: the light from all around: `studio` (a built-in photo studio, the default), `sky` (computed, with a sun), or a Radiance `.hdr` panorama 360° wide and 180° high. A sun in that becomes a light of its own. |
 | `-sun <degrees>` | — | pbr: `-env sky` with the sun this high above the horizon, from -18 (night) to 90 (default 35). |
 | `-envturn <degrees>` | — | pbr: turn the environment around the model, with its sun, counterclockwise seen from above. |
@@ -289,6 +291,7 @@ Without `-model` the built-in triangle demo is drawn instead.
 | `-roughness <0-1>` | — | pbr: the same for the roughness, from polished (0) to dull (1). |
 | `-softshadows <on\|off\|directions>` | — | pbr: soft shadows in the light from all around, looked at from 256 directions or as many as you say, 16 to 4096. More make them smoother and take longer (default `on`). |
 | `-bounces <n>` | — | pbr: how often light goes on from one surface to the next, up to 64, 0 = never (default 4). Only together with soft shadows. |
+| `-glow <on\|off\|0-1>` | — | pbr: what is brighter than white shines onto the picture around it. A number says with how much of its light (default `on`, which is 0.2). |
 | `-filter <mode>` | — | Texture filter: `nearest`, `bilinear`, `trilinear` or `anisotropic` (default `trilinear`). |
 | `-cull [auto\|on\|off]` | — | Leave out triangles that face away: those that can't be seen, which are the backs of closed models from outside and those of one-sided glTF materials (`auto`, the default), all of them (`on`, also without a value; open models get holes), or none. |
 | `-msaa <samples>` | — | `1` or `4` samples per pixel; 4 smooths the edges (default 1). |
@@ -331,7 +334,7 @@ Shadows add about 3 ms to a frame of the 102k triangle knot and about 2 ms to th
 
 A normal map costs about as much as a second texture: every pixel samples it with the same filter. The bumpy torus at 1280 × 720 takes 11.0 instead of 6.4 ms on one core and 3.9 instead of 2.8 ms on 4 cores.
 
-Physically based shading takes about twice as long as smooth shading: at 1280 × 720 on 4 cores of the same VM 9.4 instead of 4.3 ms for the 102k triangle knot, 4.9 instead of 2.7 ms for the textured torus and 8.2 instead of 4.9 ms for the bumpy torus. For the first frame the built-in studio is blurred for every roughness, once, which takes about 30 ms; an `.hdr` panorama of 2048 × 1024 pixels takes about 0.1 s to load. The sky takes about 35 ms to compute, so the sun follows the arrow keys. Showing the environment behind the model adds about 2.5 ms to a frame, with and without MSAA, and its ground with the shadow another 1.5 ms.
+Physically based shading takes about twice as long as smooth shading: at 1280 × 720 on 4 cores of the same VM 9.4 instead of 4.3 ms for the 102k triangle knot, 4.9 instead of 2.7 ms for the textured torus and 8.2 instead of 4.9 ms for the bumpy torus. For the first frame the built-in studio is blurred for every roughness, once, which takes about 30 ms; an `.hdr` panorama of 2048 × 1024 pixels takes about 0.1 s to load. The sky takes about 35 ms to compute, so the sun follows the arrow keys. Showing the environment behind the model adds about 2.5 ms to a frame, with and without MSAA, and its ground with the shadow another 1.5 ms. The glow takes about 1 ms where something is bright enough for it, else 0.2 ms.
 
 ### Compared with Mesa llvmpipe
 
@@ -380,6 +383,8 @@ Soft shadows are compared with formulas where there are some, and with rays foll
 
 Every pixel of a background has to show the light from where it looks, computed in double precision: the panorama, the ground with a shadow worked out on paper, and the discs of the lights, on one thread and on several. Behind meshes it has to fill exactly the samples none of them covers. A sun put into a panorama has to come out of it again with the same light, direction and size. The sky is compared with light that was followed on 400,000 random paths per direction through the same air: it has to be within 1.5 to 4.5 % of that on average, with a high and with a low sun. Sky, sun and ground have to be one scene, a surface like the ground in their light looks like the ground in the picture.
 
+The glow of a single pixel has to have the shape of the bell curves it stands for, computed in double precision, in the middle of a picture and at its edges. Mirrored and turned pictures have to glow the same way, a lamp that covers a quarter of a pixel's samples has to give a quarter of the light, and where nothing is too bright a picture has to stay the same to the bit, whatever colors it has.
+
 The glTF loader is tested on files the tests build in memory, as `.gltf` with data URIs and as `.glb`: every component type, interleaved, sparse and quantized accessors, node transforms that turn, scale and mirror, strips and fans, instancing, one- and two-sided materials, materials with embedded PNG textures for everything they can say, texture transforms, texture coordinate sets, normal maps and alpha modes, the scene to show, and about 45 broken files that each have to fail with the right reason, from a cut-off `.glb` to an index past the vertices. A cube read from glTF and from OBJ has to give the same render mesh. Its JSON parser is tested on values, escapes, numbers beyond a double, nesting depth and the line and column of errors.
 
 ### Fuzzing
@@ -427,6 +432,7 @@ tests/
 ├── test_materials.cpp              # How metallic and rough MTL materials are, their maps, and what meshes keep of it
 ├── test_environment.cpp            # .hdr decoder and environment tests
 ├── test_background.cpp             # Panoramas, and what is behind the meshes
+├── test_glow.cpp                   # The glow around what is too bright for the screen
 ├── test_sky.cpp                    # The computed sky and its sun
 ├── test_culling.cpp                # Which back faces are left out, and that nobody sees it
 ├── test_pbr.cpp                    # Physically based shading tests
@@ -467,6 +473,7 @@ src/
 │   ├── soft_shadows_detail.hpp     # What the two .cpp files share
 │   ├── shading.hpp                 # Lights in view space, shadow lookups and the per-pixel shaders
 │   ├── pbr.*                       # The physically based shader
+│   ├── glow.*                      # The glow around what is too bright for the screen
 │   ├── srgb.hpp, lanes.hpp         # Small AVX2 helpers: sRGB and linear colors, lane masks
 │   ├── renderer.*                  # renderer_t: setting up a frame, picking the shader
 │   ├── renderer_detail.hpp         # Vertex stage, clipping, tile binning and drawing
