@@ -11,7 +11,9 @@
 #include "../src/render/normal_map.hpp"
 #include "../src/render/renderer.hpp"
 #include "../src/render/shadow_map.hpp"
+#include <array>
 #include <cstdlib>
+#include <random>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -31,6 +33,17 @@ image_t solid(const uint32_t w, const uint32_t h, const uint32_t color) {
     image.width = w;
     image.height = h;
     image.pixels.assign(static_cast<size_t>(w) * h, color);
+    return image;
+}
+
+/**
+ * @brief an image with one row
+ */
+image_t make_colors(const std::vector<uint32_t> &colors) {
+    image_t image;
+    image.width = static_cast<uint32_t>(colors.size());
+    image.height = 1;
+    image.pixels = colors;
     return image;
 }
 
@@ -212,6 +225,64 @@ void test_normals_to_normals() {
     CHECK(flat.pixels[2] == 0xFF8080FFu, "normals: -bm 0 isn't flat, %08x", flat.pixels[2]);
     // all channels 0 points away from the surface: it still gets encoded, without nan
     CHECK((same.pixels[4] & 0xFF000000u) == 0xFF000000u && channel(same.pixels[4], 0) < 128, "normals: pointing inwards gives %08x", same.pixels[4]);
+}
+
+/**
+ * @brief whether a texel is the normal (x, y, z), give or take what the rounding of floats does right between two bytes
+ */
+bool is_normal(const uint32_t texel, const double x, const double y, const double z) {
+    const double length = std::sqrt(x * x + y * y + z * z);
+    if (length == 0.0) return texel == 0xFF8080FFu;
+    const auto fits = [length](const int got, const double v) { return std::fabs(got - (v / length * 127.0 + 128.0)) <= 0.501; };
+    return texel >> 24 == 0xFF && fits(channel(texel, 16), x) && fits(channel(texel, 8), y) && fits(channel(texel, 0), z);
+}
+
+/**
+ * @brief both kinds of maps against the definition in double, in sizes around the 8 texels that get computed at once
+ */
+void test_against_double() {
+    std::mt19937 rng(17);
+    size_t wrong_normals = 0, wrong_heights = 0, texels = 0;
+    for (int k = 0; k < 600; ++k) {
+        const float multiplier = std::array<float, 6>{1.0f, 0.0f, -1.5f, 0.3f, 12.0f, 40.0f}[k % 6];
+        const int w = 1 + static_cast<int>(rng() % 20), h = 1 + static_cast<int>(rng() % 6);
+        image_t image = solid(static_cast<uint32_t>(w), static_cast<uint32_t>(h), 0);
+        // every third one from few colors, so that many normals have no length
+        for (uint32_t &p : image.pixels) p = k % 3 ? static_cast<uint32_t>(rng()) : 0xFF7F7F7Fu + (rng() % 3) * 0x010101u;
+        texels += image.pixels.size();
+
+        const image_t normals = normal_map_from_normals(image, multiplier);
+        for (size_t i = 0; i < image.pixels.size(); ++i) {
+            const auto part = [&](const int shift) { return (channel(image.pixels[i], shift) - 128) / 127.0; };
+            wrong_normals += !is_normal(normals.pixels[i], part(16) * static_cast<double>(multiplier), part(8) * static_cast<double>(multiplier), part(0));
+        }
+
+        const image_t bumps = normal_map_from_heights(image, multiplier);
+        const double depth = static_cast<double>(BUMP_DEPTH_PER_1024_TEXELS) / 1024.0 * std::sqrt(w * h) * static_cast<double>(multiplier);
+        const auto height = [&](const int x, const int y) {
+            const uint32_t p = image.pixels[static_cast<size_t>((y + h) % h * w + (x + w) % w)];
+            return (channel(p, 16) + channel(p, 8) + channel(p, 0)) / 765.0 * depth;
+        };
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                wrong_heights += !is_normal(bumps.pixels[static_cast<size_t>(y * w + x)], (height(x - 1, y) - height(x + 1, y)) / 2.0, (height(x, y + 1) - height(x, y - 1)) / 2.0, 1.0);
+            }
+        }
+    }
+    CHECK(wrong_normals == 0, "normals: %zu of %zu texels are wrong", wrong_normals, texels);
+    CHECK(wrong_heights == 0, "heights: %zu of %zu texels are wrong", wrong_heights, texels);
+
+    // multipliers no float can hold the normals of
+    const image_t image = make_colors({0xFFFF8080u, 0xFF008080u, 0xFF8000FFu, 0xFFFFFFFFu, 0xFF123456u});
+    for (const float multiplier : {INFINITY, -INFINITY, NAN, 1e30f}) {
+        const image_t normals = normal_map_from_normals(image, multiplier), bumps = normal_map_from_heights(image, multiplier);
+        int flat = 0;
+        for (size_t i = 0; i < image.pixels.size(); ++i) flat += (normals.pixels[i] == 0xFF8080FFu) + (bumps.pixels[i] == 0xFF8080FFu);
+        CHECK(flat == 10, "multiplier %g: %d of 10 texels are flat", multiplier, flat);
+    }
+    // so small that their squares lose most of their digits: the direction stays, and no channel runs into the next one
+    const image_t tiny = normal_map_from_normals(image, 1e-22f);
+    CHECK(tiny.pixels[0] == 0xFFFF8080u && tiny.pixels[1] == 0xFF018080u, "multiplier 1e-22: %08x %08x", tiny.pixels[0], tiny.pixels[1]);
 }
 
 /**
@@ -544,6 +615,7 @@ void run_normal_map_tests() {
     test_gray_detection();
     test_heights_to_normals();
     test_normals_to_normals();
+    test_against_double();
     test_tangents();
     test_turned_normals();
     test_flat_normal_map();

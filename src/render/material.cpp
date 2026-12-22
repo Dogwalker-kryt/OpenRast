@@ -191,16 +191,21 @@ void put_alpha(image_t *color, const image_t &mask, char channel) {
         const bool see_through = std::any_of(mask.pixels.begin(), mask.pixels.end(), [](const uint32_t p) { return (p >> 24) != 0xFF; });
         channel = see_through ? 'm' : 'l';
     }
+    // the one of from texels that is below the middle of texel i, of to texels that cover the same image
+    const auto nearest = [](const uint32_t i, const uint32_t from, const uint32_t to) {
+        return static_cast<uint32_t>((uint64_t{i} * 2 + 1) * from / (uint64_t{to} * 2));
+    };
+    std::vector<uint32_t> columns(color->width);
+    for (uint32_t x = 0; x < color->width; ++x) columns[x] = nearest(x, mask.width, color->width);
     for (uint32_t y = 0; y < color->height; ++y) {
-        const uint64_t my = (uint64_t{y} * 2 + 1) * mask.height / (uint64_t{color->height} * 2);
+        const uint32_t *row = &mask.pixels[static_cast<size_t>(nearest(y, mask.height, color->height)) * mask.width];
+        uint32_t *out = &color->pixels[static_cast<size_t>(y) * color->width];
         for (uint32_t x = 0; x < color->width; ++x) {
-            const uint64_t mx = (uint64_t{x} * 2 + 1) * mask.width / (uint64_t{color->width} * 2);
-            const uint32_t p = mask.pixels[static_cast<size_t>(my * mask.width + mx)];
+            const uint32_t p = row[columns[x]];
             const uint32_t r = (p >> 16) & 0xFF, g = (p >> 8) & 0xFF, b = p & 0xFF;
             const uint32_t alpha = channel == 'r' ? r : channel == 'g' ? g : channel == 'b' ? b : channel == 'm' ? p >> 24
                                                                                                   : (r * 299 + g * 587 + b * 114 + 500) / 1000;
-            uint32_t &out = color->pixels[static_cast<size_t>(y) * color->width + x];
-            out = (out & 0x00FFFFFFu) | (alpha << 24);
+            out[x] = (out[x] & 0x00FFFFFFu) | (alpha << 24);
         }
     }
 }

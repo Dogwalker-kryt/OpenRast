@@ -7,6 +7,8 @@
 #include "../src/render/material.hpp"
 #include "../src/render/mesh.hpp"
 #include "../src/render/surface_map.hpp"
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -192,6 +194,125 @@ void test_converted_images() {
     CHECK(base.pixels.size() == 32 && channel(base.pixels[0], 24) == 255, "converted images: only a specular image");
     metallic_from_specular({}, &base, &surface);
     CHECK(base.pixels.empty() && surface.pixels.empty(), "converted images: from nothing");
+}
+
+/**
+ * @brief a channel of an image stretched to width x height: bilinear between the centers of its texels, in double
+ */
+double stretched(const image_t &image, const uint32_t width, const uint32_t height, const uint32_t x, const uint32_t y, const int shift) {
+    const double u = std::clamp((x + 0.5) * image.width / width - 0.5, 0.0, image.width - 1.0);
+    const double v = std::clamp((y + 0.5) * image.height / height - 0.5, 0.0, image.height - 1.0);
+    const auto left = static_cast<uint32_t>(u), top = static_cast<uint32_t>(v);
+    double sum = 0.0;
+    for (uint32_t i = 0; i < 4; ++i) {
+        const uint32_t column = std::min(left + i % 2, image.width - 1), row = std::min(top + i / 2, image.height - 1);
+        const double share = (i % 2 ? u - left : 1.0 - (u - left)) * (i / 2 ? v - top : 1.0 - (v - top));
+        sum += share * channel(image.pixels[static_cast<size_t>(row) * image.width + column], shift);
+    }
+    return sum;
+}
+
+/**
+ * @brief the conversion as the Khronos group writes it, in double. color gets the base color, the return value is how
+ *        metallic it is
+ */
+double convert_in_double(const double (&diffuse)[3], const double (&specular)[3], double (&color)[3]) {
+    const auto bright = [](const double (&c)[3]) { return std::sqrt(0.299 * c[0] * c[0] + 0.587 * c[1] * c[1] + 0.114 * c[2] * c[2]); };
+    const double rest = 1.0 - std::max({specular[0], specular[1], specular[2]});
+    double metallic = 0.0;
+    if (bright(specular) >= 0.04) {
+        const double b = bright(diffuse) * rest / 0.96 + bright(specular) - 0.08, c = 0.04 - bright(specular);
+        metallic = std::clamp((-b + std::sqrt(std::max(b * b - 0.16 * c, 0.0))) / 0.08, 0.0, 1.0);
+    }
+    for (int i = 0; i < 3; ++i) {
+        const double from_diffuse = diffuse[i] * rest / 0.96 / std::max(1.0 - metallic, 1e-6);
+        const double from_specular = (specular[i] - 0.04 * (1.0 - metallic)) / std::max(metallic, 1e-6);
+        color[i] = std::clamp(from_diffuse + (from_specular - from_diffuse) * metallic * metallic, 0.0, 1.0);
+    }
+    return metallic;
+}
+
+/**
+ * @brief surface maps and converted images of any sizes against the same in double
+ */
+void test_maps_against_double() {
+    std::mt19937 rng(23);
+    std::uniform_real_distribution<float> share(0.0f, 1.0f);
+    const auto noise = [&rng](uint32_t, uint32_t) { return static_cast<uint32_t>(rng()); };
+    size_t texels = 0, wrong_maps = 0, wrong_colors = 0;
+    for (int k = 0; k < 400; ++k) {
+        // widths around the 8 texels that get computed at once. every fourth time all images have the same size
+        const uint32_t w = 1 + rng() % 20, h = 1 + rng() % 5;
+        const auto any_size = [&] { return k % 4 ? make_image(1 + rng() % 20, 1 + rng() % 5, noise) : make_image(w, h, noise); };
+        const image_t a = any_size(), b = any_size(), c = any_size();
+
+        const float strength = share(rng);
+        const image_t map = surface_map_build({&a, 16}, strength, {&b, 24}, {&c, 0});
+        for (uint32_t y = 0; y < map.height; ++y) {
+            for (uint32_t x = 0; x < map.width; ++x) {
+                const uint32_t p = map.pixels[static_cast<size_t>(y) * map.width + x];
+                const auto fits = [](const int got, const double exact) { return std::fabs(got - exact) <= 0.501; };
+                wrong_maps += !fits(channel(p, 16), 255.0 + static_cast<double>(strength) * (stretched(a, map.width, map.height, x, y, 16) - 255.0)) ||
+                              !fits(channel(p, 8), stretched(b, map.width, map.height, x, y, 24)) ||
+                              !fits(channel(p, 0), stretched(c, map.width, map.height, x, y, 0)) || p >> 24 != 0xFF;
+                ++texels;
+            }
+        }
+        CHECK(map.width == std::max({a.width, b.width, c.width}) && map.height == std::max({a.height, b.height, c.height}), "maps in double: %u x %u", map.width, map.height);
+
+        specular_glossiness_t material;
+        material.diffuse = {share(rng), 1.0f, 0.5f};
+        material.specular = {1.0f, share(rng), 0.25f};
+        material.glossiness = share(rng);
+        material.diffuse_image = &a;
+        material.specular_image = &b;
+        image_t base, surface;
+        metallic_from_specular(material, &base, &surface);
+        for (uint32_t y = 0; y < base.height; ++y) {
+            for (uint32_t x = 0; x < base.width; ++x) {
+                // the bytes of the base color, its alpha, the roughness and how metallic it is, in double. off gets added to
+                // the bytes of the diffuse and of the specular color
+                using bytes_t = std::array<double, 6>;
+                const auto convert = [&](const bytes_t &off) -> bytes_t {
+                    const auto light = [&](const image_t &image, const int shift, const float factor, const double add) {
+                        const double byte = std::clamp(stretched(image, base.width, base.height, x, y, shift) + add, 0.0, 255.0);
+                        return srgb_decode(byte / 255.0) * static_cast<double>(factor);
+                    };
+                    const double diffuse[3] = {light(a, 16, material.diffuse.x, off[0]), light(a, 8, material.diffuse.y, off[1]), light(a, 0, material.diffuse.z, off[2])};
+                    const double specular[3] = {light(b, 16, material.specular.x, off[3]), light(b, 8, material.specular.y, off[4]), light(b, 0, material.specular.z, off[5])};
+                    double color[3];
+                    const double metallic = convert_in_double(diffuse, specular, color);
+                    const double roughness = 1.0 - stretched(b, base.width, base.height, x, y, 24) / 255.0 * static_cast<double>(material.glossiness);
+                    return {srgb_encode(color[0]) * 255.0, srgb_encode(color[1]) * 255.0, srgb_encode(color[2]) * 255.0, stretched(a, base.width, base.height, x, y, 24),
+                            roughness * 255.0, metallic * 255.0};
+                };
+                // srgb_to_linear() may be 0.06 of a byte off in every channel, and that counts for more in some places: from
+                // dark plastics to dark metals the formula jumps (both look the same)
+                const bytes_t exact = convert({});
+                bytes_t low = exact, high = exact;
+                const auto allow = [&](const bytes_t &off) {
+                    const bytes_t other = convert(off);
+                    for (size_t i = 0; i < 6; ++i) (other[i] < exact[i] ? low : high)[i] += other[i] - exact[i];
+                };
+                for (const double step : {-0.06, 0.06}) {
+                    for (size_t i = 0; i < 6; ++i) {
+                        bytes_t one{};
+                        one[i] = step;
+                        allow(one);
+                    }
+                    allow({step, step, step, step, step, step});
+                    allow({step, step, step, -step, -step, -step});
+                }
+                const uint32_t p = base.pixels[static_cast<size_t>(y) * base.width + x], q = surface.pixels[static_cast<size_t>(y) * base.width + x];
+                const int got[6] = {channel(p, 16), channel(p, 8), channel(p, 0), channel(p, 24), channel(q, 8), channel(q, 0)};
+                bool wrong = q >> 16 != 0xFFFF;
+                for (size_t i = 0; i < 6; ++i) wrong |= got[i] < low[i] - 0.51 || got[i] > high[i] + 0.51;
+                wrong_colors += wrong;
+            }
+        }
+    }
+    CHECK(wrong_maps == 0, "maps in double: %zu of %zu texels are wrong", wrong_maps, texels);
+    CHECK(wrong_colors == 0, "converted in double: %zu of %zu texels are wrong", wrong_colors, texels);
 }
 
 // ----------------------------------------------------------------------------------------------------------- mtl
@@ -423,6 +544,7 @@ void run_material_tests() {
     test_surface_map();
     test_specular_conversion();
     test_converted_images();
+    test_maps_against_double();
     test_mtl_numbers();
     test_mtl_maps();
     test_mesh_surfaces();
