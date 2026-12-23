@@ -971,10 +971,12 @@ void test_narrow_lamps() {
         double width;      // in steps
         double turn, tilt; // around the y axis, and then up at its end
         double off, noise; // how much of its light can be too much or missing on average, and from place to place
+        double stripes;    // how much a place can differ from those right beside it
     };
     // the round ones have 4 sides in every cell, so thin ones aren't as round any more
-    constexpr lamp_t LAMPS[] = {{1, 1.0, 0.0, 0.0, 0.12, 0.13}, {1, 1.0, 0.5, 0.2, 0.04, 0.13}, {1, 2.0, 0.0, 0.0, 0.03, 0.08}, {1, 3.0, 0.5, 0.2, 0.03, 0.07},
-                                {24, 1.0, 0.0, 0.0, 0.25, 0.14}, {24, 2.0, 0.5, 0.2, 0.12, 0.07}, {24, 4.0, 0.0, 0.0, 0.04, 0.05}, {24, 6.0, 0.5, 0.2, 0.04, 0.05}};
+    constexpr lamp_t LAMPS[] = {{1, 1.0, 0.0, 0.0, 0.03, 0.12, 0.03},   {1, 1.0, 0.5, 0.2, 0.04, 0.12, 0.03},    {1, 2.0, 0.0, 0.0, 0.03, 0.04, 0.015},
+                                {1, 3.0, 0.5, 0.2, 0.03, 0.04, 0.012},  {24, 1.0, 0.0, 0.0, 0.14, 0.07, 0.018},  {24, 2.0, 0.5, 0.2, 0.12, 0.045, 0.011},
+                                {24, 4.0, 0.0, 0.0, 0.03, 0.03, 0.007}, {24, 6.0, 0.5, 0.2, 0.04, 0.045, 0.0055}};
     for (const lamp_t &lamp : LAMPS) {
         const vec3d_t along = {std::cos(lamp.tilt) * std::cos(lamp.turn), std::sin(lamp.tilt), std::cos(lamp.tilt) * std::sin(lamp.turn)};
         const vec3d_t across = {-std::sin(lamp.turn), 0.0, std::cos(lamp.turn)}, up = cross(across, along), half = along * HALF_LENGTH;
@@ -1017,6 +1019,19 @@ void test_narrow_lamps() {
         const double average = sum / count, noise = std::sqrt(squares / count);
         CHECK(std::fabs(average) < lamp.off && noise < lamp.noise, "narrow lamps: with %d sides and %.0f steps wide %.3f of the light is too much on average, and it varies by %.3f of it from place to place", lamp.sides,
               lamp.width, average, noise);
+
+        // the light of a row of places is about the average of that of the rows beside it, or there are stripes
+        const auto value = [&](const size_t x, const size_t z) { return static_cast<double>(soft.ground_bounced[(z * SOFT_GROUND_BOUNCED_SIZE + x) * 4]); };
+        constexpr size_t FIRST = SOFT_GROUND_BOUNCED_SIZE / 2 - 20, LAST = FIRST + 40;
+        double differences = 0.0;
+        for (size_t z = FIRST; z < LAST; ++z) {
+            for (size_t x = FIRST; x < LAST; ++x) {
+                const double here = value(x, z), along_x = 0.5 * (value(x - 1, z) + value(x + 1, z)) / here - 1.0, along_z = 0.5 * (value(x, z - 1) + value(x, z + 1)) / here - 1.0;
+                differences += 0.5 * (along_x * along_x + along_z * along_z);
+            }
+        }
+        const double stripes = std::sqrt(differences / ((LAST - FIRST) * (LAST - FIRST)));
+        CHECK(stripes < lamp.stripes, "narrow lamps: with %d sides and %.0f steps wide the light of a place differs from that beside it by %.4f of it", lamp.sides, lamp.width, stripes);
     }
 }
 
@@ -1065,7 +1080,7 @@ void test_ball_below_lamp() {
         }
     }
     const double average = sum / count, rms = std::sqrt(squares / count);
-    CHECK(most > 0.05 && darkest < 0.01 * most && std::fabs(average) < 0.04 * most && rms < 0.073 * most && worst < 0.36 * most,
+    CHECK(most > 0.05 && darkest < 0.01 * most && std::fabs(average) < 0.04 * most && rms < 0.073 * most && worst < 0.42 * most,
           "ball below a lamp: %.4f off on average, rms %.4f, up to %.4f, the brightest place has %.4f and the darkest %.4f", average, rms, worst, most, darkest);
 }
 

@@ -24,8 +24,9 @@ constexpr float PI = 3.14159265f;
 constexpr size_t RAYS = 64;
 constexpr uint32_t SET_SIDE = 3;
 constexpr size_t SETS = size_t{SET_SIDE} * SET_SIDE * SET_SIDE;
-// the places on the ground lie in a plane. those around the grid send out half as many, they see less of what is on it
-constexpr size_t GROUND_RAYS = 64, GROUND_SETS = size_t{SET_SIDE} * SET_SIDE;
+// the places on the ground lie in a plane, so there are fewer sets, and twice as many rays: on level ground every bit of light
+// that is missing can be seen. those around the grid send out half as many, they see less of what is on it
+constexpr size_t GROUND_RAYS = RAYS * 2, GROUND_SETS = size_t{SET_SIDE} * SET_SIDE;
 constexpr size_t GROUND_SIZE = SOFT_GROUND_BOUNCED_SIZE, GROUND_PLACES = GROUND_SIZE * GROUND_SIZE;
 
 // the surfaces in a cell count as a piece of a plane. it goes this far beyond the cell, in steps of the grid, so that there are
@@ -65,6 +66,9 @@ constexpr float LIGHT_REACH = 1.0f, LEAST = 0.02f;
 // shadows of things that stand on the ground stay there
 constexpr size_t GROUND_STRIDE = 2;
 constexpr float GROUND_REACH = 0.5f;
+// in the first average the middle counts twice along both axes. so a row of places counts 1 2 2 2 2 2 1 in both together. if all
+// counted once it would be 1 1 2 1 2 1 1, and what is different in every other row stays: that can be seen as stripes
+constexpr float MIDDLE = 2.0f;
 
 // brighter surfaces count as this bright, so that no sum of them gets too big for a float
 constexpr float BRIGHTEST = 1e12f;
@@ -841,6 +845,7 @@ void send_ground_rays(soft_shadows_t *soft, const size_t first_place, const size
                                      _mm256_mul_ps(level, _mm256_fmadd_ps(middle_sin, cosine, _mm256_mul_ps(middle_cos, sine)))};
                 uint32_t met[8];
                 float distances[8];
+                // the second half of the rays takes the lots of the next set
                 look_up(*soft, cells, from, d, &work.ray_lots[(z % SET_SIDE * SET_SIDE + x % SET_SIDE) * RAYS + r], met, distances);
                 for (size_t i = 0; i < 8; ++i) {
                     found += met[i] == nothing ? 0.0f : 1.0f;
@@ -908,7 +913,7 @@ std::vector<float> light_on_ground(const soft_shadows_t &soft, const std::vector
         _mm_storeu_ps(&seen[place * 4], _mm_mul_ps(sum, _mm_set1_ps(weights[0] * weights[1] * falloff(x, z))));
         seen[place * 4 + 3] = weights[1];
     });
-    const auto average = [&](const std::vector<float> &from, std::vector<float> *to, const size_t stride, const float least, const auto &fade_of) {
+    const auto average = [&](const std::vector<float> &from, std::vector<float> *to, const size_t stride, const float middle_counts, const float least, const auto &fade_of) {
         for_places([&](const size_t x, const size_t z) {
             const float fade = fade_of(x, z);
             __m128 sum = _mm_setzero_ps();
@@ -917,15 +922,16 @@ std::vector<float> light_on_ground(const soft_shadows_t &soft, const std::vector
                 const size_t there_x = x + (i % 3) * stride - stride, there_z = z + (i / 3) * stride - stride;
                 if (there_x >= GROUND_SIZE || there_z >= GROUND_SIZE) continue;
                 const float off_x = places[0][there_x] - places[0][x], off_z = places[1][there_z] - places[1][z];
-                const float counts = std::max(1.0f - std::sqrt(off_x * off_x + off_z * off_z) * fade, least);
+                const float more = (i % 3 == 1 ? middle_counts : 1.0f) * (i / 3 == 1 ? middle_counts : 1.0f);
+                const float counts = more * std::max(1.0f - std::sqrt(off_x * off_x + off_z * off_z) * fade, least);
                 sum = _mm_fmadd_ps(_mm_loadu_ps(&from[(there_z * GROUND_SIZE + there_x) * 4]), _mm_set1_ps(counts), sum);
             }
             _mm_storeu_ps(&(*to)[(z * GROUND_SIZE + x) * 4], sum);
         });
     };
     // the rays of 3 x 3 places next to each other all go in other directions
-    average(seen, &smooth, 1, LEAST, [&](const size_t x, const size_t z) { return near_light[z * GROUND_SIZE + x] * (1.0f / LIGHT_REACH); });
-    average(smooth, &seen, GROUND_STRIDE, 0.0f, [&](const size_t x, const size_t z) {
+    average(seen, &smooth, 1, MIDDLE, LEAST, [&](const size_t x, const size_t z) { return near_light[z * GROUND_SIZE + x] * (1.0f / LIGHT_REACH); });
+    average(smooth, &seen, GROUND_STRIDE, 1.0f, 0.0f, [&](const size_t x, const size_t z) {
         float nearness = 0.0f, found = 0.0f;
         for (size_t i = 0; i < 9; ++i) {
             const float *weights = &work.ground_weights[((z - 1 + i / 3) * GROUND_SIZE + x - 1 + i % 3) * 4];
@@ -1295,8 +1301,9 @@ std::vector<uint8_t> soft_free_ways(const soft_shadows_t &soft, thread_pool_t *p
 
 size_t soft_find_hits(soft_shadows_t *soft, thread_pool_t *pool, const size_t most) {
     soft_shadows_work_t &work = *soft->work;
-    // those of the grid, then those on the ground
-    const size_t places = work.place_points.size(), ground_places = std::isfinite(soft->ground) ? GROUND_PLACES : 0, all = places + ground_places;
+    // those of the grid, then those on the ground, which count as often as they have more rays
+    constexpr size_t MORE = GROUND_RAYS / RAYS;
+    const size_t places = work.place_points.size(), ground_places = std::isfinite(soft->ground) ? GROUND_PLACES : 0, all = places + ground_places * MORE;
     if (work.done == 0) {
         work.rays = make_rays(soft_cells_t(*soft));
         work.ray_directions.resize(work.rays.size() * 3);
@@ -1324,8 +1331,9 @@ size_t soft_find_hits(soft_shadows_t *soft, thread_pool_t *pool, const size_t mo
     const size_t blocks = std::min(most, (all - work.done + BLOCK - 1) / BLOCK);
     pool->parallel_for(blocks, [&](const size_t block, unsigned) {
         const size_t first = work.done + block * BLOCK, last = std::min(first + BLOCK, all);
+        const auto on_ground = [&](const size_t number) { return (std::max(number, places) - places + MORE - 1) / MORE; };
         if (first < places) send_rays(soft, first, std::min(last, places));
-        if (last > places) send_ground_rays(soft, std::max(first, places) - places, last - places);
+        if (last > places) send_ground_rays(soft, on_ground(first), on_ground(last));
     });
     work.done = std::min(work.done + blocks * BLOCK, all);
     if (work.done < all) return blocks;

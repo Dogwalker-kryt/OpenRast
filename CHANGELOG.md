@@ -110,6 +110,9 @@ Each version's section is also the text of its GitHub release.
   normals around it and was turned against its neighbours, so it was lit from the wrong side. Neighbours with matching
   normals now stay wound alike, and such a mesh counts as closed again, which makes its shadow map faster
 - Single pixels in the wrong color at the outlines of closed models, where the back of the model won against its front
+- Whether a picture was the same down to the last bit with any number of threads depended on how the compiler joined
+  multiplications and additions, which it can do differently in every copy of a loop. The library is built with
+  `-ffp-contract=off` now
 - `-floor` hid parts of models that bring a floor of their own: both lay at the same height. It is a hair lower now
 - A mesh drawn with a matrix that mirrors was lit from the wrong side, and with `-cull` its fronts were missing instead of
   its backs

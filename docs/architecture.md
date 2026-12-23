@@ -626,11 +626,13 @@ that is bright for surfaces facing up doesn't light up the wall next to it.
   surfaces at the same height would show through each other. Light that comes from below comes from the ground, so there is
   less of it above its shadow. That is why the directions from above come first.
 - **Light on the ground** comes from the same sides. 128 × 128 places on it send out rays, and only to the part of what is
-  above them that the box around the scene covers: 64 each below the grid, 32 around it. They lie a step of the grid apart
+  above them that the box around the scene covers: 128 each below the grid, 64 around it. They lie a step of the grid apart
   below the scene and further and further apart beyond that, the last ones infinitely far away, so there is no border to be
   seen.
   Each place takes the average with the 8 around it, which have other rays, and then with those 2 steps away. That takes the
-  noise out of the light of thin tubes and small lamps, which only few of the rays hit. Two things must not get lost in it.
+  noise out of the light of thin tubes and small lamps, which only few of the rays hit. In the first one the middle counts
+  twice along both axes: then a row of places counts 1 2 2 2 2 2 1 in both together, instead of 1 1 2 1 2 1 1, which would
+  leave stripes one place wide. Two things must not get lost in the averages.
   Right next to a lamp the light is another one a step further, so the first average only takes places that are closer than
   what gives the light. And things that stand on the ground have a shadow at their foot, so the second one only takes places
   that are closer than half of the distance to everything they see. Far away the light falls off with the 4th power of the
@@ -749,6 +751,9 @@ stage and its binning are a single item each, and its tiles get drawn by the cal
 
 Every pixel sees the same triangles in the same order as with one thread, and pixels don't depend on the tile
 bounds, so the image is bit-for-bit the same with any number of threads. The tests check that for color and depth.
+The compiler mustn't spoil it either: from `a * b + c * d` it can make two different fused multiply-adds, and it does so
+separately in every copy of a loop, such as those for one thread and for several. So the library is built with
+`-ffp-contract=off` and only has the ones that are written down. That costs no time that could be measured.
 
 ## Showing the result
 

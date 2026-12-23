@@ -97,12 +97,18 @@ set(OPENRAST_CORE_SOURCES
     src/gltf/gltf.cpp
 )
 
+# a compiler may turn a * b + c * d into one of two fused multiply-adds, which round differently, and it can pick another one in
+# every copy it makes of a function: for one thread and for several of them, for example. pictures are the same for any number
+# of threads, so there are only those that the code asks for
+set(OPENRAST_SAME_BITS -ffp-contract=off)
+
 set(OPENRAST_COMPILE_OPTIONS
     -Wall
     -Wextra
     -Wpedantic
     ${OPENRAST_OPTIMIZATION}
     -march=${OPENRAST_ARCH}
+    ${OPENRAST_SAME_BITS}
 )
 
 # OPENRAST_VERSION_STRING and friends for code that uses the library
@@ -228,10 +234,10 @@ if(OPENRAST_FUZZERS)
                           -fno-sanitize-recover=undefined,float-cast-overflow -fno-omit-frame-pointer -g)
     # the library once more, with the coverage the fuzzers steer by
     add_library(openrast_fuzz_core STATIC ${OPENRAST_CORE_SOURCES})
-    target_compile_options(openrast_fuzz_core PRIVATE ${OPENRAST_FUZZ_FLAGS} -O1 -march=${OPENRAST_ARCH} -mavx2 -mfma)
+    target_compile_options(openrast_fuzz_core PRIVATE ${OPENRAST_FUZZ_FLAGS} -O1 -march=${OPENRAST_ARCH} -mavx2 -mfma ${OPENRAST_SAME_BITS})
     foreach(target fuzz_image fuzz_model fuzz_gltf)
         add_executable(${target} tests/fuzz/${target}.cpp)
-        target_compile_options(${target} PRIVATE ${OPENRAST_FUZZ_FLAGS} -O1 -march=${OPENRAST_ARCH} -mavx2 -mfma)
+        target_compile_options(${target} PRIVATE ${OPENRAST_FUZZ_FLAGS} -O1 -march=${OPENRAST_ARCH} -mavx2 -mfma ${OPENRAST_SAME_BITS})
         target_link_options(${target} PRIVATE ${OPENRAST_FUZZ_FLAGS})
         target_link_libraries(${target} PRIVATE openrast_fuzz_core Threads::Threads)
     endforeach()
