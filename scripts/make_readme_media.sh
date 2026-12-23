@@ -4,22 +4,23 @@
 # usage: scripts/make_readme_media.sh        (make media also draws the benchmark chart)
 #
 # Needs build/openrast (make), ffmpeg with drawtext and python3 for the test models.
-# Environment: BIN (default build/openrast), OUT (default docs/media), ONLY (some of neon, hero, shading, materials, pbr, sky,
-# panorama, room, filtering, msaa, shadows, normalmaps, cutouts, viewer, separated by spaces, to make only those; default
-# all), PANORAMA (an .hdr file for the panorama picture, which is skipped without it. The README's is
-# san_giuseppe_bridge_2k.hdr from https://polyhaven.com/a/san_giuseppe_bridge, CC0).
+# Environment: BIN (default build/openrast), OUT (default docs/media), ONLY (some of neon, sky, room, knot, panorama, materials,
+# pbr, shading, filtering, msaa, viewer, separated by spaces, to make only those; default all), PANORAMA (an .hdr file for
+# the panorama picture, which is skipped without it. The README's is san_giuseppe_bridge_2k.hdr from
+# https://polyhaven.com/a/san_giuseppe_bridge, CC0), QUALITY (of the animations, as libwebp counts it, default 80).
 #
-# The pictures are twice as large as the README shows them, so that they are sharp on screens with small pixels too, and
-# nothing is scaled here: these are OpenRast's own pixels. The animations are WebP files, which have all colors. A GIF only
-# has 256, and with a quarter of the pixels it is still larger. The texture filters and MSAA are about single pixels, so they
-# are PNG files and shown as large as they are.
+# The pictures are one and a half times to twice as large as the README shows them, so that they are sharp on screens with small
+# pixels too, and nothing is scaled here: these are OpenRast's own pixels. The animations are WebP files, which have all
+# colors. A GIF only has 256, and with a quarter of the pixels it is still larger. The texture filters and MSAA are about
+# single pixels, so they are PNG files and shown as large as they are.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 BIN=${BIN:-build/openrast}
 OUT=${OUT:-docs/media}
-ONLY=${ONLY:-neon hero shading materials pbr sky panorama room filtering msaa shadows normalmaps cutouts viewer}
+ONLY=${ONLY:-neon sky room knot panorama materials pbr shading filtering msaa viewer}
 PANORAMA=${PANORAMA:-}
+QUALITY=${QUALITY:-80}
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
@@ -87,7 +88,7 @@ animation() {
     for spec in "$@"; do
         local dir=${spec%%:*} filters=null
         inputs+=(-framerate "$fps" -i "$WORK/$dir/%03d.ppm")
-        [[ $spec == *:* ]] && filters=$(label "${spec#*:}" 32)
+        [[ $spec == *:* ]] && filters=$(label "${spec#*:}" 24)
         [ $((k + 1)) -lt "$n" ] && filters+=",pad=iw+4:ih:0:0:0x2a2a2a"
         graph+="[$k:v]$filters[p$k];"
         stack+="[p$k]"
@@ -95,52 +96,20 @@ animation() {
     done
     if [ "$n" -gt 1 ]; then graph+="${stack}hstack=inputs=$n"; else graph+="[p0]null"; fi
     # every frame is a picture of its own. libwebp_anim only stores what changes, but leaves dots behind where it skips too much
-    ffmpeg -v error -y "${inputs[@]}" -filter_complex "$graph" -c:v libwebp -quality 80 -compression_level 6 -loop 0 "$OUT/$out"
+    ffmpeg -v error -y "${inputs[@]}" -filter_complex "$graph" -c:v libwebp -quality "$QUALITY" -compression_level 6 -loop 0 "$OUT/$out"
     for spec in "$@"; do rm -r "${WORK:?}/${spec%%:*}"; done
     wrote "$out"
 }
 
 if wanted neon; then
-    # half an hour after sunset. the camera swings to and fro, so that the last light stays behind the knot
-    echo "rendering the glowing knot ..."
+    # some time after sunset. the camera swings to and fro, so that the last light stays behind the knot
+    echo "rendering the title ..."
     frames=96
     for ((i = 0; i < frames; i++)); do
-        frame neon "$i" -model models/neon_knot.obj -sun -8 -envturn 180 -shadows -floor -yaw "$(calc "34 * sin(2 * PI * $i / $frames)")" \
+        frame neon "$i" -model models/neon_knot.obj -sun -9 -envturn 180 -shadows -floor -yaw "$(calc "34 * sin(2 * PI * $i / $frames)")" \
             -pitch "$(calc "12 + 3 * cos(2 * PI * $i / $frames)")" -zoom 0.72 -w 1440 -h 720
     done
     animation neon.webp 20 neon
-fi
-
-if wanted hero; then
-    echo "rendering the title ..."
-    turntable hero knot_400k 1440 720 96 13 4 -sun 17 -roughness 0.15 -shadows -floor -zoom 0.88
-    animation hero.webp 20 hero
-fi
-
-if wanted shading; then
-    echo "rendering the shading modes ..."
-    for shade in flat smooth normals "pbr -roughness 0.2"; do
-        # shellcheck disable=SC2086
-        turntable "${shade%% *}" torus 444 380 48 38 24 -shade $shade -zoom 0.9
-    done
-    animation shading.webp 16 flat:flat smooth:smooth normals:normals pbr:pbr
-fi
-
-if wanted materials; then
-    # from far away and cut, spheres near the edge of a wide view would look like eggs
-    echo "rendering the materials ..."
-    "$BIN" -model models/material_spheres.obj -shade pbr -yaw 0 -pitch 0 -zoom 1.3 -w 4648 -h 3098 -msaa 4 \
-        -ppm "$WORK/materials.ppm" >/dev/null
-    ffmpeg -v error -y -i "$WORK/materials.ppm" -vf "crop=1840:978" -frames:v 1 -c:v libwebp -quality 90 "$OUT/materials.webp"
-    wrote materials.webp
-fi
-
-if wanted pbr; then
-    # glazed tiles and metal rivets: the same material looks like paint in smooth shading
-    echo "rendering smooth and pbr shading ..."
-    turntable pbr_smooth bumpy_torus 880 600 60 34 10 -shade smooth -zoom 1.15
-    turntable pbr_pbr bumpy_torus 880 600 60 34 10 -shade pbr -zoom 1.15
-    animation pbr.webp 15 "pbr_smooth:-shade smooth" "pbr_pbr:-shade pbr"
 fi
 
 if wanted sky; then
@@ -149,22 +118,9 @@ if wanted sky; then
     frames=96
     for ((i = 0; i < frames; i++)); do
         frame sky "$i" -model models/lattice_torus.obj -sun "$(calc "-4 + 44 * ((1 + cos(2 * PI * $i / $frames)) / 2) ^ 1.6")" \
-            -shadows -floor -yaw 143 -pitch 9 -zoom 1.1 -w 1440 -h 800
+            -shadows -floor -yaw 143 -pitch 9 -zoom 1.1 -exposure 0.7 -w 1200 -h 640
     done
     animation sky.webp 20 sky
-fi
-
-if wanted panorama; then
-    if [ -f "$PANORAMA" ]; then
-        echo "rendering the panorama ..."
-        frame panorama 0 -model models/material_spheres.obj -env "$PANORAMA" -shadows -floor -yaw 60 -pitch 10 -zoom 0.9 -w 918 -h 620
-        frame panorama 1 -model models/lattice_torus.obj -env "$PANORAMA" -shadows -floor -yaw 80 -pitch 14 -zoom 1.05 -w 918 -h 620
-        ffmpeg -v error -y -i "$WORK/panorama/000.ppm" -i "$WORK/panorama/001.ppm" -filter_complex \
-            "[0:v]pad=922:620:0:0:0x2a2a2a[a];[a][1:v]hstack=inputs=2" -frames:v 1 -c:v libwebp -quality 90 "$OUT/panorama.webp"
-        wrote panorama.webp
-    else
-        echo "skipping panorama.webp: PANORAMA isn't set to an .hdr file"
-    fi
 fi
 
 if wanted room; then
@@ -179,11 +135,57 @@ if wanted room; then
             sun=-6 turn=$(calc "91 + 183 * ($i - $day) / $night")
         fi
         for light in off on; do
-            frame "room_$light" "$i" -model models/room.obj -sun "$sun" -envturn "$turn" -shadows -softshadows $light -background off \
-                -yaw 0 -pitch 3 -zoom 0.565 -exposure 2.5 -w 880 -h 660
+            frame "room_$light" "$i" -model models/room.obj -sun "$sun" -envturn "$turn" -shadows -softshadows $light \
+                -yaw 0 -pitch 3 -zoom 0.55 -exposure 2.5 -w 640 -h 480
         done
     done
     animation room.webp 16 "room_off:-softshadows off" "room_on:-softshadows on"
+fi
+
+if wanted knot; then
+    echo "rendering the knot ..."
+    turntable knot knot_400k 1200 600 96 13 4 -sun 17 -roughness 0.15 -shadows -floor -zoom 0.88
+    animation knot.webp 20 knot
+fi
+
+if wanted panorama; then
+    if [ -f "$PANORAMA" ]; then
+        echo "rendering the panorama ..."
+        frame panorama 0 -model models/material_spheres.obj -env "$PANORAMA" -shadows -floor -yaw 60 -pitch 10 -zoom 0.9 -w 822 -h 556
+        frame panorama 1 -model models/lattice_torus.obj -env "$PANORAMA" -shadows -floor -yaw 80 -pitch 14 -zoom 1.05 -w 822 -h 556
+        ffmpeg -v error -y -i "$WORK/panorama/000.ppm" -i "$WORK/panorama/001.ppm" -filter_complex \
+            "[0:v]pad=826:556:0:0:0x2a2a2a[a];[a][1:v]hstack=inputs=2" -frames:v 1 -c:v libwebp -quality 90 "$OUT/panorama.webp"
+        wrote panorama.webp
+    else
+        echo "skipping panorama.webp: PANORAMA isn't set to an .hdr file"
+    fi
+fi
+
+if wanted materials; then
+    # from far away and cut, spheres near the edge of a wide view would look like eggs
+    echo "rendering the materials ..."
+    "$BIN" -model models/material_spheres.obj -shade pbr -yaw 0 -pitch 0 -zoom 1.3 -w 4160 -h 2773 -msaa 4 \
+        -ppm "$WORK/materials.ppm" >/dev/null
+    ffmpeg -v error -y -i "$WORK/materials.ppm" -vf "crop=1648:876" -frames:v 1 -c:v libwebp -quality 90 "$OUT/materials.webp"
+    wrote materials.webp
+fi
+
+if wanted pbr; then
+    # what makes glazed tiles and studded steel out of a smooth torus with a picture on it: normal maps, then pbr shading
+    echo "rendering the steps to pbr shading ..."
+    turntable steps_flat bumpy_torus 480 380 48 34 10 -shade smooth -normalmaps off -zoom 0.88
+    turntable steps_bumps bumpy_torus 480 380 48 34 10 -shade smooth -zoom 0.88
+    turntable steps_pbr bumpy_torus 480 380 48 34 10 -shade pbr -zoom 0.88
+    animation pbr.webp 14 "steps_flat:-shade smooth -normalmaps off" "steps_bumps:-shade smooth" "steps_pbr:-shade pbr"
+fi
+
+if wanted shading; then
+    echo "rendering the shading modes ..."
+    for shade in flat smooth normals "pbr -roughness 0.2"; do
+        # shellcheck disable=SC2086
+        turntable "${shade%% *}" torus 320 274 48 38 24 -shade $shade -zoom 0.9
+    done
+    animation shading.webp 16 flat:flat smooth:smooth normals:normals pbr:pbr
 fi
 
 if wanted filtering; then
@@ -219,38 +221,15 @@ if wanted msaa; then
     wrote msaa.png
 fi
 
-if wanted shadows; then
-    # the sun stays put while the camera circles, so the shadow turns with the floor
-    echo "rendering the shadows ..."
-    turntable shadows knot_100k 1040 660 60 24 8 -lights sun -shadows -floor -zoom 1.1
-    animation shadows.webp 20 shadows
-fi
-
-if wanted normalmaps; then
-    # the same torus without and with its normal maps, the sun stays put while the camera circles
-    echo "rendering the normal maps ..."
-    turntable flat_bumps bumpy_torus 720 496 48 30 10 -lights sun -normalmaps off -zoom 0.85
-    turntable bumps bumpy_torus 720 496 48 30 10 -lights sun -normalmaps on -zoom 0.85
-    animation normalmaps.webp 16 "flat_bumps:-normalmaps off" "bumps:-normalmaps on"
-fi
-
-if wanted cutouts; then
-    # the holes of the perforated torus show its inside and the floor, and let the sun through onto the floor
-    echo "rendering the cutouts ..."
-    turntable cutouts lattice_torus 1040 660 60 24 8 -lights sun -shadows -floor -zoom 1.1
-    animation cutouts.webp 20 cutouts
-fi
-
-# The viewer animation records the real GTK window, with its frame and the live stats in the title, on a
-# virtual X screen while xdotool plays the keys and the mouse. It needs xvfb-run, xdotool, openbox (the window
-# frame) and a build with GTK, and is skipped without them.
+# The viewer animation records the real GTK window, with its frame and the live stats in the title, on a virtual X screen
+# while xdotool plays the keys and the mouse. It needs xvfb-run, xdotool, openbox (the window frame) and a build with GTK, and
+# is skipped without them. All of it runs at once and in real time, so nothing else should keep the CPU busy.
 record_viewer() {
     local tool
     for tool in xvfb-run xdotool openbox; do
-        command -v "$tool" >/dev/null || { echo "skipping viewer.gif: $tool is missing"; return; }
+        command -v "$tool" >/dev/null || { echo "skipping viewer.webp: $tool is missing"; return; }
     done
-    "$BIN" -help | grep -q -- '-gtk' || { echo "skipping viewer.gif: $BIN was built without GTK"; return; }
-    [ -f models/knot_100k.obj ] || python3 scripts/gen_test_models.py models/knot_100k.obj
+    [[ "$("$BIN" -help)" == *-gtk* ]] || { echo "skipping viewer.webp: $BIN was built without GTK"; return; }
 
     cat > "$WORK/openbox.xml" <<'EOF'
 <?xml version="1.0"?>
@@ -263,39 +242,42 @@ EOF
 set -eu
 openbox --config-file "$WORK/openbox.xml" >/dev/null 2>&1 &
 sleep 1
-"$BIN" -gtk -model models/knot_100k.obj -w 640 -h 320 >/dev/null 2>&1 &
+"$BIN" models/knot_100k.obj -w 800 -h 420 -sun 20 -envturn 150 -roughness 0.15 -shadows -floor -pitch 14 -zoom 0.9 >/dev/null 2>&1 &
 viewer=$!
 window=$(xdotool search --sync --onlyvisible --name '^OpenRast' | head -1)
-xdotool mousemove 799 479         # the pointer waits outside the window
+xdotool mousemove 999 599         # the pointer waits outside the window
 sleep 2
 eval "$(xdotool getwindowgeometry --shell "$window")"
 # the frame is everything on the screen that isn't black
 crop=$(ffmpeg -f x11grab -i "$DISPLAY" -frames:v 3 -vf cropdetect=limit=0:round=2:skip=0 -f null - 2>&1 |
        grep -o 'crop=[0-9:]*' | tail -1)
-ffmpeg -v error -f x11grab -framerate 20 -video_size 800x480 -i "$DISPLAY" -t 10.5 -vf "$crop" -c:v ffv1 \
+xdotool key r                     # the camera of the first picture
+ffmpeg -v error -f x11grab -framerate 16 -video_size 1000x600 -i "$DISPLAY" -t 14 -vf "$crop" -c:v ffv1 -threads 1 \
     "$WORK/viewer.mkv" &
 recorder=$!
-sleep 2.5
-xdotool key 3; sleep 2.2          # normals
-xdotool key 2; sleep 0.8          # smooth
-xdotool mousemove $((X + WIDTH / 2 - 90)) $((Y + HEIGHT / 2 - 20)); sleep 0.3
+sleep 1.2
+for _ in $(seq 10); do xdotool key Down; sleep 0.22; done # the sun goes down
+sleep 0.5
+for _ in $(seq 10); do xdotool key Up; sleep 0.1; done    # and comes up again
+sleep 0.3
+xdotool mousemove $((X + WIDTH / 2 - 90)) $((Y + HEIGHT / 2 - 20)); sleep 0.2
 xdotool mousedown 1               # orbit, this also stops the spinning
-for _ in $(seq 36); do xdotool mousemove_relative -- 5 2; sleep 0.016; done
-for _ in $(seq 14); do xdotool mousemove_relative -- 0 -4; sleep 0.016; done
+for _ in $(seq 40); do xdotool mousemove_relative -- 6 1; sleep 0.025; done
+for _ in $(seq 16); do xdotool mousemove_relative -- 0 5; sleep 0.025; done
 xdotool mouseup 1; sleep 0.3
-xdotool key space                 # spin again
-for _ in $(seq 5); do xdotool click 4; sleep 0.2; done    # zoom in
-sleep 0.8
-xdotool mousemove 799 479
-xdotool key r                     # back to the start
+for _ in $(seq 4); do xdotool click 4; sleep 0.12; done   # zoom in
+sleep 0.2
+xdotool mousemove 999 599
+for _ in $(seq 24); do xdotool key Right; sleep 0.07; done # the sun goes around
+for _ in $(seq 24); do xdotool key Left; sleep 0.04; done  # and back
+sleep 0.2
+xdotool key r space               # back to the start, and spin again
 wait "$recorder"
 kill "$viewer"
 EOF
     echo "recording the viewer ..."
-    WORK=$WORK BIN=$BIN xvfb-run -a -s "-screen 0 800x480x24" bash "$WORK/viewer.sh"
-    ffmpeg -v error -y -i "$WORK/viewer.mkv" -filter_complex \
-        "fps=20,split[a][b];[a]palettegen=max_colors=256:stats_mode=full[pal];[b][pal]paletteuse=dither=sierra2_4a" \
-        -loop 0 "$OUT/viewer.gif"
-    echo "wrote $OUT/viewer.gif ($(du -k "$OUT/viewer.gif" | cut -f1) KiB)"
+    WORK=$WORK BIN=$BIN xvfb-run -a -s "-screen 0 1000x600x24" bash "$WORK/viewer.sh"
+    ffmpeg -v error -y -i "$WORK/viewer.mkv" -c:v libwebp -quality 75 -compression_level 6 -loop 0 "$OUT/viewer.webp"
+    wrote viewer.webp
 }
 if wanted viewer; then record_viewer; fi

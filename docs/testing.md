@@ -1,0 +1,168 @@
+# How OpenRast is tested
+
+```sh
+make test                          # all of it, every group in a process of its own, on all cores
+make test ARGS="raster texture"    # only these groups
+make asan                          # builds with AddressSanitizer and UBSan, then: build-asan/openrast_tests
+make fuzz FUZZER=model             # random input, see below
+make speed BASE=main               # faster or slower than another version? see below
+```
+
+The tests are in [tests/](../tests), one file per topic. There is no test framework: `CHECK()` in
+`tests/test_common.hpp` counts, and says which line failed. Where it can be done, a result is compared with a formula, with a
+simpler implementation that is easy to believe, or with the same picture made in another way. Reference pictures that
+somebody once looked at and found right are not used.
+
+GitHub Actions (`.github/workflows/ci.yml`) builds with GCC and Clang and runs the tests on every push, again under
+AddressSanitizer and UBSan without GTK, fuzzes the three targets for a minute each, builds the API reference, installs the
+library and builds the example against it, and checks that OpenRast draws the same images as Mesa's llvmpipe (see
+[bench/RESULTS.md](../bench/RESULTS.md)).
+
+## Drawing
+
+`test_main.cpp`, `test_culling.cpp`, `test_thread_pool.cpp`
+
+- Randomly jittered triangle grids and fans around a shared vertex cover every pixel exactly once, on both the float and
+  the double path, and every MSAA sample too.
+- Tiles of every width from 1 to 40 pixels, with memory around them that crashes the test when anything touches it, get the
+  same pixels whether 8 of them are written at once or only those a triangle covers.
+- Interpolation is perspective-correct, and a floor reaching behind the camera is clipped correctly.
+- Mesh building fixes mixed winding and keeps inside-out meshes inside out.
+- Every thread count renders bit-for-bit the same color and depth as one thread, with and without MSAA, with textures,
+  normal maps, shadows, soft shadows, backgrounds and glow.
+- With MSAA a pixel whose center is covered gets exactly the color it gets without. One with only its outer samples covered
+  never takes its color from outside the triangle. The resolve mixes exactly k / 4 of a color, and a mesh drawn in two calls
+  gives the same image as drawn in one.
+- Leaving out hidden back faces doesn't change what a picture shows: closed models cover the same pixels with and without
+  them, from every side and with every shading, and the picture is the same to the bit from inside, where the near plane
+  cuts a model open, and through the holes of cutouts. Models with closed and open parts only lose the backs of the closed
+  ones, sheets back to back and parts turned inside out none.
+- One-sided materials show the side the file calls the front, whatever their normals and neighbours say. A matrix that
+  mirrors gives the picture of a mirrored model, with its normal maps and shadows.
+
+## Textures
+
+`test_texture.cpp`, `test_samplers.cpp`, `test_normal_map.cpp`, `test_materials.cpp`
+
+- Per-pixel derivatives are compared with finite differences, mip levels with an exact area average, and every sampler
+  with a reference implementation, for textures that repeat, end or get mirrored at their edges and for blocky ones.
+- Those also have to look like textures with everything past the edges in their image, and like squares drawn with 64
+  samples per pixel.
+- Clipped triangles carry their texture coordinates like unclipped ones, and a texture shows up the right way round.
+- Through the hole of a cutout in front of another surface shows exactly the pixels and depths of that surface alone, with
+  every shading, filter and MSAA setting, though the cutout comes first. Its solid part looks exactly like a surface that
+  isn't a cutout.
+- With MSAA each pixel on the edge of a hole shows exactly the share of its samples that lie on either side, and the slopes
+  the samplers give for that are checked for every filter. The shadow map of a cutout is empty in the hole, and a closed box
+  with a cutout lid lets the light through onto the inside of its floor.
+
+## Physically based shading
+
+`test_pbr.cpp`, `test_environment.cpp`, `test_lighting.cpp`
+
+- A second version of the shader, written from the formulas in double precision, gives the same colors for random
+  materials, lights and views. The table of how much light rough surfaces mirror matches a sum over directions.
+- White surfaces in white surroundings are invisible, however rough or metallic they are: they give back exactly the light
+  they get.
+- The pictures with one light each add up to the picture with all of them.
+- Blurred environments are compared with the integrals they stand for, for every roughness, and what is on the right in an
+  `.hdr` panorama is mirrored on the right.
+
+## Soft shadows and bounced light
+
+`test_soft_shadows.cpp`
+
+- They are compared with formulas where there are some, and with rays followed one by one where there are none: the shadow
+  of a sphere on the ground, what a glowing square or a narrow lamp gives a floor and the ground, up close and far away
+  (Lambert's formula), sunlight that a colored floor throws onto the plate above it, folds, plates with holes, the inside
+  of things that are open, thin slabs with light on one side.
+- In a closed room whose walls all glow, every place on them is as bright as a formula says, and looks like a room without
+  walls in light of that brightness.
+- Nothing changes where nothing is in the way. A floor looks the same whether it is a mesh of its own, a part of the model
+  or the ground of a panorama. All of it comes out bit for bit the same with any number of threads, however the work is split
+  up.
+
+## Sky, backgrounds and glow
+
+`test_sky.cpp`, `test_background.cpp`, `test_glow.cpp`
+
+- Every pixel of a background shows the light from where it looks, computed in double precision: the panorama, the ground
+  with a shadow worked out on paper, and the discs of the lights. Behind meshes it fills exactly the samples none of them
+  covers.
+- A sun put into a panorama comes out of it again with the same light, direction and size.
+- The sky is compared with light that was followed on 400,000 random paths per direction through the same air: it is
+  within 1.5 to 4.5 % of that on average, with a high and with a low sun. Sky, sun and ground are one scene, a surface like
+  the ground in their light looks like the ground in the picture.
+- The glow of a single pixel has the shape of the bell curves it stands for, computed in double precision, in the middle of
+  a picture and at its edges. Mirrored and turned pictures glow the same way, a lamp that covers a quarter of a pixel's
+  samples gives a quarter of the light, and where nothing is too bright a picture stays the same to the bit, whatever
+  colors it has.
+
+## Files
+
+`test_image.cpp`, `test_obj.cpp`, `test_gltf.cpp`
+
+- The image decoders are tested on 97 generated files covering every PNG color type, bit depth, filter and compression
+  mode, TGA and PNM variants, and 29 JPEGs (eight chroma subsamplings, progressive and custom scan scripts, restart
+  intervals, 16 bit quantization tables, gray, RGB, CMYK and YCCK) that have to decode to exactly the pixels of
+  libjpeg-turbo.
+- Truncated and randomly corrupted files fail cleanly, and JPEGs patched to use unsupported or invalid features (arithmetic
+  coding, lossless, 12 bit, fractional subsampling, an over-subscribed Huffman table, ...) fail with the right reason.
+- `scripts/gen_image_fixtures.py` generates the files again; the JPEG part compiles `scripts/jpeg_fixture_tool.c` and needs the
+  libjpeg-turbo headers (`libjpeg-turbo8-dev`).
+- Deflate gives back data that takes every path of the compressor (long runs, matches at the far end of the window, stored
+  block limits, blocks of different kinds after each other) and compresses it to about what zlib does. Encoded PNGs have
+  well-formed chunks, decode to the same pixels and between them use all five row filters.
+- The OBJ parser reads 50,000 numbers to exactly the float `strtof()` gives (random ones, what exporters write, and decimals
+  right next to the halfway point between two floats), lines of every length across the blocks it reads, and the same
+  numbers in a locale with a decimal comma.
+- The glTF loader is tested on files the tests build in memory, as `.gltf` with data URIs and as `.glb`: every component type,
+  interleaved, sparse and quantized accessors, node transforms that turn, scale and mirror, strips and fans, instancing,
+  one- and two-sided materials, materials with embedded PNG textures for everything they can say, texture transforms, texture
+  coordinate sets, samplers, normal maps and alpha modes, the scene to show, and about 45 broken files that each have to fail
+  with the right reason, from a cut-off `.glb` to an index past the vertices. A cube read from glTF and from OBJ gives the
+  same render mesh.
+- Its JSON parser is tested on values, escapes, numbers beyond a double, nesting depth and the line and column of errors.
+
+## Fuzzing
+
+Three [libFuzzer](https://llvm.org/docs/LibFuzzer.html) targets in `tests/fuzz/` feed random input to everything that reads
+files, with AddressSanitizer and UBSan:
+
+- `image` runs the PNG, JPEG, TGA, PNM and `.hdr` decoders, builds mipmaps of what they decode and sends it through the PNG
+  encoder and back, and checks that deflate gives back the input whatever it is.
+- `model` parses an OBJ and an MTL file, builds the mesh and renders it with every shading mode, with and without culling and
+  MSAA, from near and far, with every lighting preset, with shadow maps of odd sizes, with soft shadows and bounced light, in
+  front of a panorama with and without a ground, with glow, with bump maps read as heights and as normals and with cutouts.
+- `gltf` reads a `.gltf` or `.glb` file, which the dictionary `tests/fuzz/gltf.dict` helps it put together, builds the mesh and
+  renders it the same ways.
+
+They need Clang and its runtime libraries (`clang` and `libclang-rt-18-dev` on Ubuntu 24.04):
+
+```sh
+make fuzz FUZZER=model FUZZ_TIME=600
+```
+
+The seeds come from the test data (`tests/fuzz/make_seeds.py`), what the fuzzer learns stays in `build-fuzz/corpus-<name>/` for
+the next run, and inputs that crash are written to `build-fuzz/`. Fixed so far: a face index of `-9223372036854775808`
+overflowed when it was negated, and coordinates or colors near the float limit made NaN colors that were converted to
+integers.
+
+## Speed
+
+`make speed` answers whether a change makes OpenRast faster or slower, and whether it changes pictures nobody meant to
+change. It builds the program twice, from the working tree and from the version `BASE` names (a commit, branch or tag, by
+default the one where the branch left `origin/main`), and draws eleven scenes with both:
+
+```sh
+make speed                     # about four minutes
+make speed BASE=HEAD ROUNDS=20 # what isn't committed yet, more exactly
+```
+
+Frame times differ by several percent from one minute to the next, more than most changes make. So both versions run
+right after each other, ten times, and take turns in who goes first. The table shows the middle one of the ten ratios, and the
+range the real one is in with at least 95 % probability. For the pictures it says whether they are the same to the bit, or how
+many pixels differ and by how much.
+
+GitHub Actions does the same for every push and pull request and puts the table into the summary of the run. It never fails
+because something got slower: that is for people to weigh against what they got for it.

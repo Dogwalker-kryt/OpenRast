@@ -10,7 +10,7 @@ Each version's section is also the text of its GitHub release.
   metallic and how rough it is, and gets its light from all around. Metals mirror their surroundings in their color,
   plastic a little of them in white, and the rougher a surface is the more they blur (GGX microfacets, with the light
   that bounces between them). It works in linear light and squeezes bright colors into what a screen can show at the end
-  (the PBR neutral tone mapper of the Khronos group). A frame takes about twice as long as with smooth shading
+  (the PBR neutral tone mapper of the Khronos group). A frame takes 1.6 to 1.8 times as long as with smooth shading
 - The surroundings are a photo studio with three lamps that is built in, any panorama in a Radiance `.hdr` file
   (`-env sky.hdr`, `environment_load()`), or in the library a function (`environment_build()`). `-exposure` or `+` and
   `-` make everything brighter or darker. Directional lights and their shadow come on top; `-lights none` is the
@@ -33,7 +33,7 @@ Each version's section is also the text of its GitHub release.
 - Bounced light: what is in the way of the light from all around gives light of its own color instead, 4 times from surface
   to surface. A red wall in the sun makes a white one next to it reddish, and glowing surfaces are lamps. The ground gets
   that light too, also the one in a photo, and gives some of it back. `-bounces <n>`, `i` in the viewer. Both together take
-  a quarter to half a second on 4 cores for the test models, and the viewer spreads that over several frames
+  0.1 to 0.5 seconds on 4 cores for the test models, and the viewer spreads that over several frames
 - Glow: what is brighter than white in a pbr picture, a lamp, the sun or a highlight, shines onto the picture around it in its
   own color, as in a camera. `-glow on|off|<0-1>` and `g` in the viewer, where it is on by default;
   `render_settings_t::glow` and `renderer_t::render_glow()` in the library. It adds about 1 ms to a frame of 1280 × 720 on 4

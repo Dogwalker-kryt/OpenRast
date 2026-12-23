@@ -501,7 +501,7 @@ def neon_knot(f, N=400, M=32):
     directory = os.path.dirname(f.name)
     write_png(os.path.join(directory, "hues.png"), 256, 4, hue_pixel)
     with open(os.path.join(directory, "neon_knot.mtl"), "w") as m:
-        m.write("# made by gen_test_models.py\nnewmtl neon\nKd 0 0 0\nPr 0.4\nKe 4 4 4\nmap_Ke hues.png\nnewmtl white\nKd 0.85 0.85 0.85\nPr 0.6\n")
+        m.write("# made by gen_test_models.py\nnewmtl neon\nKd 0 0 0\nPr 0.4\nKe 8 8 8\nmap_Ke hues.png\nnewmtl white\nKd 0.85 0.85 0.85\nPr 0.6\n")
 
     f.write("# a knot that glows, and white spheres around it\nmtllib neon_knot.mtl\nusemtl neon\n")
     rings = list(knot_rings(N, M, r=0.16))
