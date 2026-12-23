@@ -102,6 +102,8 @@ Each version's section is also the text of its GitHub release.
 - Textures are looked up with less work where 8 pixels next to each other need the same mip level and none of them is at an
   edge of the texture, which is the case nearly everywhere: frames with textures, normal maps or cutouts take 8 to 20 %
   less time on an Emerald Rapids Xeon, with the same pictures to the bit
+- Pixels get written 8 at once, those that don't change with what they had, instead of with AVX2's masked stores, which
+  take 12 cycles on AMD's Zen 3 and Zen 4. On an EPYC with Zen 4 frames take 3 to 18 % less time, on Intel nothing changes
 - Models load about twice as fast with less than half the memory: the 400k triangle knot in 150 instead of 280 ms,
   and the program peaks at 100 instead of 230 MB. The OBJ parser is 4 to 5 times as fast: it reads the file in blocks,
   numbers such as `-12.375` or `1.5e-05` without `strtof()` (to exactly the float it gives), and puts the corners of
