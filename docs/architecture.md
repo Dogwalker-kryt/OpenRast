@@ -423,7 +423,10 @@ pixel loop without virtual calls.
 - **Textured**: the texture times the surface color (`Kd`, or the vertex color), lit per triangle or per pixel.
   `texture_sample_trilinear()` takes the mip level from the derivatives: log2 of how many texels one pixel step covers,
   along the screen axis where that is more. It samples the two levels around it bilinearly and blends them. Nearest
-  and bilinear filtering are there for comparison.
+  and bilinear filtering are there for comparison. The 8 pixels are next to each other, so nearly always they need the same
+  two levels, and none of their texels lies past an edge. Then the size of a level is one number instead of eight, nothing has
+  to wrap around, and the texels of the lower row are just one row further on than those of the upper one
+  (`blend_in_level()`). All other places go to `blend_around()`, which is right everywhere and gives the same bits.
 - **Anisotropic filtering**: a pixel covers an ellipse of the texture, long and thin where the surface is seen at a
   grazing angle. Trilinear picks its level for the long axis and so blurs along the short one too.
   `texture_anisotropy()` measures both axes from the same derivatives and gives the long one N = long / short
@@ -488,7 +491,8 @@ a bit more than half the time.
   down in the corners. Finding the texel of a direction takes some additions and one division, no trigonometry and no choice
   between the six sides of a cube. A border of one texel around each version has the texels from across its edges, so
   bilinear filtering works there as everywhere. Texels take 4 bytes: 9 bits per channel and an exponent for all three
-  (RGB9E5), enough for the sun and for shadows.
+  (RGB9E5), enough for the sun and for shadows. Without a map for its roughness a material needs the same versions for all
+  pixels, and only one when its roughness is exactly that of a version, as with 0 and 1.
 - **Where it comes from**: `environment_studio()` computes three lamps and a room from formulas,
   `environment_from_panorama()` takes a picture of everything around, from a file (`hdr_load()`) or computed (`sky_build()`,
   see [the sky](#the-sky)). The sharp version takes at least 2 × 2 samples per texel, more for big panoramas, so that a sun

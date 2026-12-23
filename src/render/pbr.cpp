@@ -289,7 +289,7 @@ __m256i pbr_shade(const pbr_frame_t &frame, const pbr_material_t &material, cons
     // the light from all around, looked up where the view is mirrored to
     const __m256 twice = _mm256_add_ps(n_dot_v, n_dot_v);
     const __m256 mirror[3] = {_mm256_fmsub_ps(twice, normal[0], view[0]), _mm256_fmsub_ps(twice, normal[1], view[1]), _mm256_fmsub_ps(twice, normal[2], view[2])};
-    rgb8_t reflection = environment_reflection(*frame.environment, mirror[0], mirror[1], mirror[2], roughness);
+    rgb8_t reflection = environment_reflection(*frame.environment, mirror[0], mirror[1], mirror[2], roughness, !made_of.surface_map);
     rgb8_t irradiance = environment_irradiance(*frame.environment, normal[0], normal[1], normal[2]);
     __m256 light[3] = {zero, zero, zero};
     if (frame.soft.points) {

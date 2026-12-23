@@ -390,6 +390,120 @@ void test_samplers() {
 }
 
 /**
+ * @return whether all channels of all lanes have the same bits, but for the lanes in skip
+ */
+template <typename Texel>
+bool same_bits(const Texel &a, const Texel &b, const int skip = -1) {
+    constexpr size_t COUNT = sizeof(Texel) / sizeof(uint32_t);
+    uint32_t x[COUNT], y[COUNT];
+    std::memcpy(x, &a, sizeof(Texel));
+    std::memcpy(y, &b, sizeof(Texel));
+    for (size_t i = 0; i < COUNT; ++i) {
+        if (static_cast<int>(i % 8) != skip && x[i] != y[i]) return false;
+    }
+    return true;
+}
+
+/**
+ * @brief how often a sampler gave other bits than another way to the same texels
+ */
+struct shortcut_t {
+    int bilinear = 0, trilinear = 0, white = 0;
+};
+
+/**
+ * @brief both ways for 8 places in one mip level
+ * @param lods all in that level
+ * @param other_level a lod in another one
+ * @param moved the lane that gets it
+ */
+template <typename Texel, bool Repeats>
+void compare_shortcuts(const texture_t &t, const __m256 u, const __m256 v, const int level, const float *lods, const float other_level, const int moved, shortcut_t *wrong) {
+    wrong->bilinear += !same_bits(texture_sample_bilinear<Texel, Repeats>(t, u, v, level), texture_sample_bilinear<Texel, Repeats>(t, u, v, _mm256_set1_epi32(level)));
+    if (t.levels == 1) return;
+    // a lane that needs another level sends all of them the long way
+    alignas(32) float mixed[8];
+    std::copy(lods, lods + 8, mixed);
+    mixed[moved] = other_level;
+    wrong->trilinear += !same_bits(texture_sample_trilinear<Texel, Repeats>(t, u, v, _mm256_load_ps(lods)), texture_sample_trilinear<Texel, Repeats>(t, u, v, _mm256_load_ps(mixed)), moved);
+}
+
+/**
+ * @brief pixels next to each other look into the same mip level and mostly not past its edges, which the samplers do with less
+ *        work. that gives the same bits as the way that is right for all pixels: for textures of all shapes, in the middle,
+ *        across the edges and for coordinates that aren't even in the texture
+ */
+void test_sampler_shortcuts() {
+    std::mt19937 rng(31);
+    std::uniform_real_distribution<float> share(0.0f, 1.0f), wide(-0.5f, 1.5f);
+    const uint32_t sizes[][2] = {{1, 1}, {1, 7}, {9, 1}, {2, 2}, {3, 2}, {2, 5}, {5, 16}, {37, 23}, {64, 64}, {256, 1}, {200, 3}};
+    const float strange[] = {0.0f, 1.0f, -0.0f, NAN, INFINITY, -INFINITY, 1e30f, -1e30f, 4e7f, -3.0f, 1.0000001f, -1e-9f};
+    shortcut_t wrong;
+    int middle = 0, edge = 0;
+    for (const auto &size : sizes) {
+        texture_t t = texture_build(random_image(size[0], size[1], 5 + size[0]));
+        for (int round = 0; round < 1500; ++round) {
+            // the big ones more often, in the small ones hardly any place is far from an edge
+            const uint32_t levels = static_cast<uint32_t>(t.levels);
+            const int level = static_cast<int>(std::min({rng() % levels, rng() % levels, rng() % levels}));
+            const float w = static_cast<float>(t.level_width[level]), h = static_cast<float>(t.level_height[level]);
+            alignas(32) float us[8], vs[8], lods[8];
+            // a row of pixels less than a quarter of a texel or up to 1.5 texels apart, any places, or strange numbers
+            const int kind = round % 8;
+            const float reach = kind < 3 ? 0.15f : 1.0f;
+            const float u0 = share(rng), v0 = share(rng), step_u = reach * wide(rng) / w, step_v = reach * wide(rng) / h;
+            const bool all_blend = round % 3 != 0;
+            for (int i = 0; i < 8; ++i) {
+                us[i] = kind < 5 ? u0 + step_u * static_cast<float>(i) : share(rng);
+                vs[i] = kind < 5 ? v0 + step_v * static_cast<float>(i) : share(rng);
+                if (kind == 7 && rng() % 4 == 0) us[i] = strange[rng() % 12];
+                if (kind == 7 && rng() % 4 == 0) vs[i] = strange[rng() % 12];
+                // the next bigger number would be the next level
+                lods[i] = static_cast<float>(level) + (all_blend ? std::min(share(rng), 0.9999f) : 0.0f);
+            }
+            // too far away for an int in all lanes
+            if (kind == 7 && round / 8 % 4 == 1) std::fill(us, us + 8, 1e30f);
+            if (kind == 7 && round / 8 % 4 == 2) std::fill(vs, vs + 8, 1e30f);
+            if (level == 0 && round % 5 == 0) lods[rng() % 8] = round % 2 ? -3.0f : NAN;
+            __m256 u = _mm256_load_ps(us), v = _mm256_load_ps(vs);
+            if (kind != 7) {
+                u = texture_wrap(u);
+                v = texture_wrap(v);
+                bool inside = true;
+                for (int i = 0; i < 8; ++i) {
+                    const float x = lane(u, i) * w - 0.5f, y = lane(v, i) * h - 0.5f;
+                    inside &= x >= 0.0f && x < w - 1.0f && y >= 0.0f && y < h - 1.0f;
+                }
+                ++(inside ? middle : edge);
+            }
+
+            const int other = (level + 1 + static_cast<int>(rng() % static_cast<uint32_t>(std::max(t.levels - 1, 1)))) % t.levels;
+            const float other_level = static_cast<float>(other) + 0.5f * share(rng);
+            const int moved = static_cast<int>(rng() % 8);
+            compare_shortcuts<texel8_t, true>(t, u, v, level, lods, other_level, moved, &wrong);
+            compare_shortcuts<alpha8_t, true>(t, u, v, level, lods, other_level, moved, &wrong);
+            compare_shortcuts<alpha_slope8_t, true>(t, u, v, level, lods, other_level, moved, &wrong);
+            t.sampler.wrap_u = static_cast<texture_wrap_t>(rng() % WRAP_COUNT);
+            t.sampler.wrap_v = static_cast<texture_wrap_t>(rng() % WRAP_COUNT);
+            compare_shortcuts<texel8_t, false>(t, u, v, level, lods, other_level, moved, &wrong);
+            compare_shortcuts<alpha8_t, false>(t, u, v, level, lods, other_level, moved, &wrong);
+            compare_shortcuts<alpha_slope8_t, false>(t, u, v, level, lods, other_level, moved, &wrong);
+
+            if (t.levels == 1) {
+                // one texel is all there is, whatever the filter
+                const __m256 d[2] = {_mm256_set1_ps(0.1f), _mm256_set1_ps(0.3f)};
+                const texel8_t expected = texture_sample_nearest(t, u, v);
+                for (int filter = 0; filter < FILTER_COUNT; ++filter) wrong.white += !same_bits(texture_sample(t, static_cast<texture_filter_t>(filter), u, v, d, d), expected);
+            }
+        }
+    }
+    CHECK(wrong.bilinear == 0, "one level: bilinear has other bits %d times", wrong.bilinear);
+    CHECK(wrong.trilinear == 0, "one level: trilinear has other bits %d times", wrong.trilinear);
+    CHECK(wrong.white == 0, "one texel: %d lookups give something else", wrong.white);
+    CHECK(middle > 1500 && edge > 1500, "one level: %d times in the middle, %d times across an edge", middle, edge);
+}
+
+/**
  * @brief trilinear filtering of one channel in double, the lod clamped like the sampler does it
  */
 double reference_trilinear(const texture_t &t, double lod, const double u, const double v, const int c) {
@@ -1734,6 +1848,7 @@ void run_texture_tests() {
     test_mip_levels();
     test_wrap();
     test_samplers();
+    test_sampler_shortcuts();
     test_anisotropic();
     test_level_lookup();
     test_mtl_parse();

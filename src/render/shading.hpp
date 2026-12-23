@@ -270,9 +270,10 @@ struct shadow8_t {
         openrast::simd::two8_t near_row = {far, far}, next_row = {far, far};
         const __m256i first = within(ix, iy), last = within(jx, jy);
         if (openrast::simd::all_lanes(_mm256_and_si256(first, last))) {
-            const __m256i index = _mm256_add_epi32(_mm256_mullo_epi32(iy, size), ix);
+            openrast::simd::indexes8_t index;
+            openrast::simd::store_indexes(_mm256_add_epi32(_mm256_mullo_epi32(iy, size), ix), &index);
             near_row = openrast::simd::load8_twice(depth, index);
-            next_row = openrast::simd::load8_twice(depth, _mm256_add_epi32(index, size));
+            next_row = openrast::simd::load8_twice(depth + _mm_cvtsi128_si32(_mm256_castsi256_si128(size)), index);
         } else {
             const __m256i others = _mm256_or_si256(within(jx, iy), within(ix, jy));
             if (_mm256_movemask_epi8(_mm256_or_si256(_mm256_or_si256(first, last), others)) != 0) {

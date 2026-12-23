@@ -99,6 +99,9 @@ Each version's section is also the text of its GitHub release.
 - Texels, shadow maps and environments are looked up with single loads instead of AVX2's gather instructions, which take
   about 3 times as long on Intel CPUs with the fix for Downfall. On a Cascade Lake Xeon frames with textures, shadows or
   pbr shading take 6 to 22 % less time, and the pictures stay the same to the bit
+- Textures are looked up with less work where 8 pixels next to each other need the same mip level and none of them is at an
+  edge of the texture, which is the case nearly everywhere: frames with textures, normal maps or cutouts take 8 to 20 %
+  less time on an Emerald Rapids Xeon, with the same pictures to the bit
 - Models load about twice as fast with less than half the memory: the 400k triangle knot in 150 instead of 280 ms,
   and the program peaks at 100 instead of 230 MB. The OBJ parser is 4 to 5 times as fast: it reads the file in blocks,
   numbers such as `-12.375` or `1.5e-05` without `strtof()` (to exactly the float it gives), and puts the corners of

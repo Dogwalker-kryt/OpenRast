@@ -159,8 +159,10 @@ __always_inline reflectance8_t reflectance_lookup(const reflectance_table_t &tab
     const auto blend = [](const reflectance8_t &a, const reflectance8_t &b, const __m256 f) -> reflectance8_t {
         return {_mm256_fmadd_ps(_mm256_sub_ps(b.all, a.all), f, a.all), _mm256_fmadd_ps(_mm256_sub_ps(b.edge, a.edge), f, a.edge)};
     };
+    openrast::simd::indexes8_t entries;
+    openrast::simd::store_indexes(index, &entries);
     const auto row = [&](const int first) {
-        const openrast::simd::two8_t two = openrast::simd::load8_twice(table.entries + first, index);
+        const openrast::simd::two8_t two = openrast::simd::load8_twice(table.entries + first, entries);
         return blend(unpack(two.first), unpack(two.second), fx);
     };
     const reflectance8_t r = blend(row(0), row(SIZE), fy);

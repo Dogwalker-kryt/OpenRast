@@ -22,7 +22,7 @@ namespace {
 vec3d_t reflection(const environment_t &environment, const vec3d_t d, const double roughness) {
     const vec3f_t f = to_float(d);
     return lane(environment_reflection(environment, _mm256_set1_ps(f.x), _mm256_set1_ps(f.y), _mm256_set1_ps(f.z),
-                                       _mm256_set1_ps(static_cast<float>(roughness))), 5);
+                                       _mm256_set1_ps(static_cast<float>(roughness)), true), 5);
 }
 
 vec3d_t irradiance(const environment_t &environment, const vec3d_t n) {
@@ -51,7 +51,7 @@ void test_rgb9e5() {
         const float step = std::max(biggest / 512.0f, std::ldexp(1.0f, -25));
         worst = std::max({worst, std::fabs(back.x - c.x) / step, std::fabs(back.y - c.y) / step, std::fabs(back.z - c.z) / step});
 
-        const vec3d_t eight = lane(rgb9e5_unpack8(_mm256_set1_epi32(static_cast<int>(packed))), i & 7);
+        const vec3d_t eight = lane(octahedral_true_size(octahedral_unpack(_mm256_set1_epi32(static_cast<int>(packed)))), i & 7);
         lanes_match &= eight.x == back.x && eight.y == back.y && eight.z == back.z;
     }
     CHECK(worst <= 1.0f, "rgb9e5: a channel is off by %.3f of half a step", worst);
@@ -108,19 +108,23 @@ void test_octahedral_lookup() {
     CHECK(worst_sharp < 0.004, "environment: a direction finds a color off by %.5f, at %.4f %.4f %.4f", worst_sharp, at.x, at.y, at.z);
     CHECK(worst_dull < 0.008, "environment: the light on a dull surface is off by %.5f", worst_dull);
 
-    // the lanes don't mix
-    alignas(32) float x[8], y[8], z[8], roughness[8];
-    vec3d_t d[8];
-    for (int i = 0; i < 8; ++i) {
-        d[i] = random_direction(rng);
-        x[i] = static_cast<float>(d[i].x);
-        y[i] = static_cast<float>(d[i].y);
-        z[i] = static_cast<float>(d[i].z);
-        roughness[i] = static_cast<float>(i) / 7.0f;
-    }
-    const rgb8_t eight = environment_reflection(environment, _mm256_load_ps(x), _mm256_load_ps(y), _mm256_load_ps(z), _mm256_load_ps(roughness));
+    // the lanes don't mix, and 8 with the same roughness, which are less work, give the same bits. the second time around the
+    // roughnesses are those of a level
     double worst_lane = 0.0;
-    for (int i = 0; i < 8; ++i) worst_lane = std::max(worst_lane, difference(lane(eight, i), reflection(environment, d[i], roughness[i])));
+    std::uniform_real_distribution<float> any(-0.1f, 1.1f);
+    for (int round = 0; round < 400; ++round) {
+        alignas(32) float x[8], y[8], z[8], roughness[8];
+        vec3d_t d[8];
+        for (int i = 0; i < 8; ++i) {
+            d[i] = random_direction(rng);
+            x[i] = static_cast<float>(d[i].x);
+            y[i] = static_cast<float>(d[i].y);
+            z[i] = static_cast<float>(d[i].z);
+            roughness[i] = round % 2 ? static_cast<float>(i % ENVIRONMENT_LEVELS) / static_cast<float>(ENVIRONMENT_LEVELS - 1) : any(rng);
+        }
+        const rgb8_t eight = environment_reflection(environment, _mm256_load_ps(x), _mm256_load_ps(y), _mm256_load_ps(z), _mm256_load_ps(roughness));
+        for (int i = 0; i < 8; ++i) worst_lane = std::max(worst_lane, difference(lane(eight, i), reflection(environment, d[i], roughness[i])));
+    }
     CHECK(worst_lane == 0.0, "environment: 8 directions at once give other colors, off by %g", worst_lane);
 
     // the length doesn't matter, and nothing that isn't a direction reads outside the map
