@@ -42,7 +42,7 @@ The C++ names are in namespace `openrast`, which the tables and the text here le
 
 ## Rendering a model to a PNG file
 
-This is what the program does for `openrast -model model.obj -w 1920 -h 1080 -png model.png`, without the logging.
+This is what the program does for `openrast model.obj -w 1920 -h 1080 -png model.png`, without the logging.
 `openrast.hpp` includes everything that takes:
 
 ```cpp

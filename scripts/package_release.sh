@@ -43,7 +43,7 @@ done
 "$BUILD/openrast" -model "$STAGE/models/lattice_torus.obj" -w 320 -h 240 -sun 10 -shadows -floor -png "$BUILD/check.png" >/dev/null
 "$BUILD/openrast" -model "$STAGE/models/room.obj" -w 320 -h 240 -sun 57 -envturn 75 -shadows -yaw 0 -pitch 3 -zoom 0.6 \
     -png "$BUILD/check.png" >/dev/null
-"$BUILD/openrast" -model "$STAGE/models/neon_knot.obj" -w 320 -h 240 -sun -8 -shadows -floor -png "$BUILD/check.png" >/dev/null
+"$BUILD/openrast" "$STAGE/models/neon_knot.obj" -w 320 -h 240 -sun -9 -shadows -floor -png "$BUILD/check.png" >/dev/null
 
 cp "$BUILD/openrast" "$STAGE/"
 strip "$STAGE/openrast"
@@ -64,15 +64,15 @@ Needs
     if GTK 4 is missing: sudo apt install libgtk-4-1   /   sudo dnf install gtk4   /   sudo pacman -S gtk4
 
 Try it
-  ./openrast -gtk -model models/knot_100k.obj
-  ./openrast -gtk -model models/bumpy_torus.obj -lights sun -shadows -floor
-  ./openrast -gtk -model models/lattice_torus.obj -env sky -shadows -floor          up and down move the sun
-  ./openrast -gtk -model models/material_spheres.obj -shade pbr                     gold, copper and plastic
-  ./openrast -gtk -model models/neon_knot.obj -sun -8 -envturn 180 -floor           a knot that glows after sunset
-  ./openrast -gtk -model models/room.obj -sun 57 -shadows -yaw 0 -pitch 3 -zoom 0.6   space stops the turning, left and
-                                                                                    right move the sun around the room
-  ./openrast -model models/textured_torus.obj -w 1920 -h 1080 -msaa 4 -png torus.png  render into an image
-  ./openrast -model models/knot_100k.obj -bench 200                                 benchmark
+  ./openrast models/neon_knot.obj -sun -9 -envturn 180 -shadows -floor -msaa 4     a knot that glows after sunset
+  ./openrast models/lattice_torus.obj -env sky -shadows -floor -msaa 4             up and down move the sun
+  ./openrast models/material_spheres.obj -shade pbr -msaa 4                        gold, copper and plastic
+  ./openrast models/bumpy_torus.obj -lights sun -shadows -floor                    tiles and studded steel
+  ./openrast models/room.obj -sun 57 -shadows -yaw 0 -pitch 3 -zoom 0.6            space stops the turning, left and
+                                                                                   right move the sun around the room
+  ./openrast models/knot_100k.obj                                                  102,400 triangles
+  ./openrast models/textured_torus.obj -w 1920 -h 1080 -msaa 4 -png torus.png      render into an image
+  ./openrast models/knot_100k.obj -bench 200                                       benchmark
   ./openrast -help lists all options.
 
 In the window

@@ -11,6 +11,11 @@
 #include <cairo.h>
 
 /**
+ * @return false when there is no display, gtk would end the program then
+ */
+bool window_possible();
+
+/**
  * @brief builds the window, gets connected to the "activate" signal of the GtkApplication
  * @param data application_t
  */

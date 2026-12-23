@@ -45,6 +45,10 @@ Each version's section is also the text of its GitHub release.
   `KHR_materials_pbrSpecularGlossiness`; `Pm`, `Pr`, `Ke`, `map_Pm`, `map_Pr` and `map_Ke` in MTL files. MTL files
   without them get the roughness from their highlight (`Ks`, `Ns`, `illum`), and the one Blender wrote into `Ns` comes
   back as it was. `-metallic` and `-roughness` try other values on a whole model
+- Naming a model is enough to see it: `openrast model.glb` opens it in the window. With `-png`, `-ppm` or `-bench` it does
+  that instead. `-model` still works as before, and `-gtk` says so when there is no display instead of just ending
+- The title of the window only shows frames per second while the picture moves. When single frames were drawn, after a key for
+  example, it said how many of them there were, `2 fps`
 - PNG output: `-png <path>` writes the frame as a PNG, `png_write()` and `png_encode()` do it in the library. The
   encoder and its deflate are written from scratch; on rendered frames the files are about as small as with libpng and
   zlib's default level, and a 1080p frame takes about 100 ms

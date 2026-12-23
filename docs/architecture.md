@@ -92,7 +92,7 @@ flowchart TD
 | `src/rasterizer/simd/lane_collector.hpp` | Putting pixels from several triangles next to each other |
 | `src/rasterizer/Framebuffer/` | `FB2` color buffer, `DB` depth buffer, PPM output |
 | `src/gtkui/` | The GTK4 window |
-| `src/rasterizer/openrast_rasterizer.hpp`, `simd/triangle_avx2.hpp` | The older flat-color path, used for the demo triangles without `-model` |
+| `src/rasterizer/openrast_rasterizer.hpp`, `simd/triangle_avx2.hpp` | The older flat-color path, used for the demo triangles without a model |
 | `examples/render_obj.cpp` | The smallest program that renders a model with the library |
 | `cmake/` | Templates for the installed CMake package, the pkg-config file and `openrast_version.h` |
 
@@ -811,6 +811,6 @@ was checked with Python's zlib and Pillow too.
 ## The older flat-color path
 
 `src/rasterizer/openrast_rasterizer.hpp` and `simd/triangle_avx2.hpp` are the first rasterizer of the project: lines,
-and triangles in one color, with or without a depth buffer. Without `-model` the program draws its four demo triangles
+and triangles in one color, with or without a depth buffer. Without a model the program draws its four demo triangles
 with it. The renderer above doesn't use it. `Framebuffer<W, H>` in `Framebuffer.hpp` is a framebuffer whose size is
 fixed at compile time; the renderer uses the runtime-sized `FB2` instead.

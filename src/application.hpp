@@ -148,6 +148,9 @@ struct application_t {
     int64_t stats_window_start_us = 0;
     uint32_t stats_frames = 0;
     double stats_raster_ms = 0.0;
+    uint32_t stats_in_a_row = 0; // frames that came right after another one, and how long after it all together
+    int64_t stats_in_a_row_us = 0;
+    bool rendered_before = false; // the last time there was something to draw too
     uint64_t realtime_frames = 0;
     double realtime_raster_ms = 0.0;
 

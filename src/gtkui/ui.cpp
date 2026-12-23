@@ -369,7 +369,8 @@ gboolean realtime_tick(GtkWidget *widget, GdkFrameClock *clock, gpointer data) {
         state->stats_window_start_us = now_us;
     }
 
-    const float dt = static_cast<float>(now_us - state->last_frame_time_us) / 1.0e6f;
+    const int64_t tick_us = now_us - state->last_frame_time_us;
+    const float dt = static_cast<float>(tick_us) / 1.0e6f;
     state->last_frame_time_us = now_us;
 
     if (state->has_model && state->spinning) {
@@ -377,7 +378,8 @@ gboolean realtime_tick(GtkWidget *widget, GdkFrameClock *clock, gpointer data) {
         state->needs_render = true;
     }
 
-    if (state->needs_render) {
+    const bool renders = state->needs_render;
+    if (renders) {
         const double raster_ms = rasterize_frame_timed(state);
         // the next soft shadows want to be finished
         state->needs_render = soft_shadows_visible(state) && state->next_soft_scene.directions != 0;
@@ -386,15 +388,21 @@ gboolean realtime_tick(GtkWidget *widget, GdkFrameClock *clock, gpointer data) {
         state->realtime_raster_ms += raster_ms;
         state->realtime_frames++;
         gtk_widget_queue_draw(widget);
+        if (state->rendered_before) {
+            state->stats_in_a_row_us += tick_us;
+            state->stats_in_a_row++;
+        }
     }
+    state->rendered_before = renders;
 
     const int64_t window_us = now_us - state->stats_window_start_us;
     if (window_us >= TITLE_INTERVAL_US) {
         char status[96];
         if (state->stats_frames > 0) {
-            const double fps = state->stats_frames / (static_cast<double>(window_us) / 1.0e6);
-            const double avg_raster_ms = state->stats_raster_ms / state->stats_frames;
-            snprintf(status, sizeof(status), "%.0f fps  ·  raster %.2f ms", fps, avg_raster_ms);
+            // only frames right after another one say how fast they can come, the others waited for something to change
+            char fps[32] = "";
+            if (state->stats_in_a_row > 0) snprintf(fps, sizeof(fps), "%.0f fps  ·  ", state->stats_in_a_row / (static_cast<double>(state->stats_in_a_row_us) / 1.0e6));
+            snprintf(status, sizeof(status), "%sraster %.2f ms", fps, state->stats_raster_ms / state->stats_frames);
         } else {
             snprintf(status, sizeof(status), "idle");
         }
@@ -403,6 +411,8 @@ gboolean realtime_tick(GtkWidget *widget, GdkFrameClock *clock, gpointer data) {
         state->stats_window_start_us = now_us;
         state->stats_frames = 0;
         state->stats_raster_ms = 0.0;
+        state->stats_in_a_row = 0;
+        state->stats_in_a_row_us = 0;
     }
 
     return G_SOURCE_CONTINUE;
@@ -428,11 +438,15 @@ void print_realtime_stats(const application_t *state) {
             state->realtime_frames, avg_raster_ms, 1000.0 / avg_raster_ms, frame_triangle_count(state));
 }
 
-void activate(GtkApplication *, gpointer data) {
-    application_t *state = app_state(data);
-
+bool window_possible() {
+    const bool possible = gtk_init_check();
     // gtk switched to the system locale, keep numbers as "1.5" instead of "1,5" in the title and logs
     setlocale(LC_NUMERIC, "C");
+    return possible;
+}
+
+void activate(GtkApplication *, gpointer data) {
+    application_t *state = app_state(data);
 
     state->window_ = gtk_application_window_new(state->gtk_app_);
     set_title(state, "starting");

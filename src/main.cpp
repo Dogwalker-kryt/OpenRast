@@ -31,11 +31,13 @@ constexpr unsigned long MAX_THREADS = 256;
 
 void print_usage() {
     printf(
-        "usage: openrast [options]\n"
+        "usage: openrast <model> [options]\n"
         "\n"
-        "  -model <path>      render a model instead of the demo triangles: wavefront .obj, glTF 2.0 .gltf or .glb\n"
+        "shows a model in a window: wavefront .obj, glTF 2.0 .gltf or .glb. with -png, -ppm or -bench it does that instead\n"
+        "\n"
+        "  -model <path>      the same model, but no window without -gtk. without a model there are demo triangles\n"
         "  -obj <path>        the same as -model\n"
-        "  -gtk               open the interactive window\n"
+        "  -gtk               open the window, whatever else there is to do\n"
         "  -png <path>        write the rendered frame as a png image\n"
         "  -ppm <path>        write the rendered frame as a binary ppm image\n"
         "  -w, -width <px>    framebuffer width (default %d)\n"
@@ -122,9 +124,10 @@ bool parse_float(const char *text, const float min, const float max, float *out)
 }
 
 /**
+ * @param show_window a model was given without an option, so a window should show it unless there is something else to do
  * @return false on bad input, the reason was already printed
  */
-bool parse_args(const int argc, char **argv, application_t *state, bool *show_help) {
+bool parse_args(const int argc, char **argv, application_t *state, bool *show_help, bool *show_window) {
     bool shade_given = false, pbr_wanted = false, no_lights = false, env_given = false, sun_given = false;
     int background = -1;
     for (int i = 1; i < argc; ++i) {
@@ -363,11 +366,20 @@ bool parse_args(const int argc, char **argv, application_t *state, bool *show_he
                 return false;
             }
             ++i;
+        } else if (arg[0] != '-' && arg[0] != '\0') {
+            if (state->model_path) {
+                log_error("one model at a time, got " ANSI_BOLD "%s" ANSI_RESET " and " ANSI_BOLD "%s" ANSI_RESET ANSI_GRAY
+                          " (a path with spaces needs quotes)" ANSI_RESET, state->model_path, arg);
+                return false;
+            }
+            state->model_path = arg;
+            *show_window = true;
         } else {
             log_error("unknown option " ANSI_BOLD "%s" ANSI_RESET ANSI_GRAY " (see -help)" ANSI_RESET, arg);
             return false;
         }
     }
+    *show_window = *show_window && !state->png_file_path && !state->write_ppm && !state->bench_frames;
 
     if (sun_given && env_given && state->environment_kind != ENVIRONMENT_SKY) {
         log_error(ANSI_BOLD "-sun" ANSI_RESET " needs " ANSI_BOLD "-env sky" ANSI_RESET ", only the sky has one");
@@ -388,13 +400,28 @@ bool parse_args(const int argc, char **argv, application_t *state, bool *show_he
 }
 
 int run(application_t *state, const int argc, char **argv) {
-    bool show_help = false;
-    if (!parse_args(argc, argv, state, &show_help)) return -1;
+    bool show_help = false, show_window = false;
+    if (!parse_args(argc, argv, state, &show_help, &show_window)) return -1;
 
     if (show_help) {
         print_usage();
         return 0;
     }
+
+#if OPENRAST_HAVE_GTK
+    // before a big model gets loaded for nothing
+    if ((state->use_gtk_ || show_window) && !window_possible()) {
+        log_error("there is no display to open a window on " ANSI_GRAY "(-png <file> writes a picture instead)" ANSI_RESET);
+        return -1;
+    }
+    state->use_gtk_ = state->use_gtk_ || show_window;
+#else
+    if (show_window) {
+        log_error("this build has no window " ANSI_GRAY "(-png <file> writes a picture instead. for the window install "
+                  "libgtk-4-dev and rebuild)" ANSI_RESET);
+        return -1;
+    }
+#endif
 
     if (state->model_path && !load_model(state)) return -1;
     if (state->environment_kind != ENVIRONMENT_STUDIO && !load_environment(state)) return -1;
@@ -477,6 +504,9 @@ int run(application_t *state, const int argc, char **argv) {
                state->ppm_file_name, state->frame_buffer_->width, state->frame_buffer_->height);
     }
 
+    if (!state->use_gtk_ && !state->png_file_path && !state->write_ppm && !state->bench_frames) {
+        log_info("picture       nobody gets to see it " ANSI_GRAY "· -png <file> writes it, -gtk opens a window, -help says what else there is" ANSI_RESET);
+    }
     return 0;
 }
 
