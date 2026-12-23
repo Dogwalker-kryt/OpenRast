@@ -21,6 +21,8 @@ The model is picked by the file name:
                         right (Pm and Pr), for -shade pbr. writes material_spheres.mtl next to it
     room.obj            a room with a red and a blue wall, open to the front and with a hole in the ceiling for the
                         sun, for the light that surfaces give each other. writes room.mtl next to it
+    neon_knot.obj       the knot as a thin tube that glows in all colors, and white spheres, for the light that it
+                        gives them and the ground at dusk. writes neon_knot.mtl and hues.png next to it
 """
 
 import math
@@ -71,7 +73,8 @@ def cube(f):
         f.write("f " + " ".join(f"{k - 9}//{i - 6}" for k in face) + "  # quad\r\n")
 
 
-def knot(f, N, M, p=2, q=3, r=0.35):
+def knot_rings(N, M, p=2, q=3, r=0.35):
+    """a tube along a (p,q) torus knot: N rings of M points"""
     def curve(t):
         return ((2 + math.cos(q * t)) * math.cos(p * t),
                 (2 + math.cos(q * t)) * math.sin(p * t),
@@ -84,20 +87,26 @@ def knot(f, N, M, p=2, q=3, r=0.35):
     def cross(a, b):
         return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 
-    f.write(f"# ({p},{q}) torus knot\no knot\n")
     for i in range(N):
         t = 2 * math.pi * i / N
         P, Q = curve(t), curve(t + 1e-4)
         T = normalize([Q[k] - P[k] for k in range(3)])
         B = normalize(cross(T, P))
         Nn = cross(B, T)
+        angles = [2 * math.pi * j / M for j in range(M)]
+        yield [[P[k] + r * (math.cos(a) * Nn[k] + math.sin(a) * B[k]) for k in range(3)] for a in angles]
 
-        h = i / N
-        color = [0.5 + 0.5 * math.cos(2 * math.pi * (h - k / 3)) for k in range(3)]
 
-        for j in range(M):
-            a = 2 * math.pi * j / M
-            x, y, z = (P[k] + r * (math.cos(a) * Nn[k] + math.sin(a) * B[k]) for k in range(3))
+def rainbow(h):
+    """a color for every h from 0 to 1, and the same one again at 1"""
+    return [0.5 + 0.5 * math.cos(2 * math.pi * (h - k / 3)) for k in range(3)]
+
+
+def knot(f, N, M):
+    f.write("# (2,3) torus knot\no knot\n")
+    for i, ring in enumerate(knot_rings(N, M)):
+        color = rainbow(i / N)
+        for x, y, z in ring:
             f.write(f"v {x:.5f} {y:.5f} {z:.5f} {color[0]:.3f} {color[1]:.3f} {color[2]:.3f}\n")
 
     for i in range(N):
@@ -369,6 +378,30 @@ def lattice_torus(f, R=1.0, r=0.4, N=96, M=48):
 SPHERE_ROWS = (("gold", "1 0.889 0.614", 1), ("copper", "0.98 0.819 0.759", 1), ("plastic", "0.06 0.25 0.8", 0))
 
 
+def sphere(f, center, r, before, N=64, M=32):
+    """
+    writes a sphere of (M - 1) * N * 2 triangles without normals
+    before: how many vertices there are already, returns how many there are then
+    """
+    for j in range(1, M):
+        v = math.pi * j / M
+        for i in range(N):
+            u = 2 * math.pi * i / N
+            f.write(f"v {center[0] + r * math.sin(v) * math.sin(u):.4f} {center[1] + r * math.cos(v):.4f} {center[2] + r * math.sin(v) * math.cos(u):.4f}\n")
+    f.write(f"v {center[0]} {center[1] + r} {center[2]}\nv {center[0]} {center[1] - r} {center[2]}\n")
+    top, bottom = before + (M - 1) * N + 1, before + (M - 1) * N + 2
+
+    def ring(j, i):
+        return before + 1 + (j - 1) * N + i % N
+
+    for i in range(N):
+        f.write(f"f {top} {ring(1, i)} {ring(1, i + 1)}\n")
+        for j in range(1, M - 1):
+            f.write(f"f {ring(j, i)} {ring(j + 1, i)} {ring(j + 1, i + 1)} {ring(j, i + 1)}\n")
+        f.write(f"f {ring(M - 1, i)} {bottom} {ring(M - 1, i + 1)}\n")
+    return bottom
+
+
 def material_spheres(f, columns=6, r=0.45, N=64, M=32):
     with open(os.path.join(os.path.dirname(f.name), "material_spheres.mtl"), "w") as m:
         m.write("# made by gen_test_models.py\n")
@@ -454,24 +487,40 @@ def room(f):
     box((hole[0], y, hole[3]), (hole[2], y + wall, z), "white")
 
     box((0.25, 0, -0.65), (0.75, 0.8, -0.15), "white")
-    center, r, N, M = (-0.45, 0.32, 0.1), 0.32, 64, 32
     f.write("usemtl white\n")
-    for j in range(1, M):
-        v = math.pi * j / M
-        for i in range(N):
-            u = 2 * math.pi * i / N
-            f.write(f"v {center[0] + r * math.sin(v) * math.sin(u):.4f} {center[1] + r * math.cos(v):.4f} {center[2] + r * math.sin(v) * math.cos(u):.4f}\n")
-    f.write(f"v {center[0]} {center[1] + r} {center[2]}\nv {center[0]} {center[1] - r} {center[2]}\n")
-    top, bottom = count + (M - 1) * N + 1, count + (M - 1) * N + 2
+    sphere(f, (-0.45, 0.32, 0.1), 0.32, count)
 
-    def ring(j, i):
-        return count + 1 + (j - 1) * N + i % N
 
+def hue_pixel(x, y, width=256):
+    """all colors in a row, as strong as they can be"""
+    color = rainbow(x / width)
+    return tuple(round(255 * (c / max(color)) ** 1.6) for c in color)
+
+
+def neon_knot(f, N=400, M=32):
+    directory = os.path.dirname(f.name)
+    write_png(os.path.join(directory, "hues.png"), 256, 4, hue_pixel)
+    with open(os.path.join(directory, "neon_knot.mtl"), "w") as m:
+        m.write("# made by gen_test_models.py\nnewmtl neon\nKd 0 0 0\nPr 0.4\nKe 4 4 4\nmap_Ke hues.png\nnewmtl white\nKd 0.85 0.85 0.85\nPr 0.6\n")
+
+    f.write("# a knot that glows, and white spheres around it\nmtllib neon_knot.mtl\nusemtl neon\n")
+    rings = list(knot_rings(N, M, r=0.16))
+    low = min(y for ring in rings for _, y, _ in ring)  # it stands on the ground
+    for ring in rings:
+        for x, y, z in ring:
+            f.write(f"v {x:.5f} {y - low:.5f} {z:.5f}\n")
+    for i in range(N + 1):
+        f.write(f"vt {i / N:.5f} 0.5\n")
     for i in range(N):
-        f.write(f"f {top} {ring(1, i)} {ring(1, i + 1)}\n")
-        for j in range(1, M - 1):
-            f.write(f"f {ring(j, i)} {ring(j + 1, i)} {ring(j + 1, i + 1)} {ring(j, i + 1)}\n")
-        f.write(f"f {ring(M - 1, i)} {bottom} {ring(M - 1, i + 1)}\n")
+        for j in range(M):
+            a, d = i * M + j + 1, i * M + (j + 1) % M + 1
+            b, c = (i + 1) % N * M + j + 1, (i + 1) % N * M + (j + 1) % M + 1
+            f.write(f"f {a}/{i + 1} {d}/{i + 1} {c}/{i + 2} {b}/{i + 2}\n")
+
+    f.write("usemtl white\n")
+    count = N * M
+    for x, z, r in ((-3.4, -2.0, 0.9), (3.3, -1.6, 0.7), (-1.9, 1.7, 0.35), (1.7, 1.9, 0.35)):
+        count = sphere(f, (x, r, z), r, count)
 
 
 MODELS = {
@@ -485,6 +534,7 @@ MODELS = {
     "lattice_torus.obj": lattice_torus,
     "material_spheres.obj": material_spheres,
     "room.obj": room,
+    "neon_knot.obj": neon_knot,
 }
 
 

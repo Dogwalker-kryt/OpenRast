@@ -31,7 +31,7 @@ fi
 
 rm -rf "$STAGE" "$OUT/$NAME.zip"
 mkdir -p "$STAGE/models"
-for model in torus cube knot_100k textured_torus checker_plane bumpy_torus lattice_torus material_spheres room; do
+for model in torus cube knot_100k textured_torus checker_plane bumpy_torus lattice_torus material_spheres room neon_knot; do
     python3 scripts/gen_test_models.py "$STAGE/models/$model.obj" >/dev/null
 done
 
@@ -43,6 +43,7 @@ done
 "$BUILD/openrast" -model "$STAGE/models/lattice_torus.obj" -w 320 -h 240 -sun 10 -shadows -floor -png "$BUILD/check.png" >/dev/null
 "$BUILD/openrast" -model "$STAGE/models/room.obj" -w 320 -h 240 -sun 57 -envturn 75 -shadows -yaw 0 -pitch 3 -zoom 0.6 \
     -png "$BUILD/check.png" >/dev/null
+"$BUILD/openrast" -model "$STAGE/models/neon_knot.obj" -w 320 -h 240 -sun -8 -shadows -floor -png "$BUILD/check.png" >/dev/null
 
 cp "$BUILD/openrast" "$STAGE/"
 strip "$STAGE/openrast"
@@ -67,6 +68,7 @@ Try it
   ./openrast -gtk -model models/bumpy_torus.obj -lights sun -shadows -floor
   ./openrast -gtk -model models/lattice_torus.obj -env sky -shadows -floor          up and down move the sun
   ./openrast -gtk -model models/material_spheres.obj -shade pbr                     gold, copper and plastic
+  ./openrast -gtk -model models/neon_knot.obj -sun -8 -envturn 180 -floor           a knot that glows after sunset
   ./openrast -gtk -model models/room.obj -sun 57 -shadows -yaw 0 -pitch 3 -zoom 0.6   space stops the turning, left and
                                                                                     right move the sun around the room
   ./openrast -model models/textured_torus.obj -w 1920 -h 1080 -msaa 4 -png torus.png  render into an image

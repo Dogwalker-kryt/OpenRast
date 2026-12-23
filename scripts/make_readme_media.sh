@@ -4,20 +4,21 @@
 # usage: scripts/make_readme_media.sh        (make media also draws the benchmark chart)
 #
 # Needs build/openrast (make), ffmpeg with drawtext and python3 for the test models.
-# Environment: BIN (default build/openrast), OUT (default docs/media), ONLY (some of turntables, materials, sky,
-# panorama, filtering, msaa, shadows, normalmaps, cutouts, viewer, separated by spaces, to make only those; default all),
-# PANORAMA (an .hdr file for the panorama picture, which is skipped without it. The README's is
+# Environment: BIN (default build/openrast), OUT (default docs/media), ONLY (some of neon, hero, shading, materials, pbr, sky,
+# panorama, room, filtering, msaa, shadows, normalmaps, cutouts, viewer, separated by spaces, to make only those; default
+# all), PANORAMA (an .hdr file for the panorama picture, which is skipped without it. The README's is
 # san_giuseppe_bridge_2k.hdr from https://polyhaven.com/a/san_giuseppe_bridge, CC0).
 #
-# The animations are rendered at twice their size and scaled down: hard stair-stepped edges turn into
-# flickering dither once a GIF squeezes them into 256 colors. The texture filter picture is not scaled, it
-# shows OpenRast's own pixels, because scaling would smooth away the very aliasing it is about.
+# The pictures are twice as large as the README shows them, so that they are sharp on screens with small pixels too, and
+# nothing is scaled here: these are OpenRast's own pixels. The animations are WebP files, which have all colors. A GIF only
+# has 256, and with a quarter of the pixels it is still larger. The texture filters and MSAA are about single pixels, so they
+# are PNG files and shown as large as they are.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 BIN=${BIN:-build/openrast}
 OUT=${OUT:-docs/media}
-ONLY=${ONLY:-turntables materials sky panorama filtering msaa shadows normalmaps cutouts viewer}
+ONLY=${ONLY:-neon hero shading materials pbr sky panorama room filtering msaa shadows normalmaps cutouts viewer}
 PANORAMA=${PANORAMA:-}
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
@@ -32,7 +33,7 @@ wanted() {
     [[ " $ONLY " == *" $1 "* ]]
 }
 
-for model in torus knot_100k knot_400k checker_plane bumpy_torus lattice_torus material_spheres; do
+for model in torus knot_100k knot_400k checker_plane bumpy_torus lattice_torus material_spheres room neon_knot; do
     [ -f "models/$model.obj" ] || python3 scripts/gen_test_models.py "models/$model.obj"
 done
 mkdir -p "$OUT"
@@ -40,115 +41,149 @@ mkdir -p "$OUT"
 FONT=$(fc-match -f '%{file}' 'Inter:semibold' 2>/dev/null || true)
 [ -f "$FONT" ] || FONT=$(fc-match -f '%{file}' 'sans:bold' 2>/dev/null || true)
 
-# label <text>: an ffmpeg filter that writes text into the top left corner
+# label <text> <size>: an ffmpeg filter that writes text into the top left corner
 label() {
-    printf "drawtext=fontfile='%s':text='%s':fontsize=16:fontcolor=white@0.9:x=14:y=12" "$FONT" "$1"
+    printf "drawtext=fontfile='%s':text='%s':fontsize=%d:fontcolor=white@0.9:shadowcolor=black@0.4:shadowx=1:shadowy=1:x=%d:y=%d" \
+        "$FONT" "$1" "$2" $(($2 * 7 / 8)) $(($2 * 3 / 4))
+}
+
+# wrote <file>: says so
+wrote() {
+    echo "wrote $OUT/$1 ($(du -k "$OUT/$1" | cut -f1) KiB)"
+}
+
+# frame <dir> <number> [openrast options]: renders one picture of an animation
+frame() {
+    local file
+    file=$(printf '%s/%s/%03d.ppm' "$WORK" "$1" "$2")
+    mkdir -p "$WORK/$1"
+    shift 2
+    "$BIN" "$@" -msaa 4 -ppm "$file" >/dev/null
+}
+
+# calc <awk expression>: prints it with 3 decimals. PI and rad() are there
+calc() {
+    awk "function rad(a) { return a * 3.14159265 / 180 } BEGIN { PI = 3.14159265; printf \"%.3f\", $1 }"
 }
 
 # turntable <dir> <model> <width> <height> <frames> <pitch> <nod> [openrast options]
-# One full turn around the model in <frames> frames, rendered at twice the size. The camera also nods
-# up and down by <nod> degrees around <pitch>, so that round models don't look like they stand still.
+# One full turn around the model in <frames> frames. The camera also nods up and down by <nod> degrees around <pitch>, so
+# that round models don't look like they stand still.
 turntable() {
-    local dir=$WORK/$1 model=$2 w=$3 h=$4 frames=$5 pitch=$6 nod=$7
+    local dir=$1 model=$2 w=$3 h=$4 frames=$5 pitch=$6 nod=$7
     shift 7
-    mkdir -p "$dir"
     for ((i = 0; i < frames; i++)); do
-        local angles
-        angles=$(awk -v i="$i" -v n="$frames" -v p="$pitch" -v a="$nod" \
-            'BEGIN { t = 6.28318531 * i / n; printf "-yaw %.3f -pitch %.3f", 34.4 + 360 * i / n, p + a * sin(t) }')
-        # shellcheck disable=SC2086
-        "$BIN" -model "models/$model.obj" -w $((2 * w)) -h $((2 * h)) $angles "$@" \
-            -ppm "$(printf '%s/%03d.ppm' "$dir" "$i")" >/dev/null
+        frame "$dir" "$i" -model "models/$model.obj" -w "$w" -h "$h" -yaw "$(calc "34.4 + 360 * $i / $frames")" \
+            -pitch "$(calc "$pitch + $nod * sin(2 * PI * $i / $frames)")" "$@"
     done
 }
 
-# gif <out> <fps> <width> <height> <dir>:<label> ...
-# Puts the frame sequences side by side, scaled to <width> × <height> each, with a thin line between them.
-gif() {
-    local out=$1 fps=$2 w=$3 h=$4
-    shift 4
-    local inputs=() graph="" stack="" n=$#
-    for ((k = 0; k < n; k++)); do
-        local spec=${1}
-        shift
-        inputs+=(-framerate "$fps" -i "$WORK/${spec%%:*}/%03d.ppm")
-        local pad=""
-        [ $((k + 1)) -lt "$n" ] && pad=",pad=$((w + 2)):$h:0:0:0x2a2a2a"
-        local text=""
-        [ -n "${spec#*:}" ] && [ "${spec#*:}" != "$spec" ] && text=",$(label "${spec#*:}")"
-        graph+="[$k:v]scale=$w:$h:flags=area$text$pad[p$k];"
+# animation <out> <fps> <dir>[:<label>] ...
+# Puts the frame sequences side by side, with a thin line between them.
+animation() {
+    local out=$1 fps=$2
+    shift 2
+    local inputs=() graph="" stack="" n=$# k=0
+    for spec in "$@"; do
+        local dir=${spec%%:*} filters=null
+        inputs+=(-framerate "$fps" -i "$WORK/$dir/%03d.ppm")
+        [[ $spec == *:* ]] && filters=$(label "${spec#*:}" 32)
+        [ $((k + 1)) -lt "$n" ] && filters+=",pad=iw+4:ih:0:0:0x2a2a2a"
+        graph+="[$k:v]$filters[p$k];"
         stack+="[p$k]"
+        k=$((k + 1))
     done
-    if [ "$n" -gt 1 ]; then graph+="${stack}hstack=inputs=$n[v];"; else graph+="[p0]null[v];"; fi
-    graph+="[v]split[a][b];[a]palettegen=max_colors=256:stats_mode=full[pal];[b][pal]paletteuse=dither=sierra2_4a"
-    ffmpeg -v error -y "${inputs[@]}" -filter_complex "$graph" -loop 0 "$OUT/$out"
-    echo "wrote $OUT/$out ($(du -k "$OUT/$out" | cut -f1) KiB)"
+    if [ "$n" -gt 1 ]; then graph+="${stack}hstack=inputs=$n"; else graph+="[p0]null"; fi
+    # every frame is a picture of its own. libwebp_anim only stores what changes, but leaves dots behind where it skips too much
+    ffmpeg -v error -y "${inputs[@]}" -filter_complex "$graph" -c:v libwebp -quality 80 -compression_level 6 -loop 0 "$OUT/$out"
+    for spec in "$@"; do rm -r "${WORK:?}/${spec%%:*}"; done
+    wrote "$out"
 }
 
-# sky_gif <out> <fps> <width> <height> <dir>
-# One frame sequence with the sky in it, scaled to <width> × <height>. Its colors change so much and so softly that every
-# frame gets a palette of its own.
-sky_gif() {
-    local out=$1 fps=$2 w=$3 h=$4 dir=$5
-    ffmpeg -v error -y -framerate "$fps" -i "$WORK/$dir/%03d.ppm" -filter_complex \
-        "scale=$w:$h:flags=area,split[a][b];[a]palettegen=max_colors=256:stats_mode=single[pal];[b][pal]paletteuse=new=1:dither=sierra2_4a" \
-        -loop 0 "$OUT/$out"
-    echo "wrote $OUT/$out ($(du -k "$OUT/$out" | cut -f1) KiB)"
-}
+if wanted neon; then
+    # half an hour after sunset. the camera swings to and fro, so that the last light stays behind the knot
+    echo "rendering the glowing knot ..."
+    frames=96
+    for ((i = 0; i < frames; i++)); do
+        frame neon "$i" -model models/neon_knot.obj -sun -8 -envturn 180 -shadows -floor -yaw "$(calc "34 * sin(2 * PI * $i / $frames)")" \
+            -pitch "$(calc "12 + 3 * cos(2 * PI * $i / $frames)")" -zoom 0.72 -w 1440 -h 720
+    done
+    animation neon.webp 20 neon
+fi
 
-if wanted turntables; then
-    echo "rendering the turntables ..."
-    turntable hero knot_400k 720 360 60 13 4 -sun 17 -roughness 0.15 -shadows -floor -zoom 0.88
-    sky_gif hero.gif 16 720 360 hero
+if wanted hero; then
+    echo "rendering the title ..."
+    turntable hero knot_400k 1440 720 96 13 4 -sun 17 -roughness 0.15 -shadows -floor -zoom 0.88
+    animation hero.webp 20 hero
+fi
 
+if wanted shading; then
+    echo "rendering the shading modes ..."
     for shade in flat smooth normals "pbr -roughness 0.2"; do
         # shellcheck disable=SC2086
-        turntable "${shade%% *}" torus 222 190 48 38 24 -shade $shade -zoom 0.9
+        turntable "${shade%% *}" torus 444 380 48 38 24 -shade $shade -zoom 0.9
     done
-    gif shading.gif 16 222 190 flat:flat smooth:smooth normals:normals pbr:pbr
+    animation shading.webp 16 flat:flat smooth:smooth normals:normals pbr:pbr
 fi
 
 if wanted materials; then
     # from far away and cut, spheres near the edge of a wide view would look like eggs
     echo "rendering the materials ..."
-    "$BIN" -model models/material_spheres.obj -shade pbr -yaw 0 -pitch 0 -zoom 1.3 -w 3840 -h 2560 -msaa 4 \
+    "$BIN" -model models/material_spheres.obj -shade pbr -yaw 0 -pitch 0 -zoom 1.3 -w 4648 -h 3098 -msaa 4 \
         -ppm "$WORK/materials.ppm" >/dev/null
-    ffmpeg -v error -y -i "$WORK/materials.ppm" -vf "crop=1520:808,scale=920:489:flags=area" -frames:v 1 "$OUT/materials.png"
-    echo "wrote $OUT/materials.png ($(du -k "$OUT/materials.png" | cut -f1) KiB)"
+    ffmpeg -v error -y -i "$WORK/materials.ppm" -vf "crop=1840:978" -frames:v 1 -c:v libwebp -quality 90 "$OUT/materials.webp"
+    wrote materials.webp
+fi
 
+if wanted pbr; then
     # glazed tiles and metal rivets: the same material looks like paint in smooth shading
-    turntable pbr_smooth bumpy_torus 440 300 60 34 10 -shade smooth -zoom 1.15
-    turntable pbr_pbr bumpy_torus 440 300 60 34 10 -shade pbr -zoom 1.15
-    gif pbr.gif 15 440 300 "pbr_smooth:-shade smooth" "pbr_pbr:-shade pbr"
+    echo "rendering smooth and pbr shading ..."
+    turntable pbr_smooth bumpy_torus 880 600 60 34 10 -shade smooth -zoom 1.15
+    turntable pbr_pbr bumpy_torus 880 600 60 34 10 -shade pbr -zoom 1.15
+    animation pbr.webp 15 "pbr_smooth:-shade smooth" "pbr_pbr:-shade pbr"
 fi
 
 if wanted sky; then
     # the sun goes down to 4 degrees below the horizon and comes up again, slower the lower it is
     echo "rendering the sky ..."
-    mkdir -p "$WORK/sky"
-    frames=64
+    frames=96
     for ((i = 0; i < frames; i++)); do
-        sun=$(awk -v i="$i" -v n="$frames" \
-            'BEGIN { up = (1 + cos(6.28318531 * i / n)) / 2; printf "%.3f", -4 + 44 * up ^ 1.6 }')
-        "$BIN" -model models/lattice_torus.obj -sun "$sun" -shadows -floor -yaw 143 -pitch 9 -zoom 1.1 -w 1040 -h 600 \
-            -ppm "$(printf '%s/sky/%03d.ppm' "$WORK" "$i")" >/dev/null
+        frame sky "$i" -model models/lattice_torus.obj -sun "$(calc "-4 + 44 * ((1 + cos(2 * PI * $i / $frames)) / 2) ^ 1.6")" \
+            -shadows -floor -yaw 143 -pitch 9 -zoom 1.1 -w 1440 -h 800
     done
-    sky_gif sky.gif 13 520 300 sky
+    animation sky.webp 20 sky
 fi
 
 if wanted panorama; then
     if [ -f "$PANORAMA" ]; then
         echo "rendering the panorama ..."
-        "$BIN" -model models/material_spheres.obj -env "$PANORAMA" -shadows -floor -yaw 60 -pitch 10 -zoom 0.9 -msaa 4 \
-            -w 918 -h 620 -ppm "$WORK/panorama1.ppm" >/dev/null
-        "$BIN" -model models/lattice_torus.obj -env "$PANORAMA" -shadows -floor -yaw 80 -pitch 14 -zoom 1.05 -msaa 4 \
-            -w 918 -h 620 -ppm "$WORK/panorama2.ppm" >/dev/null
-        ffmpeg -v error -y -i "$WORK/panorama1.ppm" -i "$WORK/panorama2.ppm" -filter_complex \
-            "[0:v]pad=922:620:0:0:0x2a2a2a[a];[a][1:v]hstack=inputs=2" -frames:v 1 -q:v 3 "$OUT/panorama.jpg"
-        echo "wrote $OUT/panorama.jpg ($(du -k "$OUT/panorama.jpg" | cut -f1) KiB)"
+        frame panorama 0 -model models/material_spheres.obj -env "$PANORAMA" -shadows -floor -yaw 60 -pitch 10 -zoom 0.9 -w 918 -h 620
+        frame panorama 1 -model models/lattice_torus.obj -env "$PANORAMA" -shadows -floor -yaw 80 -pitch 14 -zoom 1.05 -w 918 -h 620
+        ffmpeg -v error -y -i "$WORK/panorama/000.ppm" -i "$WORK/panorama/001.ppm" -filter_complex \
+            "[0:v]pad=922:620:0:0:0x2a2a2a[a];[a][1:v]hstack=inputs=2" -frames:v 1 -c:v libwebp -quality 90 "$OUT/panorama.webp"
+        wrote panorama.webp
     else
-        echo "skipping panorama.jpg: PANORAMA isn't set to an .hdr file"
+        echo "skipping panorama.webp: PANORAMA isn't set to an .hdr file"
     fi
+fi
+
+if wanted room; then
+    # a day in a room with a hole in its roof: the sun wanders over the floor and the walls. then the sky turns on through the
+    # night, so that the last picture is like the first one
+    echo "rendering the room ..."
+    day=84 night=12
+    for ((i = 0; i < day + night; i++)); do
+        if [ $i -lt $day ]; then
+            sun=$(calc "-6 + 62 * sin(PI * $i / $day) ^ 1.1") turn=$(calc "-86 + 177 * $i / $day")
+        else
+            sun=-6 turn=$(calc "91 + 183 * ($i - $day) / $night")
+        fi
+        for light in off on; do
+            frame "room_$light" "$i" -model models/room.obj -sun "$sun" -envturn "$turn" -shadows -softshadows $light -background off \
+                -yaw 0 -pitch 3 -zoom 0.565 -exposure 2.5 -w 880 -h 660
+        done
+    done
+    animation room.webp 16 "room_off:-softshadows off" "room_on:-softshadows on"
 fi
 
 if wanted filtering; then
@@ -163,11 +198,11 @@ if wanted filtering; then
         inputs+=(-i "$WORK/$filter.ppm")
         pad=""
         [ "$filter" != anisotropic ] && pad=",pad=298:200:0:0:0x2a2a2a"
-        graph+="[$k:v]crop=296:200:0:82,$(label "$filter")$pad[p$k];"
+        graph+="[$k:v]crop=296:200:0:82,$(label "$filter" 16)$pad[p$k];"
         k=$((k + 1))
     done
     ffmpeg -v error -y "${inputs[@]}" -filter_complex "${graph}[p0][p1][p2][p3]hstack=inputs=4" -frames:v 1 "$OUT/filtering.png"
-    echo "wrote $OUT/filtering.png ($(du -k "$OUT/filtering.png" | cut -f1) KiB)"
+    wrote filtering.png
 fi
 
 if wanted msaa; then
@@ -179,31 +214,31 @@ if wanted msaa; then
     done
     crop="crop=110:80:205:70,scale=330:240:flags=neighbor"
     ffmpeg -v error -y -i "$WORK/msaa1.ppm" -i "$WORK/msaa4.ppm" -filter_complex \
-        "[0:v]$crop,$(label 'msaa off'),pad=332:240:0:0:0x2a2a2a[a];[1:v]$crop,$(label '-msaa 4')[b];[a][b]hstack=inputs=2" \
+        "[0:v]$crop,$(label 'msaa off' 16),pad=332:240:0:0:0x2a2a2a[a];[1:v]$crop,$(label '-msaa 4' 16)[b];[a][b]hstack=inputs=2" \
         -frames:v 1 "$OUT/msaa.png"
-    echo "wrote $OUT/msaa.png ($(du -k "$OUT/msaa.png" | cut -f1) KiB)"
+    wrote msaa.png
 fi
 
 if wanted shadows; then
     # the sun stays put while the camera circles, so the shadow turns with the floor
     echo "rendering the shadows ..."
-    turntable shadows knot_100k 520 330 60 24 8 -lights sun -shadows -floor -zoom 1.1
-    gif shadows.gif 20 520 330 shadows:
+    turntable shadows knot_100k 1040 660 60 24 8 -lights sun -shadows -floor -zoom 1.1
+    animation shadows.webp 20 shadows
 fi
 
 if wanted normalmaps; then
     # the same torus without and with its normal maps, the sun stays put while the camera circles
     echo "rendering the normal maps ..."
-    turntable flat_bumps bumpy_torus 360 248 48 30 10 -lights sun -normalmaps off -zoom 0.85
-    turntable bumps bumpy_torus 360 248 48 30 10 -lights sun -normalmaps on -zoom 0.85
-    gif normalmaps.gif 16 360 248 "flat_bumps:-normalmaps off" "bumps:-normalmaps on"
+    turntable flat_bumps bumpy_torus 720 496 48 30 10 -lights sun -normalmaps off -zoom 0.85
+    turntable bumps bumpy_torus 720 496 48 30 10 -lights sun -normalmaps on -zoom 0.85
+    animation normalmaps.webp 16 "flat_bumps:-normalmaps off" "bumps:-normalmaps on"
 fi
 
 if wanted cutouts; then
     # the holes of the perforated torus show its inside and the floor, and let the sun through onto the floor
     echo "rendering the cutouts ..."
-    turntable cutouts lattice_torus 520 330 60 24 8 -lights sun -shadows -floor -zoom 1.1
-    gif cutouts.gif 20 520 330 cutouts:
+    turntable cutouts lattice_torus 1040 660 60 24 8 -lights sun -shadows -floor -zoom 1.1
+    animation cutouts.webp 20 cutouts
 fi
 
 # The viewer animation records the real GTK window, with its frame and the live stats in the title, on a
