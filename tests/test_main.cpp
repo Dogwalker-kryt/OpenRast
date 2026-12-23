@@ -108,6 +108,98 @@ static void fill_flat(sample_planes_t &planes, const float *x, const float *y, s
 }
 
 /**
+ * @brief a tile whose pixels are the only memory around: every row has a page of its own, behind or in front of one nobody may
+ *        touch, and the tile lies at the end of its pages or at their start
+ */
+struct guarded_tile_t {
+    static constexpr size_t PAGE_PIXELS = 1024; // 4 bytes each
+    static constexpr int32_t HEIGHT = 11;
+
+    int samples;
+    char *memory;
+
+    explicit guarded_tile_t(const int s) : samples(s) {
+        void *all = mmap(nullptr, bytes(), PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        CHECK(all != MAP_FAILED, "guarded tile: no memory");
+        memory = static_cast<char *>(all);
+        for (size_t row = 0; row < rows(); ++row) CHECK(mprotect(row_at(row), PAGE_PIXELS * 4, PROT_READ | PROT_WRITE) == 0, "guarded tile: no memory");
+    }
+    ~guarded_tile_t() { munmap(memory, bytes()); }
+    guarded_tile_t(const guarded_tile_t &) = delete;
+    guarded_tile_t &operator=(const guarded_tile_t &) = delete;
+
+    // all rows of all color planes, then those of the depth planes
+    size_t rows() const { return static_cast<size_t>(samples) * HEIGHT * 2; }
+    size_t bytes() const { return (rows() * 2 + 1) * PAGE_PIXELS * 4; }
+    char *row_at(const size_t row) const { return memory + (row * 2 + 1) * PAGE_PIXELS * 4; }
+    openrast::simd::sample_target_t target() const {
+        return {reinterpret_cast<uint32_t *>(row_at(0)), reinterpret_cast<float *>(row_at(rows() / 2)), PAGE_PIXELS * 2, PAGE_PIXELS * 2 * HEIGHT};
+    }
+};
+
+/**
+ * @brief triangles in tiles of every width, drawn with stores that write 8 pixels at once and with those that only touch what the
+ *        triangle covers: both have to give the same, and nothing outside of the tile may be touched, it belongs to other threads
+ */
+template <int S, typename Shader>
+static void test_tiles_of_every_width(const char *name, const uint32_t seed) {
+    constexpr int32_t H = guarded_tile_t::HEIGHT, PAGE = guarded_tile_t::PAGE_PIXELS;
+    const guarded_tile_t careful(S), whole(S);
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> depth(-1.0f, 1.0f);
+    int drawn = 0, different = 0;
+    for (int32_t width = 1; width <= 40; ++width) {
+        for (const bool at_the_end : {false, true}) {
+            const int32_t left = at_the_end ? PAGE - width : 0;
+            const pixel_rect_t tile = {left, 0, left + width - 1, H - 1};
+            // every pixel has something of its own before, so it shows when one of them changes
+            for (size_t row = 0; row < careful.rows(); ++row) {
+                for (int32_t x = 0; x < PAGE; ++x) {
+                    const uint32_t color = rng();
+                    const float z = depth(rng);
+                    std::memcpy(careful.row_at(row) + x * 4, row < careful.rows() / 2 ? static_cast<const void *>(&color) : &z, 4);
+                }
+                std::memcpy(whole.row_at(row), careful.row_at(row), PAGE * 4);
+            }
+            for (int i = 0; i < 40; ++i) {
+                // most of them stick out of the tile, every second one is small
+                const float size = i % 2 == 0 ? 6.0f : 60.0f;
+                std::uniform_real_distribution<float> around(-size, size), over(-2.0f, 2.0f + static_cast<float>(width)), down(0.0f, H);
+                const float middle_x = static_cast<float>(left) + over(rng), middle_y = down(rng);
+                raster_triangle_t<0> tri{};
+                for (int k = 0; k < 3; ++k) {
+                    tri.x[k] = openrast::simd::snap_to_subpixel(middle_x + around(rng));
+                    tri.y[k] = openrast::simd::snap_to_subpixel(middle_y + around(rng));
+                    tri.z[k] = depth(rng);
+                    tri.inv_w[k] = 1.0f;
+                }
+                const double area = openrast::simd::triangle_area_exact(tri.x[0], tri.y[0], tri.x[1], tri.y[1], tri.x[2], tri.y[2]);
+                pixel_rect_t bounds;
+                if (area == 0.0 || !openrast::simd::triangle_pixel_bounds(tri.x[0], tri.y[0], tri.x[1], tri.y[1], tri.x[2], tri.y[2], tile, &bounds,
+                                                                          S > 1 ? openrast::simd::MSAA_REACH : 0.0f)) {
+                    continue;
+                }
+                const Shader shader{_mm256_set1_epi32(static_cast<int>(rng()))};
+                openrast::simd::fill_triangle_shaded<S>(careful.target(), tri, static_cast<float>(area), bounds, shader);
+                openrast::simd::fill_triangle_shaded<S>(whole.target(), tri, static_cast<float>(area), bounds, tile, shader);
+                ++drawn;
+            }
+            for (size_t row = 0; row < careful.rows(); ++row) different += std::memcmp(careful.row_at(row), whole.row_at(row), PAGE * 4) != 0;
+        }
+    }
+    CHECK(drawn > 1500, "%s in tiles of every width: only %d triangles", name, drawn);
+    CHECK(different == 0, "%s in tiles of every width: %d rows of pixels are different", name, different);
+}
+
+/**
+ * @brief a shader for depth maps
+ */
+struct depth_probe_t {
+    static constexpr bool DEPTH_ONLY = true;
+    __m256i unused;
+};
+
+/**
  * @brief rasterizes a jittered grid of triangles that covers more than the whole framebuffer,
  *        one triangle at a time, and checks that every pixel (or msaa sample) got hit by exactly one triangle
  * @param snap rounds every vertex to a multiple of snap pixels (0 = no rounding), with 0.5 lots of
@@ -1207,6 +1299,9 @@ void run_raster_tests() {
     test_watertight_fan("small fan around a sample", 20.5f - 0.125f, 19.5f - 0.375f, 30.0f, 4);
     test_watertight_fan("huge fan around a pixel center", 20.5f, 19.5f, 1000.0f, 4);
     test_watertight_fan("huge fan around a sample", 20.5f + 0.375f, 19.5f - 0.125f, 1000.0f, 4);
+    test_tiles_of_every_width<1, flat_shader_t>("triangles", 1001);
+    test_tiles_of_every_width<1, depth_probe_t>("depth maps", 1002);
+    test_tiles_of_every_width<openrast::simd::MSAA_SAMPLES, flat_shader_t>("triangles with msaa", 1003);
     test_msaa_shading_point();
     test_cutout_samples();
     test_msaa_resolve();

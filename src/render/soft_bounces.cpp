@@ -646,7 +646,8 @@ void send_rays(soft_shadows_t *soft, const size_t first_place, const size_t last
                     // and what it gives back besides comes from the closest of its places
                     const auto closest = [](const __m256 v) { return _mm256_cvtps_epi32(v); };
                     const __m256i place = _mm256_add_epi32(_mm256_mullo_epi32(closest(soft_spread_at(lookup.spread[1], z)), _mm256_set1_epi32(static_cast<int>(GROUND_SIZE))), closest(soft_spread_at(lookup.spread[0], x)));
-                    _mm256_maskstore_epi32(reinterpret_cast<int *>(hits + r), _mm256_castps_si256(there), _mm256_add_epi32(place, _mm256_set1_epi32(static_cast<int>(sides + OTHER_HITS))));
+                    const __m256i ground_place = _mm256_add_epi32(place, _mm256_set1_epi32(static_cast<int>(sides + OTHER_HITS)));
+                    _mm256_storeu_si256(reinterpret_cast<__m256i *>(hits + r), _mm256_blendv_epi8(hit, ground_place, _mm256_castps_si256(there)));
                 }
                 __m256 cosines[SOFT_NORMALS];
                 ray_cosines(directions + r, from.normal, along, cosines);

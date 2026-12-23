@@ -254,12 +254,12 @@ void draw_opaque(const mesh_t &mesh, const uint32_t *indexes, const mat4f_t &to_
             raster_triangle_t<0> tri;
             for (int k = 0; k < 3; ++k) set_raster_vertex(tri, k, {corners[k][0][lane], corners[k][1][lane], corners[k][2][lane], 1.0f});
             const double exact = openrast::simd::triangle_area_exact(tri.x[0], tri.y[0], tri.x[1], tri.y[1], tri.x[2], tri.y[2]);
+            constexpr pixel_rect_t MAP = {0, 0, SOFT_MAP_SIZE - 1, SOFT_MAP_SIZE - 1};
             pixel_rect_t bounds;
-            if (!(std::fabs(exact) > 0.0) || !openrast::simd::triangle_pixel_bounds(tri.x[0], tri.y[0], tri.x[1], tri.y[1], tri.x[2], tri.y[2],
-                                                                                    {0, 0, SOFT_MAP_SIZE - 1, SOFT_MAP_SIZE - 1}, &bounds, 0.0f)) {
+            if (!(std::fabs(exact) > 0.0) || !openrast::simd::triangle_pixel_bounds(tri.x[0], tri.y[0], tri.x[1], tri.y[1], tri.x[2], tri.y[2], MAP, &bounds, 0.0f)) {
                 continue;
             }
-            openrast::simd::fill_triangle_shaded<1>({nullptr, depth, SOFT_MAP_SIZE, 0}, tri, static_cast<float>(exact), bounds, depth_only_shader_t{});
+            openrast::simd::fill_triangle_shaded<1>({nullptr, depth, SOFT_MAP_SIZE, 0}, tri, static_cast<float>(exact), bounds, MAP, depth_only_shader_t{});
         }
     }
 }

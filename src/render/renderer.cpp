@@ -247,31 +247,42 @@ template <int Samples>
 void fill_background(const background_frame_t &frame, const openrast::simd::sample_target_t &target, openrast::FB2 *fb, const pixel_rect_t &rect) {
     const __m256 infinity = _mm256_set1_ps(INFINITY);
     const __m256i lane = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    const auto write = [](uint32_t *to, const __m256i color) { _mm256_storeu_si256(reinterpret_cast<__m256i *>(to), color); };
     for (int32_t y = rect.min_y; y <= rect.max_y; ++y) {
         const size_t row = static_cast<size_t>(y) * target.stride;
         for (int32_t x = rect.min_x; x <= rect.max_x; x += 8) {
             const __m256i inside = _mm256_cmpgt_epi32(_mm256_set1_epi32(rect.max_x - x + 1), lane);
+            const bool whole = x + 7 <= rect.max_x;
             const size_t i = row + static_cast<size_t>(x);
             __m256i open[Samples];
             __m256i any = _mm256_setzero_si256();
             for (int s = 0; s < Samples; ++s) {
-                const __m256 depth = _mm256_maskload_ps(target.depth + static_cast<size_t>(s) * target.plane + i, inside);
+                const __m256 depth = openrast::simd::load_lanes(target.depth + static_cast<size_t>(s) * target.plane + i, inside, whole);
                 open[s] = _mm256_and_si256(_mm256_castps_si256(_mm256_cmp_ps(depth, infinity, _CMP_EQ_OQ)), inside);
                 any = _mm256_or_si256(any, open[s]);
             }
             if (_mm256_testz_si256(any, any)) continue;
 
             __m256i color = pbr_background(frame, x, y);
+            __m256i all = open[0];
+            for (int s = 1; s < Samples; ++s) all = _mm256_and_si256(all, open[s]);
+            if (openrast::simd::all_lanes(all)) {
+                // as nearly everywhere. what was there before doesn't get loaded: another core has it, and the store would have to
+                // ask for it once more
+                for (int s = 0; s < (Samples > 1 ? Samples : 0); ++s) write(target.color + static_cast<size_t>(s) * target.plane + i, color);
+                write(fb->buffer + i, color);
+                continue;
+            }
             if constexpr (Samples > 1) {
                 __m256i samples[Samples];
                 for (int s = 0; s < Samples; ++s) {
-                    int *plane = reinterpret_cast<int *>(target.color + static_cast<size_t>(s) * target.plane + i);
-                    samples[s] = _mm256_blendv_epi8(_mm256_maskload_epi32(plane, inside), color, open[s]);
-                    _mm256_maskstore_epi32(plane, open[s], color);
+                    uint32_t *plane = target.color + static_cast<size_t>(s) * target.plane + i;
+                    samples[s] = _mm256_blendv_epi8(openrast::simd::load_lanes(plane, inside, whole), color, open[s]);
+                    openrast::simd::store_lanes(plane, open[s], color, whole);
                 }
                 color = average_samples(samples[0], samples[1], samples[2], samples[3]);
             }
-            _mm256_maskstore_epi32(reinterpret_cast<int *>(fb->buffer + i), any, color);
+            openrast::simd::store_lanes(fb->buffer + i, any, color, whole);
         }
     }
 }

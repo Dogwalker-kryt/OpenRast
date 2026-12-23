@@ -320,8 +320,15 @@ vertex: no gaps, no pixel drawn twice. That is what "watertight" means in the RE
 checks it on jittered grids and fans around shared vertices.
 
 **Depth first.** Rows are walked in blocks of 8 × 8 pixels. For each row of 8 the coverage mask comes from the three
-edge values; then z is interpolated (NDC z is linear in screen space) and compared with the depth buffer, using masked
-loads and stores so pixels outside the triangle are never touched. Only pixels that pass the depth test are shaded.
+edge values; then z is interpolated (NDC z is linear in screen space) and compared with the depth buffer. Only pixels
+that pass the depth test are shaded.
+
+**Writing 8 pixels.** Few triangles cover all 8 pixels of a row, the others must stay as they are. AVX2 has stores with
+a mask for that, but AMD's CPUs take 12 cycles for one (Zen 3 and Zen 4), Intel's a single one. So `store_lanes()` in
+`src/rasterizer/simd/stores.hpp` loads the 8 pixels, exchanges those that passed and writes all of them. That only works
+when no other thread uses the pixels next to the triangle, so `fill_triangle_shaded()` gets told which ones belong to
+this thread: the tile, or the whole picture. Where the last block of a row would reach out of it, all blocks of the
+triangle start further left. Only tiles less than 8 pixels wide, at the right edge of a picture, still need the masks.
 
 **Cutouts.** A shader that declares `CUTOUT` can leave out pixels after the depth test: for a triangle whose texture
 is a cutout, `fill_triangle_shaded()` runs its own copy of the pixel loop (`fill_triangle_core()` with `Cut`), which

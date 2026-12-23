@@ -9,6 +9,7 @@
 #include <cmath>
 #include <utility>
 
+#include "../rasterizer/simd/stores.hpp"
 #include "lanes.hpp"
 #include "pbr.hpp"
 #include "thread_pool.hpp"
@@ -172,10 +173,10 @@ std::pair<int32_t, int32_t> gather_row(color_t *pixels, const uint32_t width, co
         while (x + 32 <= width && !any_too_bright(_mm256_and_si256(_mm256_and_si256(load(x), load(x + 8)), _mm256_and_si256(load(x + 16), load(x + 24))))) x += 32;
         if (x >= width) break;
         const __m256i inside = first_lanes(width - x);
-        int *at = reinterpret_cast<int *>(pixels + x);
-        const __m256i eight = _mm256_blendv_epi8(_mm256_set1_epi32(-1), _mm256_maskload_epi32(at, inside), inside);
+        const bool whole = x + 8 <= width;
+        const __m256i eight = _mm256_blendv_epi8(_mm256_set1_epi32(-1), simd::load_lanes(pixels + x, inside, whole), inside);
         if (!any_too_bright(eight)) continue;
-        _mm256_maskstore_epi32(at, inside, _mm256_or_si256(eight, opaque));
+        simd::store_lanes(pixels + x, inside, _mm256_or_si256(eight, opaque), whole);
 
         const rgb8_t light = too_bright(eight);
         const auto add = [&](const int channel, const __m256 v) {
@@ -315,11 +316,11 @@ void shine_on_rows(color_t *pixels, const uint32_t width, const int32_t count, c
             const rgb8_t light = {glow(0), glow(1), glow(2)};
             const uint32_t x = static_cast<uint32_t>(eight) * 8;
             const __m256i inside = first_lanes(width - x);
-            int *at = reinterpret_cast<int *>(pixels + x);
-            const rgb8_t shown = colors_of(_mm256_maskload_epi32(at, inside));
+            const bool whole = x + 8 <= width;
+            const rgb8_t shown = colors_of(simd::load_lanes(pixels + x, inside, whole));
             if (!can_be_seen(shown, light)) continue;
             const rgb8_t shining = brighten(to_linear(shown), light);
-            _mm256_maskstore_epi32(at, inside, pack_rgb(linear_to_srgb(shining.r), linear_to_srgb(shining.g), linear_to_srgb(shining.b)));
+            simd::store_lanes(pixels + x, inside, pack_rgb(linear_to_srgb(shining.r), linear_to_srgb(shining.g), linear_to_srgb(shining.b)), whole);
         }
     }
 }

@@ -841,9 +841,9 @@ __always_inline void shade_and_fill(const frame_t &frame, const Policy &policy, 
 
     // the exact area is a multiple of 1/256, rounding it to float keeps it away from 0
     if (frame.samples == 1) {
-        openrast::simd::fill_triangle_shaded<1>(frame.target, tri, static_cast<float>(area), bounds, policy.shader(frame, triangle, facing));
+        openrast::simd::fill_triangle_shaded<1>(frame.target, tri, static_cast<float>(area), bounds, rect, policy.shader(frame, triangle, facing));
     } else {
-        openrast::simd::fill_triangle_shaded<openrast::simd::MSAA_SAMPLES>(frame.target, tri, static_cast<float>(area), bounds,
+        openrast::simd::fill_triangle_shaded<openrast::simd::MSAA_SAMPLES>(frame.target, tri, static_cast<float>(area), bounds, rect,
                                                                            policy.shader(frame, triangle, facing));
     }
 }
