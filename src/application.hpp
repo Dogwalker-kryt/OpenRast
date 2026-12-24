@@ -478,6 +478,27 @@ inline void draw_triangles(openrast::FB2 *fb) {
 }
 
 /**
+ * @brief hands settings the shadow map, and draws it again when the light isn't where it was: one that follows the camera moves
+ *        with every frame, but the sun stays, and so does the model
+ * @param settings the lights are there already
+ */
+inline void update_shadow_map(application_t *state, render_settings_t *settings) {
+    settings->shadows = nullptr;
+    if (!state->shadows) return;
+    shadow_map_t &map = state->shadow_map;
+    const bool drawn = map.light >= 0 && !map.empty;
+    const mat4f_t before = map.world_to_texel, &now = map.world_to_texel; // the size of the map is in there too
+    // the model fits into a sphere with radius 1 around the origin, everything that casts shadows
+    if (!shadow_map_aim(&map, settings->lighting, 0, state->camera, {0.0f, 0.0f, 0.0f}, 1.0f, shadow_map_size(state))) return;
+    if (drawn && std::equal(&before.m[0][0], &before.m[0][0] + 16, &now.m[0][0])) {
+        map.empty = false; // it still shows the model
+    } else {
+        state->renderer->render_shadow_map(&map, &state->mesh, &state->model_matrix);
+    }
+    settings->shadows = &map;
+}
+
+/**
  * @brief hands settings the soft shadows, and brings them up to date. until that is done the old ones stay
  * @param settings everything else is there already, the shadow map too
  */
@@ -530,13 +551,7 @@ inline void rasterize_frame(application_t *state) {
         if (current_lights(state) != LIGHTING_NONE) settings.environment_brightness = ENVIRONMENT_BESIDE_LIGHTS;
         settings.lighting = frame_lights(state, settings.environment_brightness);
         settings.glow = glow_visible(state) ? state->glow : 0.0f;
-        settings.shadows = nullptr;
-        // the model fits into a sphere with radius 1 around the origin, everything that casts shadows. aimed every
-        // frame, the light may follow the camera
-        if (state->shadows && shadow_map_aim(&state->shadow_map, settings.lighting, 0, state->camera, {0.0f, 0.0f, 0.0f}, 1.0f, shadow_map_size(state))) {
-            state->renderer->render_shadow_map(&state->shadow_map, &state->mesh, &state->model_matrix);
-            settings.shadows = &state->shadow_map;
-        }
+        update_shadow_map(state, &settings);
         update_soft_shadows(state, &settings);
 
         // the renderer clears its tiles itself, every thread its own

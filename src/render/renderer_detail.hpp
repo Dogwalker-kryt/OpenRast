@@ -1461,7 +1461,6 @@ void draw_tile(const frame_t &frame, const Policy &policy, const std::vector<bin
     }
 }
 
-
 /**
  * @brief what a renderer_t keeps between calls: its threads and the buffers it reuses
  */

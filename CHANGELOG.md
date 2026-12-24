@@ -102,6 +102,9 @@ Each version's section is also the text of its GitHub release.
 - Textures are looked up with less work where 8 pixels next to each other need the same mip level and none of them is at an
   edge of the texture, which is the case nearly everywhere: frames with textures, normal maps or cutouts take 8 to 20 %
   less time on an Emerald Rapids Xeon, with the same pictures to the bit
+- The program only draws the shadow map again when the light has moved. The sun of the sky stays where it is while the camera
+  goes around the model, so its shadows don't cost anything but looking them up. For the torus full of holes that was a third
+  of every frame
 - With several threads each one keeps drawing the same part of the picture from frame to frame, as long as the parts take
   equally long, so most of the memory it writes to is still in its cache. Before, a tile went to whichever thread was free,
   and the threads spent much of their time waiting for memory out of each other's caches. On 4 cores of an Emerald Rapids
