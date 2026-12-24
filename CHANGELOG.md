@@ -102,6 +102,12 @@ Each version's section is also the text of its GitHub release.
 - Textures are looked up with less work where 8 pixels next to each other need the same mip level and none of them is at an
   edge of the texture, which is the case nearly everywhere: frames with textures, normal maps or cutouts take 8 to 20 %
   less time on an Emerald Rapids Xeon, with the same pictures to the bit
+- With several threads each one keeps drawing the same part of the picture from frame to frame, as long as the parts take
+  equally long, so most of the memory it writes to is still in its cache. Before, a tile went to whichever thread was free,
+  and the threads spent much of their time waiting for memory out of each other's caches. On 4 cores of an Emerald Rapids
+  Xeon a frame of the torus takes 0.53 instead of 1.19 ms, the 100k triangle knot 2.1 instead of 3.1 ms, models with
+  physically based shading 20 to 35 % less time. On an older Xeon with half as much cache per core, frames take 10 to 37 %
+  less. The pictures stay the same to the bit
 - With physically based shading every pixel gets its color only once, however many surfaces lie behind each other there:
   where that is the case OpenRast first finds out which triangle can be seen at every pixel, and then shades only those. A
   frame inside of the Sponza building of the glTF sample models takes 22 instead of 50 ms on 4 cores of an Emerald Rapids

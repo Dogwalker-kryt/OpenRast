@@ -75,6 +75,7 @@ set(OPENRAST_CORE_SOURCES
     src/render/renderer_textured_shadows.cpp
     src/render/renderer_pbr.cpp
     src/render/visible_first.cpp
+    src/render/tile_shares.cpp
     src/render/pbr.cpp
     src/render/glow.cpp
     src/render/shadow_map.cpp
@@ -168,6 +169,7 @@ if(OPENRAST_BUILD_TESTS)
         tests/test_materials.cpp
         tests/test_thread_pool.cpp
         tests/test_visible_first.cpp
+        tests/test_tile_shares.cpp
     )
     target_compile_options(openrast_tests PRIVATE ${OPENRAST_COMPILE_OPTIONS})
     target_link_libraries(openrast_tests PRIVATE openrast::core)
@@ -201,6 +203,7 @@ if(OPENRAST_INSTALL)
             PATTERN "log.h" EXCLUDE
             PATTERN "renderer_detail.hpp" EXCLUDE
             PATTERN "soft_shadows_detail.hpp" EXCLUDE
+            PATTERN "tile_shares.hpp" EXCLUDE
             PATTERN "visible_first.hpp" EXCLUDE
             PATTERN "c_numbers.hpp" EXCLUDE
     )

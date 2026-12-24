@@ -20,7 +20,7 @@ library and builds the example against it, and checks that OpenRast draws the sa
 
 ## Drawing
 
-`test_main.cpp`, `test_culling.cpp`, `test_visible_first.cpp`, `test_thread_pool.cpp`
+`test_main.cpp`, `test_culling.cpp`, `test_visible_first.cpp`, `test_thread_pool.cpp`, `test_tile_shares.cpp`
 
 - Randomly jittered triangle grids and fans around a shared vertex cover every pixel exactly once, on both the float and
   the double path, and every MSAA sample too.
@@ -33,6 +33,10 @@ library and builds the example against it, and checks that OpenRast draws the sa
 - With MSAA a pixel whose center is covered gets exactly the color it gets without. One with only its outer samples covered
   never takes its color from outside the triangle, and the same one when some of them are hidden. The resolve mixes exactly
   k / 4 of a color, and a mesh drawn in two calls gives the same image as drawn in one.
+- One renderer with several threads draws a long row of frames, with one or more meshes, with and without a clear, MSAA and
+  shadow maps, in pictures of different sizes. Each looks to the bit as if a new renderer with one thread had drawn it.
+- Every tile is drawn once and by the thread that has it, no share of the tiles could be fairer by a tile, and as long as all
+  tiles take the same time as before no tile changes its thread.
 - Finding out first what can be seen and then drawing only that gives the same colors and depths to the bit as a call for every
   single triangle, one after the other: for triangles all over the place, many of them exactly as far away as others, with
   holes, normal maps, shadows and MSAA, from outside, inside and in tiles of every shape. No pixel is nearer than the nearest

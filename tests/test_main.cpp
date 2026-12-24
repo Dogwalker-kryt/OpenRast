@@ -1480,6 +1480,7 @@ constexpr test_group_t GROUPS[] = {
     {"raster", run_raster_tests},
     {"render", run_render_tests},
     {"visible_first", run_visible_first_tests},
+    {"tile_shares", run_tile_share_tests},
     {"image", run_image_tests},
     {"texture", run_texture_tests},
     {"samplers", run_sampler_tests},

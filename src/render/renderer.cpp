@@ -317,7 +317,7 @@ void renderer_t::render_shadow_map(shadow_map_t *map, const mesh_t *mesh, const 
     map->empty = false;
 
     if (mesh->triangle_count() == 0) {
-        if (clear) state_->pool.parallel_for(grid.count(), [&](const size_t tile, unsigned) { clear_rect(frame, grid.tile_rect(tile), 0); });
+        if (clear) state_->clear(frame, grid, 0);
         return;
     }
 
@@ -443,9 +443,7 @@ void renderer_t::render_mesh(openrast::FB2 *fb, openrast::DB *db, const mesh_t *
     }
 
     if (triangle_count == 0) {
-        if (tiled && clear_color) {
-            pool.parallel_for(grid.count(), [&](const size_t tile, unsigned) { clear_rect(frame, grid.tile_rect(tile), *clear_color); });
-        }
+        if (tiled && clear_color) state_->clear(frame, grid, *clear_color);
         return;
     }
 

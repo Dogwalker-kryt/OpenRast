@@ -81,3 +81,4 @@ void run_sky_tests();
 void run_material_tests();
 void run_thread_pool_tests();
 void run_visible_first_tests();
+void run_tile_share_tests();

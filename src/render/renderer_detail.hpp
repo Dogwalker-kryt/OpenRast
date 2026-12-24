@@ -13,6 +13,7 @@
 #include "shading.hpp"
 #include "../rasterizer/simd/triangle_shaded_avx2.hpp"
 #include "thread_pool.hpp"
+#include "tile_shares.hpp"
 #include "visible_first.hpp"
 #include <algorithm>
 #include <atomic>
@@ -1040,11 +1041,6 @@ constexpr size_t VERTEX_BLOCK = 4096;
 // at most this many triangles in all tiles together get drawn on the calling thread, see render_mesh()
 constexpr size_t INLINE_TILE_ENTRIES = 64;
 
-struct tile_work_t {
-    uint32_t entries;
-    uint32_t tile;
-};
-
 struct clipped_triangle_t {
     vec4f_t screen[3];
     float var[3][MAX_VARYINGS];
@@ -1107,11 +1103,14 @@ struct tile_grid_t {
 
     size_t count() const { return static_cast<size_t>(tiles_x) * static_cast<size_t>(tiles_y); }
 
-    pixel_rect_t tile_rect(const size_t tile) const {
+    /**
+     * @param count of tiles side by side
+     */
+    pixel_rect_t tile_rect(const size_t tile, const uint32_t count = 1) const {
         const int32_t size = 1 << shift;
         const int32_t x = static_cast<int32_t>(tile % static_cast<size_t>(tiles_x)) * size;
         const int32_t y = static_cast<int32_t>(tile / static_cast<size_t>(tiles_x)) * size;
-        return {x, y, std::min(x + size - 1, screen.max_x), std::min(y + size - 1, screen.max_y)};
+        return {x, y, std::min(x + static_cast<int32_t>(count) * size - 1, screen.max_x), std::min(y + size - 1, screen.max_y)};
     }
 };
 
@@ -1414,7 +1413,7 @@ void draw_tile_in_order(const frame_t &frame, const Policy &policy, const tile_v
 }
 
 /**
- * @brief draws everything binned into one tile, chunk by chunk, so the order is the same as single threaded
+ * @brief draws the triangles binned into a tile, at least one, chunk by chunk, so the order is the same as single threaded
  * @param msaa the sample planes when frame.samples > 1, else null
  * @param scratch of the thread that calls it
  */
@@ -1429,15 +1428,9 @@ void draw_tile(const frame_t &frame, const Policy &policy, const std::vector<bin
         count += chunks[c].tiles[tile].entries.size();
         area += chunks[c].tiles[tile].area;
     }
-    const bool empty = count == 0;
     bool cleared = clear_color != nullptr;
 
     if (msaa) {
-        if (empty) {
-            // the samples stay as they are marked, fb only has to show the clear
-            if (clear_color) clear_rect(frame, rect, *clear_color);
-            return;
-        }
         uint8_t &state = msaa->tiles[tile];
         cleared = state == TILE_CLEARED;
         if (state != TILE_DRAWN) materialize_samples(frame, rect, static_cast<tile_samples_t>(state), msaa->clear_color);
@@ -1476,8 +1469,10 @@ struct render_state_t {
     thread_pool_t pool;
     render_scratch_t scratch;
     std::vector<bin_chunk_t> chunks;
-    std::vector<tile_work_t> tile_order;
-    std::vector<uint32_t> tile_entries;
+    std::vector<uint32_t> tile_triangles; // how many there are in every tile
+    std::vector<uint32_t> used_tiles;     // the tiles that have some
+    tile_shares_t picture_shares;
+    tile_shares_t shadow_shares;          // a shadow map has other tiles
     std::vector<tile_scratch_t> tile_scratch; // one per thread
     std::vector<pbr_surface_t> surfaces; // those of the mesh, for SHADE_PBR
     msaa_buffers_t msaa;
@@ -1541,47 +1536,69 @@ struct render_state_t {
             walk_triangles(frame, policy, std::min(first, triangle_count), std::min(first + chunk_size, triangle_count), sink);
         });
 
-        // the tiles with triangles, and all of them when they have to be cleared. heaviest first, so no thread
-        // starts a big tile when the others are about to run out of work
-        std::vector<tile_work_t> &order = tile_order;
-        order.clear();
-        if (clear_color) {
-            for (size_t tile = 0; tile < grid.count(); ++tile) {
-                uint32_t entries = 0;
-                for (size_t c = 0; c < chunk_count; ++c) entries += static_cast<uint32_t>(chunks[c].tiles[tile].entries.size());
-                order.push_back({entries, static_cast<uint32_t>(tile)});
-            }
-        } else {
-            // only the tiles the chunks used, counted in tile_entries, which is all 0 between calls
-            std::vector<uint32_t> &counts = tile_entries;
-            if (counts.size() != grid.count()) counts.assign(grid.count(), 0);
-            for (size_t c = 0; c < chunk_count; ++c) {
-                for (const uint32_t tile : chunks[c].used) {
-                    if (counts[tile] == 0) order.push_back({0, tile});
-                    counts[tile] += static_cast<uint32_t>(chunks[c].tiles[tile].entries.size());
-                }
-            }
-            for (tile_work_t &work : order) {
-                work.entries = counts[work.tile];
-                counts[work.tile] = 0;
+        forget_tiles(grid);
+        size_t total = 0;
+        for (size_t c = 0; c < chunk_count; ++c) {
+            for (const uint32_t tile : chunks[c].used) {
+                if (tile_triangles[tile] == 0) used_tiles.push_back(tile);
+                const size_t entries = chunks[c].tiles[tile].entries.size();
+                tile_triangles[tile] += static_cast<uint32_t>(entries);
+                total += entries;
             }
         }
-        size_t total_entries = 0;
-        for (const tile_work_t &work : order) total_entries += work.entries;
-        std::sort(order.begin(), order.end(), [](const tile_work_t &a, const tile_work_t &b) {
-            return a.entries != b.entries ? a.entries > b.entries : a.tile < b.tile;
-        });
 
         if (tile_scratch.size() < pool.size()) tile_scratch.resize(pool.size());
-        const auto draw_one = [&](const size_t i, const unsigned thread) {
-            draw_tile(frame, policy, chunks, chunk_count, grid, order[i].tile, clear_color, samples, &tile_scratch[thread]);
+        const auto draw_one = [&](const size_t tile, const unsigned thread) {
+            draw_tile(frame, policy, chunks, chunk_count, grid, tile, clear_color, samples, &tile_scratch[thread]);
         };
-        if (!clear_color && total_entries <= INLINE_TILE_ENTRIES) {
+        if (!clear_color && total <= INLINE_TILE_ENTRIES) {
             // a few small triangles: waking the other threads would take longer than drawing them
-            for (size_t i = 0; i < order.size(); ++i) draw_one(i, 0);
+            for (const uint32_t tile : used_tiles) draw_one(tile, 0);
         } else {
-            pool.parallel_for(order.size(), draw_one);
+            draw_tiles(frame, grid, clear_color, draw_one);
         }
+    }
+
+    /**
+     * @brief clears every tile, all there is to do for a mesh without triangles
+     */
+    void clear(const frame_t &frame, const tile_grid_t &grid, const color_t color) {
+        forget_tiles(grid);
+        draw_tiles(frame, grid, &color, [](size_t, unsigned) {});
+    }
+
+private:
+    /**
+     * @brief no tile has triangles any more. only looks at those that had some, a mesh may be drawn in a small part of a big picture
+     */
+    void forget_tiles(const tile_grid_t &grid) {
+        if (tile_triangles.size() != grid.count()) {
+            tile_triangles.assign(grid.count(), 0);
+        } else {
+            for (const uint32_t tile : used_tiles) tile_triangles[tile] = 0;
+        }
+        used_tiles.clear();
+    }
+
+    /**
+     * @brief calls draw(tile, thread) for each of used_tiles, and clears the others when clear_color is set
+     */
+    template <typename Draw>
+    void draw_tiles(const frame_t &frame, const tile_grid_t &grid, const color_t *clear_color, const Draw &draw) {
+        tile_shares_t &shares = frame.fb ? picture_shares : shadow_shares;
+        shares.resize(grid.count(), static_cast<size_t>(grid.tiles_x), pool.size());
+        shares.plan(&used_tiles, tile_triangles, clear_color != nullptr);
+        const auto draw_run = [&](const size_t i, const unsigned thread) {
+            const tile_run_t &run = shares.runs()[i];
+            const uint64_t begin = __rdtsc();
+            if (run.triangles) {
+                draw(run.tile, thread);
+            } else {
+                clear_rect(frame, grid.tile_rect(run.tile, run.count), *clear_color);
+            }
+            shares.took(run, __rdtsc() - begin);
+        };
+        pool.parallel_shares([&](const unsigned thread) { return shares.first_run(thread); }, draw_run);
     }
 };
 

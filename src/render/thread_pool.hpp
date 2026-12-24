@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <type_traits>
@@ -53,9 +54,10 @@ public:
     }
 
     /**
-     * @brief calls body(item, thread_index) for every item in [0, count), threads take the next free item
-     *        when they are done with one, so items may take very different time. a single item runs on the
-     *        calling thread (thread_index 0) without waking the others
+     * @brief calls body(item, thread_index) for every item in [0, count). every thread begins with an equal share of them, one
+     *        that is done helps the others, so items may take very different time. a single item runs on the calling thread
+     *        (thread_index 0) without waking the others
+     * @note from call to call most items go to the same thread, and find the memory they work on in its cache
      * @note after an exception the items nobody took yet are left out, run() throws it again
      */
     template <typename Body>
@@ -66,15 +68,32 @@ public:
             body(size_t{0}, 0u);
             return;
         }
-        std::atomic<size_t> next{0};
+        parallel_shares([&](const unsigned thread) { return count * thread / thread_count_; }, body);
+    }
+
+    /**
+     * @brief parallel_for() with shares the caller chooses
+     * @param first first(t) is the first item thread t begins with, the ones up to first(t + 1) are its share. called with
+     *        0 to size()
+     */
+    template <typename First, typename Body>
+    void parallel_shares(const First &first, Body &&body) {
+        const unsigned threads = thread_count_;
+        for (unsigned t = 0; t < threads; ++t) {
+            shares_[t].next.store(first(t), std::memory_order_relaxed);
+            shares_[t].end = first(t + 1);
+        }
         run([&](const unsigned thread) {
             try {
-                for (size_t item = next.fetch_add(1, std::memory_order_relaxed); item < count;
-                     item = next.fetch_add(1, std::memory_order_relaxed)) {
-                    body(item, thread);
+                for (unsigned i = 0; i < threads; ++i) {
+                    share_t &share = shares_[(thread + i) % threads];
+                    while (share.next.load(std::memory_order_relaxed) < share.end) {
+                        const size_t item = share.next.fetch_add(1, std::memory_order_relaxed);
+                        if (item < share.end) body(item, thread);
+                    }
                 }
             } catch (...) {
-                next.store(count, std::memory_order_relaxed);
+                for (unsigned t = 0; t < threads; ++t) shares_[t].next.store(shares_[t].end, std::memory_order_relaxed);
                 throw;
             }
         });
@@ -96,11 +115,20 @@ public:
 private:
     using job_fn_t = void (*)(void *, unsigned);
 
+    /**
+     * @brief the items a thread begins with, in a cache line of its own
+     */
+    struct alignas(64) share_t {
+        std::atomic<size_t> next{0}; // the first one nobody took yet, past the end when all are taken
+        size_t end = 0;
+    };
+
     void run_erased(job_fn_t fn, void *context);
     void call_job(unsigned thread) noexcept;
     void worker_loop(unsigned index);
 
     unsigned thread_count_ = 1;
+    std::unique_ptr<share_t[]> shares_; // one per thread, for parallel_shares()
     std::vector<std::thread> workers_;
 
     std::mutex mutex_;

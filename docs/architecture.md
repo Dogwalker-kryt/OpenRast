@@ -29,7 +29,7 @@ flowchart TD
         vtx --> walk["triangle walk<br/>walk_triangles(): reject, clip_triangle()"]
         walk -->|1 thread| direct["direct_sink_t: draw right away"]
         walk -->|n threads or msaa| bin["bin_sink_t: sort into 32 / 64 px tiles"]
-        bin --> tiles["draw_tile(): heaviest tiles first"]
+        bin --> tiles["draw_tile(): every thread its part of the picture"]
         direct --> fill["shade_and_fill(): facing, culling, bounds"]
         tiles --> fill
         tiles -.->|pbr, many layers| visible["find_visible(): which triangle can be seen where<br/>render/visible_first.cpp"]
@@ -90,6 +90,7 @@ flowchart TD
 | `src/render/soft_shadows_sample.hpp` | Looking both up for 8 pixels at a time |
 | `src/render/shading.hpp` | Lights in view space, Blinn-Phong, shadow lookups and the per-pixel shaders |
 | `src/render/thread_pool.*` | Persistent worker threads |
+| `src/render/tile_shares.*` | Which thread draws which tiles |
 | `src/render/cpus.*` | How many CPUs and cores the process may use |
 | `src/rasterizer/simd/triangle_shaded_avx2.hpp` | The rasterizer: exact edge functions, depth test, interpolation |
 | `src/rasterizer/simd/lane_collector.hpp` | Putting pixels from several triangles next to each other |
@@ -735,10 +736,10 @@ an eye the light of a lamp also gets scattered a bit, and that glow around it is
 
 `thread_pool_t` keeps its workers alive between frames. The calling thread works as thread 0, and after a job the
 workers spin for about 50 to 100 µs before they sleep, because a frame starts several jobs right after each other and
-waking a sleeping thread costs tens of microseconds. `parallel_for()` hands out items through an atomic counter, so
-items may take very different time; a single item runs right away on the calling thread, which saves waking the
-others and waiting for them. When a job throws, the first exception is thrown again on the calling thread once all
-others are done.
+waking a sleeping thread costs tens of microseconds. `parallel_for()` gives every thread an equal share of the items to
+begin with, and one that is done goes on with those of the others, so items may take very different time. A single item runs
+right away on the calling thread, which saves waking the others and waiting for them. When a job throws, the first
+exception is thrown again on the calling thread once all others are done.
 
 With `-threads 0` there is one thread per physical core the process may use (`count_cpus()`): only the CPUs in its
 affinity mask count (`taskset`, `docker --cpuset-cpus`), the two threads of a core once, and no more than the CPU time
@@ -754,11 +755,10 @@ threads, or with MSAA:
    Each range is walked by one thread, which rejects, clips, leaves out hidden sides and computes bounds as above and then appends the
    triangle's index to the list of every tile its bounds touch (`bin_sink_t`). Clipped triangles are stored with
    their corners and varyings. Tiles are 64 × 64 pixels, or 32 × 32 when the screen would get fewer than 256 tiles.
-3. **Sorting**: the tiles that got triangles (all tiles when the call clears) are ordered by how many they got,
-   heaviest first, so no thread starts a big tile when the others are about to run out of work. Each range remembers
-   which tiles it used, so a small mesh costs nothing for the empty tiles.
-4. **Drawing**: each thread takes the next tile, clears it (each thread clears its own memory, which is faster than
-   clearing the whole buffer first) and draws its triangles range by range, which is mesh order. With MSAA it then
+3. **Sharing**: every thread gets a part of the tiles, see [below](#tiles-stay-with-their-thread). Each range remembers
+   which tiles it used, so a small mesh costs nothing for the empty ones.
+4. **Drawing**: each thread goes through its tiles, clears each one when the call clears, and draws its triangles range by
+   range, which is mesh order. Tiles side by side that only have to be cleared are cleared in one go. With MSAA it then
    resolves the tile. When all tiles together got at most 64 triangles (`INLINE_TILE_ENTRIES`), the calling thread
    draws them alone.
 
@@ -771,6 +771,23 @@ tile bounds, so the image is bit-for-bit the same with any number of threads. Th
 The compiler mustn't spoil it either: from `a * b + c * d` it can make two different fused multiply-adds, and it does so
 separately in every copy of a loop, such as those for one thread and for several. So the library is built with
 `-ffp-contract=off` and only has the ones that are written down. That costs no time that could be measured.
+
+### Tiles stay with their thread
+
+What a core writes stays in its cache. When another core writes there next, the memory has to come from that cache first, 16
+pixels at a time, and waiting for them takes longer than clearing them. In a picture of a simple model there is little more
+to do than that. So it matters who draws a tile: `tile_shares_t` gives every thread tiles that follow each other row by row,
+and in the next frame the same ones for the most part.
+
+How many it gets depends on how long every tile took in the frame before (`took()`, in cycles of the CPU's clock, all calls
+since the last clear together). When a call clears, which is how a frame begins, the shares are made anew so that all of them
+take equally long. A model that moves a bit from frame to frame moves them a bit too. They needn't be exact, because a thread
+that is done goes on with tiles of the others (`parallel_shares()`). Calls without a clear leave the shares as they are; their
+tiles go to the threads that have them, the heaviest first, as there may be only a few. For the first frame, and for programs
+that clear on their own, the number of triangles has to do instead of the time.
+
+Before, every tile went to the next free thread, heaviest first. That was just as fair, but three of four tiles had been drawn
+by another thread in the frame before, and with 4 threads frames of simple models took up to twice as long.
 
 ### Every pixel once
 
