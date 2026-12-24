@@ -32,6 +32,8 @@ flowchart TD
         bin --> tiles["draw_tile(): heaviest tiles first"]
         direct --> fill["shade_and_fill(): facing, culling, bounds"]
         tiles --> fill
+        tiles -.->|pbr, many layers| visible["find_visible(): which triangle can be seen where<br/>render/visible_first.cpp"]
+        visible -.-> raster
         fill --> raster["fill_triangle_shaded()<br/>rasterizer/simd/triangle_shaded_avx2.hpp"]
         raster --> shade["shaders<br/>render/shading.hpp, pbr.cpp, texture_sample.hpp"]
         shade -.->|msaa| samples[("4 color + depth samples per pixel<br/>msaa_buffers_t")]
@@ -80,6 +82,7 @@ flowchart TD
 | `src/render/sky.*` | The computed sky, its ground and its sun |
 | `src/render/pbr.*` | The physically based shader, its table of how much microfacets reflect, tone mapping |
 | `src/render/renderer_pbr.cpp` | Compiles the pbr draws, in parallel with `renderer.cpp` |
+| `src/render/visible_first.*` | Finds out which triangle can be seen at every pixel of a tile before any of them gets its color |
 | `src/render/glow.*` | How bright a pixel really is, kept in its alpha, and the glow around what is too bright for the screen |
 | `src/render/srgb.hpp`, `lanes.hpp` | Small AVX2 helpers: screen colors to linear light and back, masks for the last lanes |
 | `src/render/shadow_map.*` | Shadow maps: aiming one at the scene from a light |
@@ -373,13 +376,16 @@ center (see the comment on `EXACT_FLOAT_EXTENT`).
 triangles evaluate each sample on its own (`per_sample_edges_t`). And for triangles from 16 px, `classify_block()` first
 tests the corners of the rectangle around all samples of an 8 × 8 block, exactly in double: a block entirely outside
 is skipped, a block entirely inside needs no per-sample edge values at all. Depth is interpolated at the pixel center
-plus a constant per sample, so a sample's depth doesn't depend on which of these ways was taken.
+plus a constant per sample, so a sample's depth doesn't depend on which of these ways was taken. The center can be outside of
+a triangle, and when that is as thin as a hair the depth there is a huge number of which rounding leaves little; so a sample
+is never taken to be nearer than the nearest corner.
 
 **Shaded once per pixel.** Like MSAA on a GPU, the shader runs once for the 8 pixels and its color is stored in every
 sample that passed the depth test. It runs at the pixel center when the triangle covers it, so the inside of a triangle
-looks exactly like without MSAA, otherwise at the first sample that passed. A GPU would extrapolate to the center
+looks exactly like without MSAA, otherwise at the first sample it covers. A GPU would extrapolate to the center
 there; for a thin triangle seen at a steep angle, perspective division makes such extrapolated values run off far
-outside the triangle's range.
+outside the triangle's range. Whether that sample is hidden behind something doesn't matter: the color a triangle gives
+a pixel is the same whatever has been drawn before.
 
 **Smooth edges of holes.** The holes of a cutout aren't edges of triangles, so coverage per sample says nothing about
 them. Testing the texture's alpha once per pixel would keep or drop all 4 samples together and leave the holes with
@@ -760,11 +766,44 @@ So a small mesh in a call of its own, like one object of a scene, doesn't wake t
 stage and its binning are a single item each, and its tiles get drawn by the caller. That keeps the cost of a
 `render_mesh()` call for a small mesh about as low as with one thread.
 
-Every pixel sees the same triangles in the same order as with one thread, and pixels don't depend on the tile
-bounds, so the image is bit-for-bit the same with any number of threads. The tests check that for color and depth.
+Every pixel ends up as if it had seen the same triangles in the same order as with one thread, and pixels don't depend on the
+tile bounds, so the image is bit-for-bit the same with any number of threads. The tests check that for color and depth.
 The compiler mustn't spoil it either: from `a * b + c * d` it can make two different fused multiply-adds, and it does so
 separately in every copy of a loop, such as those for one thread and for several. So the library is built with
 `-ffp-contract=off` and only has the ones that are written down. That costs no time that could be measured.
+
+### Every pixel once
+
+The depth test keeps a triangle from getting colors where something nearer has been drawn before, but not where something
+nearer comes later. In the middle of a building most pixels are covered several times, and when the triangles come in any
+order a pixel changes its color about twice. With physically based shading the colors are most of the work. So
+`draw_tile_visible_first()` draws a tile in two steps:
+
+1. **Which triangle can be seen where** (`find_visible()` in `src/render/visible_first.cpp`). It is the pixel loop from
+   above with a shader that writes the number of its triangle instead of a color (`tile_owners_t`), for every sample with
+   MSAA, and the holes of cutouts are left out here. The triangles come roughly from near to far: `depth_order_t` sorts them
+   into 64 ranges by their nearest corners. Then most of those behind others needn't be drawn at all, because `tile_depth_t`
+   knows how far away the farthest pixel of every 8 × 8 pixels is, and what is behind that everywhere it could be is left
+   out before anything about it is computed. When the tile is full and all that is left lies behind it, it is done.
+2. **The colors**, once for every pixel. The triangles that were drawn somewhere come once more, in mesh order, which keeps
+   those with the same material together, and each one gets the pixels with its number (`owned_shader_t`).
+
+The picture is the same to the bit as when the triangles are drawn in mesh order, which takes some care:
+
+- Where two triangles are exactly as far away the first one in the mesh has to win, in whatever order they come
+  (`wins_tie()`), and what was there before the mesh wins against both.
+- Rounding can make a pixel a tiny bit nearer than the nearest corner of its triangle, up to `DEPTH_ERROR`. A triangle only
+  counts as hidden when it is behind by more than that.
+- With MSAA the color of a triangle in a pixel can't depend on which of its samples are hidden, see
+  [there](#anti-aliasing-msaa).
+
+Looking at triangles twice costs something too. A tile that is covered by a single layer takes 1 to 5 % longer that way when its
+triangles are big and up to 40 % longer when they are smaller than a pixel. So every tile decides for itself: while the
+triangles are sorted into the tiles their areas get added up (`tile_list_t::area`; a triangle that touches several tiles
+gives each of them the part that its bounding box has in common with it), and when that is more than 1.2 times the area of
+the tile and a quarter of a pixel for every triangle, it is drawn in two steps. The numbers are from the times of single tiles
+in 22 scenes. Only physically based shading does this, the colors of the other modes are too cheap, and one thread without
+MSAA has no tiles.
 
 ## Showing the result
 

@@ -20,7 +20,7 @@ library and builds the example against it, and checks that OpenRast draws the sa
 
 ## Drawing
 
-`test_main.cpp`, `test_culling.cpp`, `test_thread_pool.cpp`
+`test_main.cpp`, `test_culling.cpp`, `test_visible_first.cpp`, `test_thread_pool.cpp`
 
 - Randomly jittered triangle grids and fans around a shared vertex cover every pixel exactly once, on both the float and
   the double path, and every MSAA sample too.
@@ -31,8 +31,12 @@ library and builds the example against it, and checks that OpenRast draws the sa
 - Every thread count renders bit-for-bit the same color and depth as one thread, with and without MSAA, with textures,
   normal maps, shadows, soft shadows, backgrounds and glow.
 - With MSAA a pixel whose center is covered gets exactly the color it gets without. One with only its outer samples covered
-  never takes its color from outside the triangle. The resolve mixes exactly k / 4 of a color, and a mesh drawn in two calls
-  gives the same image as drawn in one.
+  never takes its color from outside the triangle, and the same one when some of them are hidden. The resolve mixes exactly
+  k / 4 of a color, and a mesh drawn in two calls gives the same image as drawn in one.
+- Finding out first what can be seen and then drawing only that gives the same colors and depths to the bit as a call for every
+  single triangle, one after the other: for triangles all over the place, many of them exactly as far away as others, with
+  holes, normal maps, shadows and MSAA, from outside, inside and in tiles of every shape. No pixel is nearer than the nearest
+  corner of its triangle by more than the code reckons with, also in triangles as thin as a hair.
 - Leaving out hidden back faces doesn't change what a picture shows: closed models cover the same pixels with and without
   them, from every side and with every shading, and the picture is the same to the bit from inside, where the near plane
   cuts a model open, and through the holes of cutouts. Models with closed and open parts only lose the backs of the closed

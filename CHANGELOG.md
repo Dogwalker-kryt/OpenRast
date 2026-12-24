@@ -102,6 +102,12 @@ Each version's section is also the text of its GitHub release.
 - Textures are looked up with less work where 8 pixels next to each other need the same mip level and none of them is at an
   edge of the texture, which is the case nearly everywhere: frames with textures, normal maps or cutouts take 8 to 20 %
   less time on an Emerald Rapids Xeon, with the same pictures to the bit
+- With physically based shading every pixel gets its color only once, however many surfaces lie behind each other there:
+  where that is the case OpenRast first finds out which triangle can be seen at every pixel, and then shades only those. A
+  frame inside of the Sponza building of the glTF sample models takes 22 instead of 50 ms on 4 cores of an Emerald Rapids
+  Xeon, other models with many layers take 10 to 35 % less time. The pictures stay the same to the bit without MSAA. With
+  it a few pixels at outlines change, nearly all by 1 of 255: the color a triangle gives a pixel doesn't depend on what is
+  in front of it any more
 - Pixels get written 8 at once, those that don't change with what they had, instead of with AVX2's masked stores, which
   take 12 cycles on AMD's Zen 3 and Zen 4. On an EPYC with Zen 4 frames take 3 to 18 % less time, on Intel nothing changes
 - Models load about twice as fast with less than half the memory: the 400k triangle knot in 150 instead of 280 ms,

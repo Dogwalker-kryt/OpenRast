@@ -325,7 +325,7 @@ void renderer_t::render_shadow_map(shadow_map_t *map, const mesh_t *mesh, const 
     if (state_->transform(frame, false)) frame.hidden[1] = 0;
     const bool threaded = state_->pool.size() > 1;
     if (!threaded && clear) std::fill(map->depth.begin(), map->depth.end(), INFINITY);
-    if (mesh->has_cutouts()) {
+    if (frame.cutouts) {
         state_->draw(frame, depth_cutout_policy_t{}, grid, threaded, threaded ? clear : nullptr, nullptr);
     } else {
         state_->draw(frame, depth_policy_t{}, grid, threaded, threaded ? clear : nullptr, nullptr);
@@ -455,6 +455,7 @@ void renderer_t::render_mesh(openrast::FB2 *fb, openrast::DB *db, const mesh_t *
     frame.mvp = mat4f_mul(projection, model_view);
     frame.mirrored = is_mirrored(*model_matrix);
     frame.mesh = mesh;
+    frame.cutouts = mesh->has_cutouts();
     frame.indexes = mesh->indexes.data();
     frame.scratch = &state_->scratch;
     frame.half_width = static_cast<float>(fb->width) * 0.5f;
@@ -547,7 +548,7 @@ void renderer_t::render_mesh(openrast::FB2 *fb, openrast::DB *db, const mesh_t *
 
         case SHADE_NORMALS:
         default:
-            if (mesh->has_cutouts()) {
+            if (frame.cutouts) {
                 draw(normals_cutout_policy_t{settings->filter});
             } else {
                 draw(normals_policy_t{});

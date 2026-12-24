@@ -964,6 +964,110 @@ static void test_msaa_shading_point() {
 }
 
 /**
+ * @brief what a triangle looks like in a pixel doesn't depend on what is in front of it there: when some of its samples are
+ *        hidden, the others still get the color that all of them would have
+ */
+static void test_msaa_hidden_samples() {
+    constexpr uint32_t W = 300;
+    constexpr uint32_t H = 300;
+    std::mt19937 rng(44);
+    std::uniform_real_distribution<float> small_coord(1.0f, 63.0f);
+    std::uniform_real_distribution<float> big_coord(1.0f, 299.0f);
+    std::uniform_real_distribution<float> thin(-1.5f, 1.5f);
+    std::uniform_real_distribution<float> value(-50.0f, 50.0f);
+
+    sample_planes_t alone(openrast::simd::MSAA_SAMPLES, W, H);
+    sample_planes_t behind(openrast::simd::MSAA_SAMPLES, W, H);
+    int drawn = 0, partly = 0, changed = 0, wrong_depth = 0;
+    for (int t = 0; t < 300; ++t) {
+        raster_triangle_t<1> tri{};
+        std::uniform_real_distribution<float> &coord = t % 3 == 0 ? big_coord : small_coord;
+        for (int k = 0; k < 3; ++k) {
+            const bool near_first = t % 2 == 0 && k == 2;
+            tri.x[k] = openrast::simd::snap_to_subpixel(near_first ? tri.x[1] + thin(rng) : coord(rng));
+            tri.y[k] = openrast::simd::snap_to_subpixel(near_first ? tri.y[1] + thin(rng) : coord(rng));
+            tri.z[k] = 0.5f;
+            tri.inv_w[k] = 1.0f;
+            tri.var[k][0] = value(rng);
+        }
+        std::fill(alone.color.begin(), alone.color.end(), 0u);
+        std::fill(alone.depth.begin(), alone.depth.end(), INFINITY);
+        std::fill(behind.color.begin(), behind.color.end(), 0u);
+        for (float &z : behind.depth) z = rng() % 2 ? 0.25f : 0.75f;
+        pixel_rect_t bounds;
+        if (!fill_samples(alone, tri, passthrough_shader_t{}, &bounds)) continue;
+        fill_samples(behind, tri, passthrough_shader_t{}, &bounds);
+
+        for (int32_t y = bounds.min_y; y <= bounds.max_y; ++y) {
+            for (int32_t x = bounds.min_x; x <= bounds.max_x; ++x) {
+                int hidden = 0, seen = 0;
+                for (int s = 0; s < alone.samples; ++s) {
+                    const size_t i = alone.index(s, x, y);
+                    if (alone.depth[i] == INFINITY) continue;
+                    if (behind.depth[i] == 0.25f) {
+                        ++hidden;
+                        continue;
+                    }
+                    ++seen;
+                    changed += behind.color[i] != alone.color[i];
+                    wrong_depth += behind.depth[i] != 0.5f;
+                }
+                drawn += seen;
+                partly += hidden > 0 && seen > 0;
+            }
+        }
+    }
+    CHECK(changed == 0 && wrong_depth == 0 && drawn > 10000 && partly > 5000, "msaa hidden samples: %d of %d samples change their color, %d have the wrong depth, %d pixels partly hidden",
+          changed, drawn, wrong_depth, partly);
+}
+
+/**
+ * @brief no pixel is nearer than the nearest corner of its triangle by more than DEPTH_ERROR, and no msaa sample at all: what is
+ *        behind something with its nearest corner doesn't have to be drawn. the worst are extremely thin triangles, their third
+ *        corner is almost on the opposite side
+ */
+static void test_nearest_depth() {
+    constexpr uint32_t W = 300;
+    constexpr uint32_t H = 300;
+    std::mt19937 rng(45);
+    std::uniform_real_distribution<float> small_coord(1.0f, 20.0f), big_coord(1.0f, 299.0f), along(0.0f, 1.0f), off(-0.12f, 0.12f), depth(-1.0f, 1.0f);
+    for (const int samples : {1, openrast::simd::MSAA_SAMPLES}) {
+        sample_planes_t planes(samples, W, H);
+        double worst = 0.0;
+        int covered = 0, thin = 0;
+        for (int t = 0; t < 40000; ++t) {
+            raster_triangle_t<0> tri{};
+            std::uniform_real_distribution<float> &coord = t % 16 == 0 ? big_coord : small_coord;
+            const float a = along(rng);
+            for (int k = 0; k < 3; ++k) {
+                const bool on_side = t % 8 != 0 && k == 2;
+                tri.x[k] = openrast::simd::snap_to_subpixel(on_side ? tri.x[0] + a * (tri.x[1] - tri.x[0]) + off(rng) : coord(rng));
+                tri.y[k] = openrast::simd::snap_to_subpixel(on_side ? tri.y[0] + a * (tri.y[1] - tri.y[0]) + off(rng) : coord(rng));
+                tri.z[k] = depth(rng);
+                tri.inv_w[k] = 1.0f;
+            }
+            pixel_rect_t bounds;
+            if (!fill_samples(planes, tri, depth_probe_t{}, &bounds)) continue;
+            const float nearest = std::min(std::min(tri.z[0], tri.z[1]), tri.z[2]);
+            for (int s = 0; s < samples; ++s) {
+                for (int32_t y = bounds.min_y; y <= bounds.max_y; ++y) {
+                    for (int32_t x = bounds.min_x; x <= bounds.max_x; ++x) {
+                        float &z = planes.depth[planes.index(s, x, y)];
+                        if (z == INFINITY) continue;
+                        worst = std::max(worst, static_cast<double>(nearest) - static_cast<double>(z));
+                        ++covered;
+                        thin += t % 8 != 0;
+                        z = INFINITY;
+                    }
+                }
+            }
+        }
+        CHECK(worst <= (samples == 1 ? static_cast<double>(openrast::simd::DEPTH_ERROR) : 0.0) && covered > 100000 && thin > 5000,
+              "nearest depth, %d per pixel: up to %g nearer than the nearest corner, %d covered, %d of them by thin triangles", samples, worst, covered, thin);
+    }
+}
+
+/**
  * @brief a cutout that stays where its varying is at least 0
  */
 struct margin_shader_t {
@@ -1303,6 +1407,8 @@ void run_raster_tests() {
     test_tiles_of_every_width<1, depth_probe_t>("depth maps", 1002);
     test_tiles_of_every_width<openrast::simd::MSAA_SAMPLES, flat_shader_t>("triangles with msaa", 1003);
     test_msaa_shading_point();
+    test_msaa_hidden_samples();
+    test_nearest_depth();
     test_cutout_samples();
     test_msaa_resolve();
     test_msaa_several_calls();
@@ -1373,6 +1479,7 @@ constexpr test_group_t GROUPS[] = {
     {"soft_shadows", run_soft_shadow_tests},
     {"raster", run_raster_tests},
     {"render", run_render_tests},
+    {"visible_first", run_visible_first_tests},
     {"image", run_image_tests},
     {"texture", run_texture_tests},
     {"samplers", run_sampler_tests},
