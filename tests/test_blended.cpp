@@ -1246,7 +1246,11 @@ void test_mesh_parts() {
         const texture_t &texture = mesh.textures[mesh.triangle_textures[t]];
         CHECK(texture.alpha_cutoff == c.cutoff && texture.see_through == c.alphas && (mesh.triangle_textures[t] != 0) == (c.image >= 0),
               "blended mesh: the texture of face %zu has a cutoff of %g, its alphas count: %d", order[t], static_cast<double>(texture.alpha_cutoff), texture.see_through);
-        if (c.alphas) CHECK(texture.texels == texture_build(library.images[static_cast<size_t>(c.image)]).texels, "blended mesh: the smoke of face %zu gets denser far away", order[t]);
+        if (!c.alphas) continue;
+        texture_t smoke = texture_build(library.images[static_cast<size_t>(c.image)]);
+        smoke.see_through = true;
+        texture_keep_colors(&smoke);
+        CHECK(texture.texels == smoke.texels, "blended mesh: the smoke of face %zu gets denser far away", order[t]);
     }
     int solid_vertices = 0, others = 0;
     for (size_t k = 0; k < 3; ++k) {

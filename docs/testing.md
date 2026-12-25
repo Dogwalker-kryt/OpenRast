@@ -60,6 +60,9 @@ library and builds the example against it, and checks that OpenRast draws the sa
 - Through the hole of a cutout in front of another surface shows exactly the pixels and depths of that surface alone, with
   every shading, filter and MSAA setting, though the cutout comes first. Its solid part looks exactly like a surface that
   isn't a cutout.
+- The color of texels nobody can see makes no difference: pictures of a cutout and of smoke are the same to the bit whether it
+  is black, white or random, and when all the others have one color, the same as if these had it too, near and far, with
+  every shading, filter and MSAA setting. Texel by texel the colors are compared with the averages they stand for.
 - With MSAA each pixel on the edge of a hole shows exactly the share of its samples that lie on either side, and the slopes
   the samplers give for that are checked for every filter. The shadow map of a cutout is empty in the hole, and a closed box
   with a cutout lid lets the light through onto the inside of its floor.

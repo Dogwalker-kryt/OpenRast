@@ -818,13 +818,13 @@ bool mesh_build(const obj_model *model, const material_library_t *library, const
             const material_t &material = library->materials[m];
             const auto surface_texture = [&](const int image, const texture_sampler_t &sampler) {
                 if (known_image(image) < 0) return -1;
-                // it doesn't look at the alpha, so it can share the texture with whoever does
                 use_t use;
                 use.sampler = sampler;
-                if (settled[static_cast<size_t>(image)]) {
-                    const texture_t &there = mesh->textures[static_cast<size_t>(image) + 1];
-                    use.alpha_cutoff = there.alpha_cutoff;
-                    use.see_through = there.see_through;
+                // nobody looks at its alpha. but when it is the image of the color as well, the same texels of it can be seen
+                if (image == image_of(m)) {
+                    const texture_t &color = mesh->textures[maps[m].color];
+                    use.alpha_cutoff = color.alpha_cutoff;
+                    use.see_through = color.see_through;
                 }
                 return static_cast<int>(texture_for(image, use));
             };
@@ -834,9 +834,11 @@ bool mesh_build(const obj_model *model, const material_library_t *library, const
 
         mesh->triangle_textures.resize(triangle_count);
         for (size_t t = 0; t < triangle_count; ++t) mesh->triangle_textures[t] = triangle_materials[t] == NONE ? 0 : maps[triangle_materials[t]].color;
-        // what fades has no holes that could close
         parallel_for(mesh->textures.size(), threads, [&](const size_t i) {
-            if (!mesh->textures[i].see_through) texture_keep_coverage(&mesh->textures[i]);
+            texture_t &texture = mesh->textures[i];
+            texture_keep_colors(&texture);
+            // what fades has no holes that could close
+            if (!texture.see_through) texture_keep_coverage(&texture);
         });
     }
 

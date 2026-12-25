@@ -247,6 +247,16 @@ their own thread to the C locale while they run (`uselocale()`).
      thinner that way, and keeps it);
      `texture_keep_coverage()` counts the solid texels of level 0 and scales the alpha of every other level so that about
      the same share of it reaches the cutoff, as texture tools do with their "preserve alpha coverage" option.
+     Texels that can't be seen have a color too, often black or white, and averages and filters mix it into their neighbours:
+     leaves get a dark or a bright fringe that grows with the distance. So where the alpha counts, **`texture_keep_colors()`**
+     averages the smaller levels again with every color weighted by its alpha, and then goes back from the smallest level to
+     level 0 and gives each texel with an alpha of 0 the color that is next to it in the level below, filtered and
+     weighted by alpha as well. Coloring only the next texel would do for bilinear filtering, but the samples of anisotropic
+     filtering lie up to 8 texels away from the middle of a pixel. Exact would be to filter colors that are multiplied by their
+     alphas and to divide in the shader, which costs every pixel something. Leaves with 12 texels per pixel are 2.5 steps of
+     255 away from the truth on average with trilinear filtering, before it was 32 where what can't be seen is black and
+     53 where it is white. Maps of what glows and of the surface only get these colors when they are the image of the
+     color too, and textures whose alpha nobody looks at keep every bit.
      `texture_build()` builds the mip levels down to 1 × 1 (at most 16) with a 2 × 2 box filter. All levels live in one
      array; `level_offset`, `level_width` and `level_height` hold 16 entries each, so the sampler can look up the level
      of 8 pixels with two AVX2 registers.

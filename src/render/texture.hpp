@@ -94,6 +94,16 @@ float texture_coordinate(float u, texture_wrap_t wrap);
 texture_t texture_build(const image_t &image);
 
 /**
+ * @brief for a texture whose alpha counts, one with an alpha_cutoff or see_through: a texel that can't be seen has a color
+ *        too, often black or white, and it would show as a fringe around the ones that can. in the smaller mip levels a
+ *        color now counts as much as its alpha says, and on every level texels with an alpha of 0 get the color of
+ *        what is next to them, because the filters mix it into their neighbours
+ * @note mesh_build() does this for the textures of cutout and see-through materials. nothing changes in other textures and
+ *       in solid ones, and no alpha changes. call it before texture_keep_coverage(), which does that
+ */
+void texture_keep_colors(texture_t *texture);
+
+/**
  * @brief for a cutout texture: scales the alpha of each smaller mip level so that about as much of it is solid
  *        (alpha at or above alpha_cutoff) as of level 0. averaging alone thins the alpha out, so thin leaves and
  *        fences would fade away in the distance, where the samplers take the smaller levels

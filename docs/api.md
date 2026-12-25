@@ -32,7 +32,7 @@ The C++ names are in namespace `openrast`, which the tables and the text here le
 | Metallic and roughness maps | `surface_t::surface_map`, `surface_map_build()`, `metallic_from_specular()` in `render/surface_map.hpp` |
 | Normal maps | `material_t::normal_image`, `normal_map_from_heights()`, `normal_map_from_normals()` in `render/normal_map.hpp`, `mesh_t::tangents`, `render_settings_t::normal_maps` |
 | Hidden sides | `render_settings_t::culling`, `culling_t`, `mesh_t::closed`, `mesh_t::triangle_sides`, `material_t::one_sided` |
-| Cutouts | `material_t::alpha_cutoff`, `texture_t::alpha_cutoff`, `texture_keep_coverage()`, `mesh_t::has_cutouts()`, `alpha8_t` from the samplers in `render/texture_sample.hpp` |
+| Cutouts | `material_t::alpha_cutoff`, `texture_t::alpha_cutoff`, `texture_keep_colors()`, `texture_keep_coverage()`, `mesh_t::has_cutouts()`, `alpha8_t` from the samplers in `render/texture_sample.hpp` |
 | Glass, smoke and what fades | `material_t::blended`, `material_t::alpha`, `render_settings_t::parts`, `mesh_parts_t`, `mesh_t::blended_triangles` |
 | Shading | The shaders in `render/shading.hpp` |
 | Textures | `texture_t`, `texture_build()` in `render/texture.hpp`, `texture_sample()` and the samplers it is made of in `render/texture_sample.hpp` |
@@ -321,9 +321,11 @@ openrast::mesh_build(&model, &library, openrast::MESH_DEFAULT_CREASE_ANGLE, &mes
 ```
 
 The cutoff goes into the mesh's texture (`texture_t::alpha_cutoff`); an image that materials use with different
-cutoffs gets a texture for each, and `texture_keep_coverage()` makes its smaller mip levels as solid as the full size
-one, so thin things don't vanish in the distance (call it yourself for a `texture_t` you build and give a cutoff). The renderer leaves out a pixel where the texture, filtered like its color, is more
-see-through than the cutoff, before it writes the depth, so the order of the triangles doesn't matter.
+cutoffs gets a texture for each. `texture_keep_colors()` takes care that the texels nobody can see don't give the others a
+fringe in their color, and `texture_keep_coverage()` makes the smaller mip levels as solid as the full size one, so thin
+things don't vanish in the distance (call them yourself, in this order, for a `texture_t` you build and give a cutoff; the first
+one also for smoke, with `texture_t::see_through`). The renderer leaves out a pixel where the texture, filtered like its
+color, is more see-through than the cutoff, before it writes the depth, so the order of the triangles doesn't matter.
 `render_shadow_map()` cuts the same holes into the shadow map, and the normals view shows them too. Without MSAA a pixel
 is in or out as a whole. With it each of the 4 samples is, which smooths the edges of the holes like those of the
 triangles (except with `FILTER_NEAREST`, whose texels have hard edges).

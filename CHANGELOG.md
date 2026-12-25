@@ -76,8 +76,9 @@ Each version's section is also the text of its GitHub release.
   written, so whatever is behind shows through in any triangle order; shadow maps and the normals view get the holes
   too. MSAA smooths the edges of the holes like the edges of triangles, with one texture sample per pixel. The smaller
   mip levels of a cutout texture keep about as much of it solid as the full size one (`texture_keep_coverage()`), so
-  grass, leaves and fences don't thin out and vanish in the distance. Triangles without a cutout run their own copy of
-  the pixel loop and are as fast as before
+  grass, leaves and fences don't thin out and vanish in the distance. The texels nobody can see, often black or white,
+  don't give the others a dark or bright fringe, neither up close nor far away (`texture_keep_colors()`, for what fades as
+  well). Triangles without a cutout run their own copy of the pixel loop and are as fast as before
 - Glass, smoke and other things that let through what is behind them: `alphaMode` `BLEND` in glTF files with the alphas of
   their textures and vertices, `d` or `Tr` in MTL files, also together with `map_d`. In the library it is
   `material_t::blended` and `material_t::alpha`. Every pixel keeps all layers in front of the nearest solid thing, up to 255,
