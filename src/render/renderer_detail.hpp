@@ -1712,6 +1712,14 @@ inline void resolve_samples(const frame_t &frame, const pixel_rect_t &rect) {
 
     const auto load = [](const uint32_t *p) { return _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p)); };
 
+    // every row ends with a group that may have less than 8 pixels. the others look like black ones, which aren't too bright
+    const int32_t left = (rect.max_x - rect.min_x + 1) % 8;
+    const __m256i rest = _mm256_cmpgt_epi32(_mm256_set1_epi32(left), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7));
+    const __m256i black = _mm256_andnot_si256(rest, _mm256_set1_epi32(static_cast<int>(0xFF000000u)));
+    const auto load_rest = [rest, black](const uint32_t *p) {
+        return _mm256_or_si256(_mm256_maskload_epi32(reinterpret_cast<const int *>(p), rest), black);
+    };
+
     for (int32_t y = rect.min_y; y <= rect.max_y; ++y) {
         const size_t row = static_cast<size_t>(y) * t.stride;
         size_t i = row + static_cast<size_t>(rect.min_x);
@@ -1725,16 +1733,13 @@ inline void resolve_samples(const frame_t &frame, const pixel_rect_t &rect) {
                                                _mm256_min_ps(_mm256_loadu_ps(d2 + i), _mm256_loadu_ps(d3 + i)));
             _mm256_storeu_ps(frame.db->buffer + i, depth);
         }
+        if (left == 0) continue;
 
-        for (; i < end; ++i) {
-            uint32_t color = 0;
-            for (int shift = 0; shift < 32; shift += 8) {
-                const uint32_t sum = (c0[i] >> shift & 0xFF) + (c1[i] >> shift & 0xFF) + (c2[i] >> shift & 0xFF) + (c3[i] >> shift & 0xFF);
-                color |= (sum + 2) / 4 << shift;
-            }
-            frame.fb->buffer[i] = color;
-            frame.db->buffer[i] = std::min(std::min(d0[i], d1[i]), std::min(d2[i], d3[i]));
-        }
+        const __m256i color = average_samples(load_rest(c0 + i), load_rest(c1 + i), load_rest(c2 + i), load_rest(c3 + i));
+        _mm256_maskstore_epi32(reinterpret_cast<int *>(frame.fb->buffer + i), rest, color);
+        const __m256 depth = _mm256_min_ps(_mm256_min_ps(_mm256_maskload_ps(d0 + i, rest), _mm256_maskload_ps(d1 + i, rest)),
+                                           _mm256_min_ps(_mm256_maskload_ps(d2 + i, rest), _mm256_maskload_ps(d3 + i, rest)));
+        _mm256_maskstore_ps(frame.db->buffer + i, rest, depth);
     }
 }
 

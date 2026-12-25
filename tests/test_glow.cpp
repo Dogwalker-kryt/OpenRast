@@ -9,6 +9,7 @@
 #include "../src/render/panorama.hpp"
 #include "../src/render/pbr.hpp"
 #include "../src/render/renderer.hpp"
+#include "../src/render/renderer_detail.hpp"
 #include "../src/render/thread_pool.hpp"
 #include "test_common.hpp"
 #include "vec3d.hpp"
@@ -464,6 +465,65 @@ void test_thin_lamp() {
 }
 
 /**
+ * @brief a pixel of 4 samples is as bright as they are on average, wherever it lies in the part of the picture that is wanted. the
+ *        others don't change
+ */
+void test_average_of_samples() {
+    using namespace openrast::render_detail;
+    constexpr int32_t W = 50, H = 3;
+    constexpr size_t PIXELS = size_t{W} * H;
+    std::mt19937 rng(43);
+    std::uniform_real_distribution<float> peak(0.5f, 12.0f), far(-1.0f, 1.0f);
+    std::vector<uint32_t> color(4 * PIXELS);
+    std::vector<float> depth(4 * PIXELS);
+    for (uint32_t &c : color) {
+        c = 0xFF000000u | (rng() & 0x00FFFFFFu);
+        if (rng() % 4 == 0) c = static_cast<uint32_t>(_mm256_cvtsi256_si32(keep_brightness(_mm256_set1_epi32(static_cast<int>(c)), _mm256_set1_ps(peak(rng)), _mm256_set1_epi32(-1))));
+    }
+    for (float &d : depth) d = far(rng);
+
+    buffers_t buf(W, H);
+    frame_t frame{};
+    frame.fb = buf.fb;
+    frame.db = buf.db;
+    frame.samples = 4;
+    frame.target = {color.data(), depth.data(), W, PIXELS};
+    constexpr color_t OTHER = 0x7F123456u;
+    int wrong = 0, outside = 0, bright = 0;
+    for (int round = 0; round < 2000; ++round) {
+        const int32_t x0 = static_cast<int32_t>(rng() % W), x1 = x0 + static_cast<int32_t>(rng() % static_cast<uint32_t>(W - x0));
+        const pixel_rect_t rect = {x0, round % H, x1, H - 1};
+        std::fill_n(buf.fb->buffer, PIXELS, OTHER);
+        std::fill_n(buf.db->buffer, PIXELS, 5.0f);
+        resolve_samples(frame, rect);
+        for (int32_t y = 0; y < H; ++y) {
+            for (int32_t x = 0; x < W; ++x) {
+                const size_t i = static_cast<size_t>(y * W + x);
+                const color_t pixel = buf.fb->buffer[i];
+                if (x < rect.min_x || x > rect.max_x || y < rect.min_y) {
+                    outside += pixel != OTHER || buf.db->buffer[i] != 5.0f;
+                    continue;
+                }
+                double light = 0.0;
+                float nearest = INFINITY;
+                uint32_t sum[3] = {};
+                for (size_t s = 0; s < 4; ++s) {
+                    const uint32_t sample = color[s * PIXELS + i];
+                    light += 0.25 * brightness(sample);
+                    nearest = std::min(nearest, depth[s * PIXELS + i]);
+                    for (int c = 0; c < 3; ++c) sum[c] += sample >> (8 * c) & 0xFF;
+                }
+                bool same = buf.db->buffer[i] == nearest && std::fabs(brightness(pixel) / light - 1.0) < 0.02;
+                for (int c = 0; c < 3; ++c) same = same && (pixel >> (8 * c) & 0xFF) == (sum[c] + 2) / 4;
+                wrong += !same;
+                bright += light > 1.02;
+            }
+        }
+    }
+    CHECK(wrong == 0 && outside == 0 && bright > 20000, "4 samples: %d pixels aren't their average, %d others have changed, %d are too bright", wrong, outside, bright);
+}
+
+/**
  * @brief a sun in the background glows, and what a mesh with another kind of shading in front of it looks like doesn't matter
  */
 void test_background_glow() {
@@ -523,5 +583,6 @@ void run_glow_tests() {
     test_lamp();
     test_what_is_bright();
     test_thin_lamp();
+    test_average_of_samples();
     test_background_glow();
 }

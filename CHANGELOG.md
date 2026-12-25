@@ -163,6 +163,7 @@ Each version's section is also the text of its GitHub release.
   normals around it and was turned against its neighbours, so it was lit from the wrong side. Neighbours with matching
   normals now stay wound alike, and such a mesh counts as closed again, which makes its shadow map faster
 - Single pixels in the wrong color at the outlines of closed models, where the back of the model won against its front
+- With MSAA, very bright things glowed too much from up to 7 pixels at the right end of a row in a tile
 - Stripes and dots of shadow where a round surface turns away from the light, above all with normal maps
 - Whether a picture was the same down to the last bit with any number of threads depended on how the compiler joined
   multiplications and additions, which it can do differently in every copy of a loop. The library is built with
