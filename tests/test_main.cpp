@@ -1545,6 +1545,7 @@ constexpr test_group_t GROUPS[] = {
     {"raster", run_raster_tests},
     {"render", run_render_tests},
     {"visible_first", run_visible_first_tests},
+    {"eights", run_eights_tests},
     {"blended", run_blended_tests},
     {"shadow_filter", run_shadow_filter_tests},
     {"unlit", run_unlit_tests},

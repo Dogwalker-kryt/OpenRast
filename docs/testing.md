@@ -20,7 +20,7 @@ library and builds the example against it, and checks that OpenRast draws the sa
 
 ## Drawing
 
-`test_main.cpp`, `test_culling.cpp`, `test_visible_first.cpp`, `test_thread_pool.cpp`, `test_tile_shares.cpp`
+`test_main.cpp`, `test_eights.cpp`, `test_culling.cpp`, `test_visible_first.cpp`, `test_thread_pool.cpp`, `test_tile_shares.cpp`
 
 - Randomly jittered triangle grids and fans around a shared vertex cover every pixel exactly once, on both the float and
   the double path, and every MSAA sample too.
@@ -28,6 +28,9 @@ library and builds the example against it, and checks that OpenRast draws the sa
   whole numbers. A triangle gets into the list of every tile it covers a sample of, and big ones not into those next to them.
 - Tiles of every width from 1 to 40 pixels, with memory around them that crashes the test when anything touches it, get the
   same pixels whether 8 of them are written at once or only those a triangle covers.
+- 8 vertices or triangles at once give the same as one after the other: places, normals and shadow coordinates to the bit, areas with
+  the right sign down to triangles as thin as a hair, the same pixels, the same triangles in the same order and the same tiles. The
+  camera is outside or in the middle of them, and some vertices aren't numbers or are infinitely far away.
 - Interpolation is perspective-correct, and a floor reaching behind the camera is clipped correctly.
 - Mesh building fixes mixed winding and keeps inside-out meshes inside out.
 - Every thread count renders bit-for-bit the same color and depth as one thread, with and without MSAA, with textures,

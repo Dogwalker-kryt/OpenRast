@@ -177,6 +177,7 @@ if(OPENRAST_BUILD_TESTS)
         tests/test_sky.cpp
         tests/test_materials.cpp
         tests/test_thread_pool.cpp
+        tests/test_eights.cpp
         tests/test_visible_first.cpp
         tests/test_blended.cpp
         tests/test_unlit.cpp
@@ -215,6 +216,8 @@ if(OPENRAST_INSTALL)
             PATTERN "renderer_detail.hpp" EXCLUDE
             PATTERN "soft_shadows_detail.hpp" EXCLUDE
             PATTERN "tile_shares.hpp" EXCLUDE
+            PATTERN "triangles8.hpp" EXCLUDE
+            PATTERN "vectors8.hpp" EXCLUDE
             PATTERN "visible_first.hpp" EXCLUDE
             PATTERN "layers.hpp" EXCLUDE
             PATTERN "blended.hpp" EXCLUDE

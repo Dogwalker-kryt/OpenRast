@@ -883,7 +883,7 @@ void soft_look(const soft_shadows_work_t &work, const soft_view_t &view, soft_lo
         scratch.outcodes.resize(mesh.vertex_count());
         frame_t frame = make_depth_frame(mesh, view.view_projection, work.meshes[i].model_matrix, looker->depth.data(), SOFT_MAP_SIZE, &scratch);
         frame.indexes = indexes;
-        transform_vertices(frame, false, &scratch, 0, mesh.vertex_count());
+        scratch.all_outcodes = transform_vertices(frame, false, &scratch, 0, mesh.vertex_count());
         const auto draw = [&](const auto &policy) {
             direct_sink_t<std::decay_t<decltype(policy)>> sink{frame, policy, {0, 0, SOFT_MAP_SIZE - 1, SOFT_MAP_SIZE - 1}, scratch.screen.data()};
             walk_triangles(frame, policy, first, mesh.triangle_count(), sink);

@@ -25,12 +25,12 @@ flowchart TD
 
     subgraph frame["Every frame: renderer_t::render_mesh(), render/renderer.cpp, renderer_detail.hpp<br/>first for what is solid, after the background once more for what is see-through"]
         smap["render_shadow_map(): depth seen from the light<br/>same pipeline, depth only"] -.->|shadows| setup
-        setup["frame setup<br/>MVP, normal matrix, lights"] --> vtx["vertex stage<br/>transform_vertices()"]
-        vtx --> walk["triangle walk<br/>walk_triangles(): reject, clip_triangle()"]
+        setup["frame setup<br/>MVP, normal matrix, lights"] --> vtx["vertex stage, 8 at a time<br/>transform_vertices()"]
+        vtx --> walk["triangle walk, 8 at a time<br/>walk_triangles(): facing, culling, bounds, clip_triangle()"]
         walk -->|1 thread| direct["direct_sink_t: draw right away"]
         walk -->|n threads or msaa| bin["bin_sink_t: sort into 32 / 64 px tiles"]
         bin --> tiles["draw_tile(): every thread its part of the picture"]
-        direct --> fill["shade_and_fill(): facing, culling, bounds"]
+        direct --> fill["shade_and_fill(): varyings, shader"]
         tiles --> fill
         tiles -.->|many layers| visible["find_visible(): which triangle can be seen where<br/>render/visible_first.cpp"]
         visible -.-> raster
@@ -101,6 +101,7 @@ flowchart TD
 | `src/render/tile_shares.*` | Which thread draws which tiles |
 | `src/render/cpus.*` | How many CPUs and cores the process may use |
 | `src/rasterizer/simd/triangle_shaded_avx2.hpp` | The rasterizer: exact edge functions, depth test, interpolation |
+| `src/rasterizer/simd/triangles8.hpp`, `vectors8.hpp` | Facing and pixel bounds of 8 triangles at once, and 8 vectors in and out of the registers |
 | `src/rasterizer/simd/lane_collector.hpp` | Putting pixels from several triangles next to each other |
 | `src/rasterizer/Framebuffer/` | `FB2` color buffer, `DB` depth buffer, PPM output |
 | `src/gtkui/` | The GTK4 window |
@@ -345,21 +346,30 @@ matrix inverse. A model matrix can also mirror. Then front faces go around the o
 
 ### Vertex stage
 
-`transform_vertices()` runs once per vertex, not per triangle corner, and stores its results in `render_scratch_t`,
-which is kept between frames so a frame doesn't allocate:
+`transform_vertices()` runs once per vertex, not per triangle corner, 8 vertices at a time, and stores its results in
+`render_scratch_t`, which is kept between frames so a frame doesn't allocate:
 
-- **Clip coordinates** and an **outcode**: one bit for each frustum plane the vertex is outside of, and one for each
+- An **outcode** from the clip coordinates: one bit for each frustum plane the vertex is outside of, and one for each
   side of the **guard band**, which is four times as far from the center as the screen edges (NDC x, y in [−4, 4]).
-- **Screen coordinates**, unless the vertex is behind the near plane: x and y in pixels, **snapped to 1/16 pixel**
-  (`snap_to_subpixel()`), NDC z for the depth test and 1 / w for perspective correction.
+- **Screen coordinates**: x and y in pixels, **snapped to 1/16 pixel** (`snap_to_subpixel()`), NDC z for the depth test and
+  1 / w for perspective correction. Behind the near plane or outside the guard band x is infinite instead, which tells the next
+  step that this triangle has to be clipped.
 - **View-space normals**, when the shading mode needs them, and **view-space tangents** for normal maps.
 - **Shadow map coordinates**, with shadows: texel x, y and depth as the light sees the vertex (see [Shadows](#shadows)).
 
-With several threads the vertices are transformed in blocks of 4096.
+With several threads the vertices are transformed in blocks of 4096. Clipping needs the clip coordinates of a few corners once
+more and computes them again, one by one, so both ways have to do the same steps in the same order to get the same numbers to
+the bit.
 
 ### Rejecting and clipping
 
-`walk_triangles()` goes through the triangles in mesh order:
+`walk_triangles()` goes through the triangles in mesh order, 8 at a time (`look8_t`). It loads their 24 corners and finds out for
+all of them at once which side is seen, whether that is hidden and which pixels they can cover, see
+[below](#facing-and-culling). In a model with many triangles most of them end here: they show their back, or they are so small
+that they lie between the centers of the pixels. The others go on one by one.
+
+When one of the 8 has a corner at infinity, or when some vertex of the mesh is beyond the far plane, their outcodes are looked at
+one triangle after the other (`walk_one_by_one()`), as are those that are left over at the end:
 
 - If all three vertices are outside the same frustum plane, the triangle can't be visible and is skipped.
 - If any vertex is behind the near plane or outside the guard band, `clip_triangle()` clips it in clip space with
@@ -377,11 +387,16 @@ are drawn. The far plane is at 100 and the model fits in a unit sphere, so this 
 
 ### Facing and culling
 
-`shade_and_fill()` computes the triangle's area from the snapped corners in double (`triangle_area_exact()`). On the
-1/16 grid that is exact, so the facing is never wrong, even for slivers. Triangles without area are dropped, and so are
-those whose side is hidden (`is_hidden()`). Otherwise `facing` is +1 or −1 and multiplies the normals, which gives
-two-sided lighting: an open model seen from inside is lit on the side you see. It is a multiplication and not a branch
-because the facing is random from one triangle to the next and a branch would mispredict.
+The area of a triangle says which side is seen. `visible_bounds()` computes it from the snapped corners in double
+(`triangle_area_exact()`). On the 1/16 grid that is exact, so the facing is never wrong, even for slivers. For 8 triangles at
+once there is only room for floats (`triangle_areas()`), and the product of two of them doesn't always fit into a float. But what
+is missing does, and a fused multiply-add gives it exactly. With that added to the difference of the two products the sign is
+right however close they are. An area that is off in its last bits says so, and is computed in double when its triangle gets
+drawn.
+
+Triangles without area are dropped, and so are those whose side is hidden (`is_hidden()`). In `shade_and_fill()` `facing` is then
++1 or −1 and multiplies the normals, which gives two-sided lighting: an open model seen from inside is lit on the side you see.
+It is a multiplication and not a branch because the facing is random from one triangle to the next and a branch would mispredict.
 
 Which sides are hidden is decided once per call (`hide_sides()`). With `CULLING_AUTO` these are the sides one-sided
 materials don't have, and the back faces of closed pieces without cutouts, as long as no vertex is in front of the near
@@ -392,9 +407,9 @@ pixels at outlines do change: where a front and a back face meet, snapping moves
 with them, so the back could win. Those single pixels in the wrong color are gone. With `CULLING_ON` every back face
 is dropped, whatever is known about it.
 
-`triangle_pixel_bounds()` then finds the pixels whose centers can be inside the triangle, clamped to the screen or the
-tile. Tiny triangles often cover no pixel center at all and end here. With MSAA it looks for pixels with any sample
-inside, which reach up to 6/16 pixel further.
+`triangle_pixel_bounds()`, or `pixel_bounds8()` for 8 triangles, then finds the pixels whose centers can be inside the triangle,
+clamped to the screen or the tile. Tiny triangles often cover no pixel center at all and end here. With MSAA it looks for pixels
+with any sample inside, which reach up to 6/16 pixel further.
 
 ### Rasterizing
 
@@ -946,13 +961,15 @@ threads, or with MSAA:
 1. **Vertex stage** in blocks of 4096 vertices on all threads.
 2. **Binning**: the triangles are split into consecutive ranges, at least 1024 triangles and at most 4 per thread.
    Each range is walked by one thread, which rejects, clips, leaves out hidden sides and computes bounds as above and then appends the
-   triangle's index to the list of every tile it reaches (`bin_sink_t`): those its bounds touch, without the ones in the
-   corners of a big box, which `classify_block()` finds on the outer side of an edge. Clipped triangles are stored with
-   their corners and varyings. Tiles are 64 × 64 pixels, or 32 × 32 when the screen would get fewer than 256 tiles.
+   triangle's index to the list of every tile it reaches (`bin_sink_t`). For small triangles that is a single one, and its number
+   comes from the bounds of 8 triangles at once. Others get into those their bounds touch, without the ones in the corners of a
+   big box, which `classify_block()` finds on the outer side of an edge. Clipped triangles are stored with their corners and
+   varyings. Tiles are 64 × 64 pixels, or 32 × 32 when the screen would get fewer than 256 tiles.
 3. **Sharing**: every thread gets a part of the tiles, see [below](#tiles-stay-with-their-thread). Each range remembers
    which tiles it used, so a small mesh costs nothing for the empty ones.
 4. **Drawing**: each thread goes through its tiles, clears each one when the call clears, and draws its triangles range by
-   range, which is mesh order. Tiles side by side that only have to be cleared are cleared in one go. With MSAA it then
+   range, which is mesh order, and again looks for the pixels of 8 of them at once, now those in the tile. Tiles side by side that
+   only have to be cleared are cleared in one go. With MSAA it then
    resolves the tile. When all tiles together got at most 64 triangles (`INLINE_TILE_ENTRIES`), the calling thread
    draws them alone.
 
