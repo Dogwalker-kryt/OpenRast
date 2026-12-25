@@ -75,6 +75,8 @@ struct texture_t {
     // left out, as if it had a hole there. 0 for a texture whose alpha doesn't matter. set it before
     // texture_keep_coverage()
     float alpha_cutoff = 0.0f;
+    // it belongs to something see-through (material_t::blended), and its alpha says how much of what is behind that it hides
+    bool see_through = false;
     texture_sampler_t sampler;
 };
 

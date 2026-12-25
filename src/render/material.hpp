@@ -42,6 +42,10 @@ struct mtl_material_t {
     // when it has an alpha channel
     mtl_map_t alpha_map;
 
+    // d: how much of what is behind it the material hides, 1 = everything. below that it is blended, see material_t. without a d
+    // it is what Tr leaves of 1. some programs mix the two up, so a Tr of 1 alone doesn't make anything vanish
+    float alpha = 1.0f;
+
     // how it reflects light, see surface_t. Pr and Pm say it. most files are older and only have Ns, the exponent of a
     // highlight: roughness is (2 / (Ns + 2))^(1/4) then, the microfacets with a highlight as wide. Blender turns its
     // roughness into Ns, and in reflecting materials (illum 3 and 6) its metallic into Ka, with formulas of its own, they
@@ -99,6 +103,10 @@ struct material_t {
     // a cutout material, leaves and fences for example: where the alpha of its texture is less than this (from 0 to
     // 1) the surface is left out. 0 = the alpha doesn't matter. it takes a texture, without one the surface is solid
     float alpha_cutoff = 0.0f;
+    // see-through: glass, smoke or something that fades away. alpha is how much it hides of what is behind it, from 0 to 1, times
+    // the alpha of its texture and of the vertices. alpha_cutoff doesn't matter then
+    bool blended = false;
+    float alpha = 1.0f; // only of a blended one
     // it can only be seen from the front, the side its corners go around counterclockwise on. glTF materials are like that
     // unless they are doubleSided, those of obj files never
     bool one_sided = false;

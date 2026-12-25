@@ -240,10 +240,12 @@ void walk_cells(const soft_shadows_t &soft, const soft_part_t &part, const Visit
     const soft_cells_t cells(soft);
     const float front = is_mirrored(m.model_matrix) ? -1.0f : 1.0f;
     const bool holes = m.mesh->has_cutouts();
+    const uint8_t *known = m.mesh->triangle_sides.empty() ? nullptr : m.mesh->triangle_sides.data();
     cut_piece_t out;
     soft_piece_t &piece = out.piece;
     piece.mesh = part.mesh;
     for (size_t t = part.first; t < part.last; ++t) {
+        if (known && known[t] & SIDE_NO_SHADOW) continue; // light goes through
         const soft_triangle_t triangle(soft, m, indexes + t * 3);
         if (triangle.cuts == 0) continue;
         vec3f_t n[3];

@@ -2,8 +2,8 @@
  * @file
  * @brief what the model fuzzers do with a mesh they could build: render it into a small framebuffer with 2 threads,
  *        the flag byte of the input picks the shading, culling, filter, camera, lights, shadows, the background and the
- *        glow. the tests run it with every flag byte. only a few of them have soft shadows, those take longer than all the
- *        rest
+ *        glow. with a background what is see-through comes after it, in a call of its own. the tests run it with every flag
+ *        byte. only a few of them have soft shadows, those take longer than all the rest
  */
 #pragma once
 
@@ -65,6 +65,7 @@ inline void fuzz_render(const openrast::mesh_t &mesh, const uint8_t flags) {
         settings.soft_shadows = &soft;
     }
     const color_t clear = 0xFF000000u;
+    if (background) settings.parts = PARTS_SOLID;
     renderer.render_mesh(fb, db, &mesh, &matrix, &camera, &settings, &clear);
 
     // noise of any brightness behind it, with and without a ground
@@ -81,6 +82,8 @@ inline void fuzz_render(const openrast::mesh_t &mesh, const uint8_t flags) {
         ground.eye = (flags & 8) ? 1.5f : 0.0f;
         if (flags & 16) ground.shadow = {0.9f, 0.6f, 0.3f};
         renderer.render_background(fb, db, &noise, &camera, &settings, on_ground ? &ground : nullptr);
+        settings.parts = PARTS_BLENDED;
+        renderer.render_mesh(fb, db, &mesh, &matrix, &camera, &settings, nullptr);
     }
     renderer.render_glow(fb, &settings);
 }

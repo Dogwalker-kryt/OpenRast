@@ -287,6 +287,65 @@ void fill_background(const background_frame_t &frame, const openrast::simd::samp
     }
 }
 
+/**
+ * @brief draws the solid triangles of a mesh with every kind of shading but SHADE_PBR
+ * @param tiled, clear_color, samples see render_state_t::draw()
+ */
+void draw_solid(const frame_t &frame, const render_settings_t &settings, const tile_grid_t &grid, const bool tiled, const color_t *clear_color,
+                msaa_buffers_t *samples, const light8_t &light8, render_state_t *state) {
+    const auto draw = [&](const auto &policy) { state->draw(frame, policy, grid, tiled, clear_color, samples); };
+    // the same policy with and without shadows, make(std::true_type) gives the one with
+    const auto draw_lit = [&](const auto make) {
+        if (frame.shadows) {
+            draw(make(std::true_type{}));
+        } else {
+            draw(make(std::false_type{}));
+        }
+    };
+
+    const mesh_t &mesh = *frame.mesh;
+    const frame_lights_t &lights = frame.lights;
+    const vec3f_t uniform_rgb = mesh.uniform_rgb;
+    const shadow8_t *shadow = &frame.shadow;
+
+    if (mesh.textured() && (settings.shade == SHADE_FLAT || settings.shade == SHADE_SMOOTH)) {
+        // textures come out of the sampler from 0 to 255, the base color takes the / 255
+        const textured_draw_t textured = {state, &frame, &grid, tiled, clear_color, samples,
+                                          settings.shade == SHADE_SMOOTH, frame.tangents, !mesh.uniform_color, settings.filter,
+                                          _mm256_set1_ps(uniform_rgb.x / 255.0f), _mm256_set1_ps(uniform_rgb.y / 255.0f),
+                                          _mm256_set1_ps(uniform_rgb.z / 255.0f), &light8};
+        if (frame.shadows) {
+            draw_textured<true>(textured);
+        } else {
+            draw_textured<false>(textured);
+        }
+        return;
+    }
+
+    switch (settings.shade) {
+        case SHADE_FLAT:
+            draw_lit([](auto s) { return flat_policy_t<decltype(s)::value>{}; });
+            break;
+
+        case SHADE_SMOOTH:
+            if (mesh.uniform_color) {
+                draw_lit([&](auto s) { return smooth_policy_t<false, decltype(s)::value>{{lights, uniform_rgb, shadow}}; });
+            } else {
+                draw_lit([&](auto s) { return smooth_policy_t<true, decltype(s)::value>{{lights, uniform_rgb, shadow}}; });
+            }
+            break;
+
+        case SHADE_NORMALS:
+        default:
+            if (frame.cutouts) {
+                draw(normals_cutout_policy_t{settings.filter});
+            } else {
+                draw(normals_policy_t{});
+            }
+            break;
+    }
+}
+
 } // namespace
 
 struct renderer_t::state_t : render_state_t {
@@ -322,7 +381,7 @@ void renderer_t::render_shadow_map(shadow_map_t *map, const mesh_t *mesh, const 
     }
 
     // what reaches out of the map towards the light is cut off, its back throws the shadow then
-    if (state_->transform(frame, false)) frame.hidden[1] = 0;
+    if (state_->transform(frame, false, 0, mesh->vertex_count())) frame.hidden[1] = SIDE_NO_SHADOW;
     const bool threaded = state_->pool.size() > 1;
     if (!threaded && clear) std::fill(map->depth.begin(), map->depth.end(), INFINITY);
     if (frame.cutouts) {
@@ -389,7 +448,9 @@ void renderer_t::render_mesh(openrast::FB2 *fb, openrast::DB *db, const mesh_t *
     const pixel_rect_t screen = {0, 0, static_cast<int32_t>(fb->width) - 1, static_cast<int32_t>(fb->height) - 1};
     const tile_grid_t grid = tile_grid_t::make(screen);
 
-    const size_t triangle_count = mesh->triangle_count();
+    const size_t solid = settings->parts == PARTS_BLENDED ? 0 : mesh->solid_triangles();
+    const size_t blended = settings->parts == PARTS_SOLID ? 0 : mesh->blended_triangles;
+    const size_t triangle_count = solid + blended;
     const size_t pixels = static_cast<size_t>(fb->width) * fb->height;
 
     frame_t frame{};
@@ -442,9 +503,9 @@ void renderer_t::render_mesh(openrast::FB2 *fb, openrast::DB *db, const mesh_t *
         openrast::clear_DB(db, INFINITY);
     }
 
-    if (triangle_count == 0) {
+    if (solid == 0) {
         if (tiled && clear_color) state_->clear(frame, grid, *clear_color);
-        return;
+        if (blended == 0) return;
     }
 
     const float aspect = static_cast<float>(fb->width) / static_cast<float>(fb->height);
@@ -455,6 +516,8 @@ void renderer_t::render_mesh(openrast::FB2 *fb, openrast::DB *db, const mesh_t *
     frame.mesh = mesh;
     frame.cutouts = mesh->has_cutouts();
     frame.indexes = mesh->indexes.data();
+    frame.first = 0;
+    frame.last = solid;
     frame.scratch = &state_->scratch;
     frame.half_width = static_cast<float>(fb->width) * 0.5f;
     frame.half_height = static_cast<float>(fb->height) * 0.5f;
@@ -491,68 +554,33 @@ void renderer_t::render_mesh(openrast::FB2 *fb, openrast::DB *db, const mesh_t *
         frame.shadow = shadow_lookup(*map);
     }
 
-    const bool cut = state_->transform(frame, settings->shade != SHADE_FLAT);
+    // a few panes of glass in a big mesh have their vertices at its end
+    const size_t first_vertex = solid == 0 ? *std::min_element(mesh->indexes.end() - static_cast<ptrdiff_t>(blended * 3), mesh->indexes.end()) : 0;
+    const bool cut = state_->transform(frame, settings->shade != SHADE_FLAT, first_vertex, mesh->vertex_count());
     hide_sides(frame, settings->culling, cut);
 
     msaa_buffers_t *samples = use_msaa ? &msaa : nullptr;
-    if (pbr) {
-        const pbr_frame_t pbr_frame = make_pbr_frame(frame, camera, *settings, environment_to_view(camera, *settings), projection);
-        make_pbr_surfaces(*mesh, &state_->surfaces);
-        draw_pbr({state_.get(), &frame, &grid, tiled, clear_color, samples, &pbr_frame});
-        return;
-    }
-
-    const auto draw = [&](const auto &policy) { state_->draw(frame, policy, grid, tiled, clear_color, samples); };
-    // the same policy with and without shadows, make(std::true_type) gives the one with
-    const auto draw_lit = [&](const auto make) {
-        if (frame.shadows) {
-            draw(make(std::true_type{}));
-        } else {
-            draw(make(std::false_type{}));
-        }
+    // the see-through triangles come after the solid ones, on top of what is there by then
+    const auto draw_see_through = [&](const light8_t *light8, const pbr_frame_t *pbr_frame) {
+        frame.first = mesh->solid_triangles();
+        frame.last = mesh->triangle_count();
+        const blended_draw_t layers = {state_.get(), &frame, &grid, samples, settings->shade, settings->filter, settings->glow > 0.0f, light8, pbr_frame};
+        pbr_frame ? draw_blended_pbr(layers) : draw_blended(layers);
     };
 
-    const light8_t light8(frame.lights);
-    const frame_lights_t &lights = frame.lights;
-    const vec3f_t uniform_rgb = mesh->uniform_rgb;
-    const shadow8_t *shadow = &frame.shadow;
-
-    if (mesh->textured() && lit_mode) {
-        // textures come out of the sampler from 0 to 255, the base color takes the / 255
-        const textured_draw_t textured = {state_.get(), &frame, &grid, tiled, clear_color, samples,
-                                          settings->shade == SHADE_SMOOTH, frame.tangents, !mesh->uniform_color, settings->filter,
-                                          _mm256_set1_ps(uniform_rgb.x / 255.0f), _mm256_set1_ps(uniform_rgb.y / 255.0f),
-                                          _mm256_set1_ps(uniform_rgb.z / 255.0f), &light8};
-        if (frame.shadows) {
-            draw_textured<true>(textured);
-        } else {
-            draw_textured<false>(textured);
-        }
+    if (pbr) {
+        pbr_frame_t pbr_frame = make_pbr_frame(frame, camera, *settings, environment_to_view(camera, *settings), projection);
+        make_pbr_surfaces(*mesh, &state_->surfaces);
+        if (solid > 0) draw_pbr({state_.get(), &frame, &grid, tiled, clear_color, samples, &pbr_frame});
+        // the layers get mixed as light, and that is only known when they keep how bright they are
+        pbr_frame.glow = _mm256_set1_epi32(-1);
+        if (blended > 0) draw_see_through(nullptr, &pbr_frame);
         return;
     }
 
-    switch (settings->shade) {
-        case SHADE_FLAT:
-            draw_lit([](auto s) { return flat_policy_t<decltype(s)::value>{}; });
-            break;
-
-        case SHADE_SMOOTH:
-            if (mesh->uniform_color) {
-                draw_lit([&](auto s) { return smooth_policy_t<false, decltype(s)::value>{{lights, uniform_rgb, shadow}}; });
-            } else {
-                draw_lit([&](auto s) { return smooth_policy_t<true, decltype(s)::value>{{lights, uniform_rgb, shadow}}; });
-            }
-            break;
-
-        case SHADE_NORMALS:
-        default:
-            if (frame.cutouts) {
-                draw(normals_cutout_policy_t{settings->filter});
-            } else {
-                draw(normals_policy_t{});
-            }
-            break;
-    }
+    const light8_t light8(frame.lights);
+    if (solid > 0) draw_solid(frame, *settings, grid, tiled, clear_color, samples, light8, state_.get());
+    if (blended > 0) draw_see_through(&light8, nullptr);
 }
 
 } // namespace openrast

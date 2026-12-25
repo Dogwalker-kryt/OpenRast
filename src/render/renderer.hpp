@@ -60,9 +60,23 @@ const char *culling_name(culling_t culling);
  */
 bool culling_parse(const char *name, culling_t *culling);
 
+/**
+ * @brief which triangles of a mesh get drawn
+ */
+enum mesh_parts_t : uint8_t {
+    PARTS_ALL,     // first the solid ones, then those something can be seen through (mesh_t::blended_triangles)
+    PARTS_SOLID,   // only the solid ones
+    PARTS_BLENDED, // only the others. everything that can be seen through them has to be there already
+    PARTS_COUNT
+};
+
 struct render_settings_t {
     shade_mode_t shade = SHADE_SMOOTH;
     culling_t culling = CULLING_AUTO;
+    // glass, smoke and the like can only be mixed with what is behind it once that has been drawn. with a single mesh and no
+    // background PARTS_ALL takes care of it. else draw PARTS_SOLID of all meshes, then the background, then PARTS_BLENDED of all
+    // meshes, from the farthest to the nearest. the triangles of a mesh can come in any order, every pixel sorts them
+    mesh_parts_t parts = PARTS_ALL;
     texture_filter_t filter = FILTER_TRILINEAR;
     // smooth and pbr shading: the normal maps of the materials (mesh_t::tangents) bump the surface. false draws it as
     // if there were none
@@ -150,8 +164,9 @@ public:
      *        mapping of SHADE_PBR. the lights that have a disc can be seen
      * @param ground null = none. a model that stands on it throws the shadows of settings->shadows onto it, and those of
      *        settings->soft_shadows when they were made for ground at that height
-     * @note call it after the last render_mesh() of a frame, then the pixels behind the meshes cost nothing. after
-     *       draws with msaa it fills the samples no mesh covers and resolves them, so the edges stay smooth
+     * @note call it after the last render_mesh() of a frame, then the pixels behind the meshes cost nothing. only what is
+     *       see-through comes after it (PARTS_BLENDED). after draws with msaa it fills the samples no mesh covers and resolves
+     *       them, so the edges stay smooth
      */
     void render_background(openrast::FB2 *fb, const openrast::DB *db, const hdr_image_t *panorama, const camera_t *camera,
                            const render_settings_t *settings, const ground_t *ground = nullptr);

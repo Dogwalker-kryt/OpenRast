@@ -1435,11 +1435,14 @@ void test_every_setting() {
     library.materials[0].normal_image = 1;
     library.materials[0].alpha_cutoff = 0.4f;
     library.materials[0].surface = {1.0f, 0.4f, {0.2f, 0.1f, 0.0f}, 0, 0};
-    mesh_t with_materials, without, nothing;
+    mesh_t with_materials, without, see_through, nothing;
     CHECK(mesh_build(&model, &library, MESH_DEFAULT_CREASE_ANGLE, &with_materials) && mesh_build(&model, nullptr, 0.0f, &without), "every setting: build failed");
+    library.materials[0].blended = library.materials[1].blended = true;
+    library.materials[1].alpha = 0.6f;
+    CHECK(mesh_build(&model, &library, MESH_DEFAULT_CREASE_ANGLE, &see_through) && see_through.blended_triangles == 4, "every setting: build failed");
     obj_free(&model);
     for (int flags = 0; flags < 256; ++flags) {
-        for (const mesh_t *mesh : {&with_materials, &without, &nothing}) fuzz_render(*mesh, static_cast<uint8_t>(flags));
+        for (const mesh_t *mesh : {&with_materials, &without, &see_through, &nothing}) fuzz_render(*mesh, static_cast<uint8_t>(flags));
     }
 }
 
@@ -1480,6 +1483,7 @@ constexpr test_group_t GROUPS[] = {
     {"raster", run_raster_tests},
     {"render", run_render_tests},
     {"visible_first", run_visible_first_tests},
+    {"blended", run_blended_tests},
     {"tile_shares", run_tile_share_tests},
     {"image", run_image_tests},
     {"texture", run_texture_tests},

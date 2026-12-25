@@ -74,7 +74,14 @@ Each version's section is also the text of its GitHub release.
   too. MSAA smooths the edges of the holes like the edges of triangles, with one texture sample per pixel. The smaller
   mip levels of a cutout texture keep about as much of it solid as the full size one (`texture_keep_coverage()`), so
   grass, leaves and fences don't thin out and vanish in the distance. Triangles without a cutout run their own copy of
-  the pixel loop and are as fast as before. glTF's `BLEND` is drawn solid, with a warning
+  the pixel loop and are as fast as before
+- Glass, smoke and other things that let through what is behind them: `alphaMode` `BLEND` in glTF files with the alphas of
+  their textures and vertices, `d` or `Tr` in MTL files, also together with `map_d`. In the library it is
+  `material_t::blended` and `material_t::alpha`. Every pixel keeps all layers in front of the nearest solid thing, up to 255,
+  and mixes them from the farthest to the nearest. So neither the triangles nor the parts of a model have to be sorted, and
+  surfaces that cut through each other look right. With physically based shading light gets mixed, from before the tone
+  mapping: a lamp behind glass still shines and glows. Where another mesh or a background can be seen through a mesh, draw
+  its solid parts first and the others last (`render_settings_t::parts`)
 - Culling that only leaves out what can't be seen, now the default: `-cull auto`, `CULLING_AUTO` in the library. When a model
   is loaded OpenRast finds out which of its connected parts are closed; as long as the camera is outside of them, their back
   faces are hidden and don't get drawn. Frames of closed models are 1.3 to 1.8 times as fast, open ones look as before.

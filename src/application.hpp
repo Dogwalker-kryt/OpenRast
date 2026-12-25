@@ -556,6 +556,7 @@ inline void rasterize_frame(application_t *state) {
 
         // the renderer clears its tiles itself, every thread its own
         const color_t clear_color = BLACK;
+        settings.parts = PARTS_SOLID;
         state->renderer->render_mesh(state->frame_buffer_, state->depth_buffer, &state->mesh, &state->model_matrix,
                                      &state->camera, &settings, &clear_color);
         if (background_visible(state)) {
@@ -571,6 +572,10 @@ inline void rasterize_frame(application_t *state) {
             state->renderer->render_mesh(state->frame_buffer_, state->depth_buffer, &state->floor_mesh, &identity,
                                          &state->camera, &settings, nullptr);
         }
+        // glass comes last: everything else can be seen through it
+        settings.parts = PARTS_BLENDED;
+        state->renderer->render_mesh(state->frame_buffer_, state->depth_buffer, &state->mesh, &state->model_matrix,
+                                     &state->camera, &settings, nullptr);
         state->renderer->render_glow(state->frame_buffer_, &settings);
         return;
     }

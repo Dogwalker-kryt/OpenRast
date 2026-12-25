@@ -32,6 +32,8 @@ SMALL_MODELS = [
 SMALL_MTL = (b"newmtl a\nKd 1 0 0\nmap_Kd -s 2 2 1 -o 0.5 0 0 x.png\nbump -bm 2.5 h.png\nmap_d -imfchan r -s 0.4 1 1 x.png\n"
              b"Pr 0.4\nPm 1\nKe 0.5 0 2\nmap_Ke x.png\n"
              b"newmtl b\nKd 0.2 1 1\nnorm n.png\nKs 0.5 0.5 0.5\nNs 30\nillum 3\nKa 1 1 1\nmap_Pr -imfchan g x.png\nmap_Pm x.png\n")
+SEE_THROUGH_MTL = (b"newmtl a\nKd 1 0 0\nd 0.4\nPr 0.1\nKe 3 0 9\n"
+                   b"newmtl b\nKd 0.2 1 1\nTr 0.1\nmap_d x.png\nnorm n.png\n")
 
 
 HDR_HEADER = b"#?RADIANCE\n# made by hand\nFORMAT=32-bit_rle_rgbe\nEXPOSURE=1.0\n\n"
@@ -165,6 +167,26 @@ def gltf_seeds(png):
     g.doc["extensionsUsed"] = g.doc["extensionsRequired"] = ["KHR_mesh_quantization", "KHR_materials_pbrSpecularGlossiness"]
     files += [g.gltf()]
 
+    # panes behind each other: with one alpha, with alphas of its vertices, and with an image that fades
+    g = Gltf()
+    texcoord = g.accessor("f", [0, 0, 1, 0, 0, 1], 5126, 3, "VEC2")
+    colors = g.accessor("B", [255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 0], 5121, 3, "VEC4", normalized=True)
+    fading = rgba_png(3, 1, [(200, 100, 50, 255), (100, 200, 50, 120), (50, 100, 200, 0)])
+    g.add("textures", {"source": g.add("images", {"bufferView": g.view(fading), "mimeType": "image/png"})})
+    g.add("materials", {"pbrMetallicRoughness": {"baseColorFactor": [0.9, 0.9, 1, 0.3], "roughnessFactor": 0.1}, "alphaMode": "BLEND", "doubleSided": True})
+    g.add("materials", {"alphaMode": "BLEND", "emissiveFactor": [1, 1, 1], "extensions": {"KHR_materials_emissive_strength": {"emissiveStrength": 9}}})
+    g.add("materials", {"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}, "alphaMode": "BLEND"})
+    panes = []
+    for i in range(12):
+        z = i % 5 * 0.2
+        position = g.accessor("f", [0, 0, z, 1, 0, z + 0.3, 0, 1, z], 5126, 3, "VEC3")
+        panes.append({"attributes": {"POSITION": position, "TEXCOORD_0": texcoord, "COLOR_0": colors}, "material": i % 3})
+    g.add("meshes", {"primitives": panes})
+    g.add("nodes", {"mesh": 0})
+    g.add("scenes", {"nodes": [0]})
+    g.doc["extensionsUsed"] = ["KHR_materials_emissive_strength"]
+    files += [g.glb()]
+
     # every map a material can have, in images of different sizes: metallic and roughness, specular and glossiness, and
     # triangles without a material
     g = Gltf()
@@ -207,7 +229,7 @@ def main():
     models = 0
     mtl = b"\n".join(open(p, "rb").read() for p in sorted(glob.glob(os.path.join(DATA, "**", "*.mtl"), recursive=True)))
     inputs = [(open(p, "rb").read(), mtl) for p in sorted(glob.glob(os.path.join(DATA, "**", "*.obj"), recursive=True))]
-    inputs += [(m, SMALL_MTL) for m in SMALL_MODELS]
+    inputs += [(m, small) for small in (SMALL_MTL, SEE_THROUGH_MTL) for m in SMALL_MODELS]
     for obj, mtl_text in inputs:
         for flags in (0x00, 0x23, 0x5A, 0x81, 0xFF, 0x16, 0x87):  # 0x5A, 0x16 and 0x87 with shadows
             with open(os.path.join(OUT, "model", "%03d" % models), "wb") as f:

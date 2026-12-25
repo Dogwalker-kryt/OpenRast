@@ -9,6 +9,7 @@
 
 #include "renderer.hpp"
 #include "glow.hpp"
+#include "layers.hpp"
 #include "pbr.hpp"
 #include "shading.hpp"
 #include "../rasterizer/simd/triangle_shaded_avx2.hpp"
@@ -151,6 +152,7 @@ struct frame_t {
     const mesh_t *mesh;
     bool cutouts;            // mesh->has_cutouts()
     const uint32_t *indexes; // those of the mesh, or as many others
+    size_t first, last;      // the triangles that get drawn are [first, last)
     const render_scratch_t *scratch;
     mat4f_t mvp;
     mat3f_t normal_matrix; // model space -> view space (that of the environment for SHADE_PBR), without the scale
@@ -295,6 +297,8 @@ inline frame_t make_depth_frame(const mesh_t &mesh, const mat4f_t &view_projecti
     frame.mesh = &mesh;
     frame.cutouts = mesh.has_cutouts();
     frame.indexes = mesh.indexes.data();
+    frame.first = 0;
+    frame.last = mesh.triangle_count();
     frame.scratch = scratch;
     frame.mvp = mat4f_mul(view_projection, model_matrix);
     frame.half_width = static_cast<float>(size) * 0.5f;
@@ -303,7 +307,8 @@ inline frame_t make_depth_frame(const mesh_t &mesh, const mat4f_t &view_projecti
     // cutout textures too (the light comes in through their holes), and one-sided materials
     frame.mirrored = is_mirrored(model_matrix);
     find_sides(frame);
-    frame.hidden[1] = SIDE_BACK_HIDDEN;
+    frame.hidden[0] = SIDE_NO_SHADOW;
+    frame.hidden[1] = SIDE_NO_SHADOW | SIDE_BACK_HIDDEN;
     return frame;
 }
 
@@ -1025,7 +1030,7 @@ static_assert(1 << TILE_SHIFT_BIG == LARGEST_TILE, "the size of the buffers for 
 constexpr size_t MIN_BIG_TILES = 256;
 
 // most varyings a policy can have, clipped triangles store them in the bins
-constexpr int MAX_VARYINGS = 14;
+constexpr int MAX_VARYINGS = 15;
 
 // bin entries are triangle indexes, or with this bit set an index into bin_chunk_t::clipped
 constexpr uint32_t CLIPPED_BIT = 1u << 31;
@@ -1320,12 +1325,13 @@ inline void resolve_samples(const frame_t &frame, const pixel_rect_t &rect) {
 }
 
 /**
- * @brief what a thread needs for the tiles it draws in two steps, kept from frame to frame
+ * @brief what a thread needs for the tiles it draws in two steps and for those with something see-through, kept from frame to frame
  */
 struct alignas(64) tile_scratch_t {
     std::vector<tile_triangle_t> triangles;
     std::vector<seen_pixels_t> seen;
     tile_owners_t owners;
+    tile_layers_t layers;
 };
 
 /**
@@ -1470,6 +1476,7 @@ struct render_state_t {
     std::vector<bin_chunk_t> chunks;
     std::vector<uint32_t> tile_triangles; // how many there are in every tile
     std::vector<uint32_t> used_tiles;     // the tiles that have some
+    size_t tile_entries = 0;              // how many there are in all tiles together
     tile_shares_t picture_shares;
     tile_shares_t shadow_shares;          // a shadow map has other tiles
     std::vector<tile_scratch_t> tile_scratch; // one per thread
@@ -1480,10 +1487,10 @@ struct render_state_t {
     explicit render_state_t(const unsigned threads) : pool(threads) {}
 
     /**
-     * @brief transforms the vertices of frame.mesh into scratch, on all threads
-     * @return whether some of the mesh is nearer than the near plane or behind the camera
+     * @brief transforms the vertices [first, last) of frame.mesh into scratch, on all threads
+     * @return whether some of them are nearer than the near plane or behind the camera
      */
-    bool transform(const frame_t &frame, const bool need_normals) {
+    bool transform(const frame_t &frame, const bool need_normals, const size_t first, const size_t last) {
         const size_t vertex_count = frame.mesh->vertex_count();
         scratch.screen.resize(vertex_count);
         scratch.outcodes.resize(vertex_count);
@@ -1492,20 +1499,20 @@ struct render_state_t {
         if (frame.tangents) scratch.tangents.resize(vertex_count);
 
         if (pool.size() > 1) {
-            const size_t blocks = (vertex_count + VERTEX_BLOCK - 1) / VERTEX_BLOCK;
+            const size_t blocks = (last - first + VERTEX_BLOCK - 1) / VERTEX_BLOCK;
             std::atomic<bool> cut{false};
             pool.parallel_for(blocks, [&](const size_t block, unsigned) {
-                const size_t first = block * VERTEX_BLOCK;
-                const uint16_t codes = transform_vertices(frame, need_normals, &scratch, first, std::min(first + VERTEX_BLOCK, vertex_count));
+                const size_t from = first + block * VERTEX_BLOCK;
+                const uint16_t codes = transform_vertices(frame, need_normals, &scratch, from, std::min(from + VERTEX_BLOCK, last));
                 if (codes & OUT_NEAR) cut.store(true, std::memory_order_relaxed);
             });
             return cut.load(std::memory_order_relaxed);
         }
-        return (transform_vertices(frame, need_normals, &scratch, 0, vertex_count) & OUT_NEAR) != 0;
+        return (transform_vertices(frame, need_normals, &scratch, first, last) & OUT_NEAR) != 0;
     }
 
     /**
-     * @brief draws the triangles of frame.mesh, their vertices transformed already
+     * @brief draws the triangles [frame.first, frame.last) of frame.mesh, their vertices transformed already
      * @param tiled bin the triangles into the tiles of grid and draw tile by tile, else draw them right away
      * @param clear_color clears the tiles first when set
      * @param samples the msaa planes, null without msaa
@@ -1513,15 +1520,40 @@ struct render_state_t {
     template <typename Policy>
     void draw(const frame_t &frame, const Policy &policy, const tile_grid_t &grid, const bool tiled, const color_t *clear_color,
               msaa_buffers_t *samples) {
-        const size_t triangle_count = frame.mesh->triangle_count();
         if (!tiled) {
             with_collector(frame, policy, [&](const Policy &p) {
                 direct_sink_t<Policy> sink{frame, p, grid.screen, scratch.screen.data()};
-                walk_triangles(frame, p, 0, triangle_count, sink);
+                walk_triangles(frame, p, frame.first, frame.last, sink);
             });
             return;
         }
 
+        const size_t chunk_count = bin(frame, policy, grid);
+        const auto draw_one = [&](const size_t tile, const unsigned thread) {
+            draw_tile(frame, policy, chunks, chunk_count, grid, tile, clear_color, samples, &tile_scratch[thread]);
+        };
+        if (clear_color) {
+            draw_tiles(frame, grid, clear_color, draw_one);
+        } else {
+            draw_used_tiles(frame, grid, draw_one);
+        }
+    }
+
+    /**
+     * @brief clears every tile, all there is to do for a mesh without triangles
+     */
+    void clear(const frame_t &frame, const tile_grid_t &grid, const color_t color) {
+        forget_tiles(grid);
+        draw_tiles(frame, grid, &color, [](size_t, unsigned) {});
+    }
+
+    /**
+     * @brief sorts the triangles [frame.first, frame.last) into the tiles of grid, for draw_used_tiles()
+     * @return how many of chunks they are in
+     */
+    template <typename Policy>
+    size_t bin(const frame_t &frame, const Policy &policy, const tile_grid_t &grid) {
+        const size_t triangle_count = frame.last - frame.first;
         const size_t max_chunks = static_cast<size_t>(pool.size()) * CHUNKS_PER_THREAD;
         const size_t chunk_count = std::clamp<size_t>((triangle_count + MIN_CHUNK_TRIANGLES - 1) / MIN_CHUNK_TRIANGLES, 1, max_chunks);
         const size_t chunk_size = (triangle_count + chunk_count - 1) / chunk_count;
@@ -1532,38 +1564,34 @@ struct render_state_t {
             chunk.reset(grid.count());
             bin_sink_t<Policy> sink{frame, grid, chunk, scratch.screen.data()};
             const size_t first = c * chunk_size;
-            walk_triangles(frame, policy, std::min(first, triangle_count), std::min(first + chunk_size, triangle_count), sink);
+            walk_triangles(frame, policy, frame.first + std::min(first, triangle_count), frame.first + std::min(first + chunk_size, triangle_count), sink);
         });
 
         forget_tiles(grid);
-        size_t total = 0;
+        tile_entries = 0;
         for (size_t c = 0; c < chunk_count; ++c) {
             for (const uint32_t tile : chunks[c].used) {
                 if (tile_triangles[tile] == 0) used_tiles.push_back(tile);
                 const size_t entries = chunks[c].tiles[tile].entries.size();
                 tile_triangles[tile] += static_cast<uint32_t>(entries);
-                total += entries;
+                tile_entries += entries;
             }
         }
-
         if (tile_scratch.size() < pool.size()) tile_scratch.resize(pool.size());
-        const auto draw_one = [&](const size_t tile, const unsigned thread) {
-            draw_tile(frame, policy, chunks, chunk_count, grid, tile, clear_color, samples, &tile_scratch[thread]);
-        };
-        if (!clear_color && total <= INLINE_TILE_ENTRIES) {
-            // a few small triangles: waking the other threads would take longer than drawing them
-            for (const uint32_t tile : used_tiles) draw_one(tile, 0);
-        } else {
-            draw_tiles(frame, grid, clear_color, draw_one);
-        }
+        return chunk_count;
     }
 
     /**
-     * @brief clears every tile, all there is to do for a mesh without triangles
+     * @brief calls draw(tile, thread) for every tile that has triangles, the others stay as they are
      */
-    void clear(const frame_t &frame, const tile_grid_t &grid, const color_t color) {
-        forget_tiles(grid);
-        draw_tiles(frame, grid, &color, [](size_t, unsigned) {});
+    template <typename Draw>
+    void draw_used_tiles(const frame_t &frame, const tile_grid_t &grid, const Draw &draw) {
+        if (tile_entries <= INLINE_TILE_ENTRIES) {
+            // a few small triangles: waking the other threads would take longer than drawing them
+            for (const uint32_t tile : used_tiles) draw(tile, 0);
+        } else {
+            draw_tiles(frame, grid, nullptr, draw);
+        }
     }
 
 private:
@@ -1666,5 +1694,26 @@ struct pbr_draw_t {
  * @brief draws a mesh with SHADE_PBR. compiled in renderer_pbr.cpp, like the textured draws in files of their own
  */
 void draw_pbr(const pbr_draw_t &d);
+
+/**
+ * @brief what render_mesh() hands over to draw the triangles of a mesh that can be seen through
+ */
+struct blended_draw_t {
+    render_state_t *state;
+    const frame_t *frame;
+    const tile_grid_t *grid;
+    msaa_buffers_t *samples;
+    shade_mode_t shade;
+    texture_filter_t filter;
+    bool keep_brightness;     // the pixels say how bright they are, see keep_brightness()
+    const light8_t *light8;   // null with SHADE_PBR
+    const pbr_frame_t *pbr;   // null with all others
+};
+
+/**
+ * @brief draws what is see-through, see blended.hpp. compiled in renderer_blended.cpp, and for SHADE_PBR in renderer_blended_pbr.cpp
+ */
+void draw_blended(const blended_draw_t &d);
+void draw_blended_pbr(const blended_draw_t &d);
 
 } // namespace openrast::render_detail

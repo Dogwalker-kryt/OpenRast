@@ -117,7 +117,7 @@ struct texture_uv_t {
  */
 struct material_use_t {
     texture_uv_t uv;     // of all its textures
-    bool hidden = false; // a cutout that is see-through everywhere: its primitives are left out
+    bool hidden = false; // it is see-through all over: its primitives are left out
 };
 
 // the texture coordinate sets a material can name, TEXCOORD_0 to TEXCOORD_7
@@ -785,6 +785,8 @@ struct reader_t {
                 const float *c = &colors[i * color_components];
                 const auto channel = [](const float value) { return static_cast<uint32_t>(linear_to_srgb(value) * 255.0f + 0.5f); };
                 vertex.color = COLOR(channel(c[0]), channel(c[1]), channel(c[2]));
+                // the alpha only counts for blended materials, see mesh_build()
+                if (color_components == 4) vertex.color = (vertex.color & 0x00FFFFFFu) | static_cast<uint32_t>(std::max(0.0f, std::min(c[3], 1.0f)) * 255.0f + 0.5f) << 24;
             }
             out.vertices.push_back(vertex);
 
@@ -1273,7 +1275,9 @@ struct reader_t {
                     material.alpha_cutoff = static_cast<float>(cutoff / alpha);
                 }
             } else if (mode.is_string() && mode.string == "BLEND") {
-                warn(label + " is see-through (alphaMode BLEND), OpenRast draws it solid");
+                material.blended = true;
+                material.alpha = static_cast<float>(std::max(0.0, std::min(factor[3], 1.0)));
+                use.hidden = !(material.alpha > 0.0f);
             }
 
             // the texture coordinates carry the transform, see add_primitive()

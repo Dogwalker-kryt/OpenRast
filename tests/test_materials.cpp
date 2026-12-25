@@ -353,6 +353,28 @@ void test_mtl_numbers() {
     CHECK(old.size() == 10 && old[6].roughness == m[6].roughness && old[6].metallic == 0.0f, "mtl of an old Blender");
 }
 
+/**
+ * @brief how much of what is behind it a material hides: d says it, or Tr the other way around
+ */
+void test_mtl_alphas() {
+    const std::vector<mtl_material_t> m = mtl_parse("newmtl nothing\nKd 1 0 0\n"
+                                                    "newmtl solid\nd 1\n"
+                                                    "newmtl glass\nd 0.25\n"
+                                                    "newmtl tr\nTr 0.75\n"
+                                                    "newmtl solid_tr\nTr 0\n"
+                                                    "newmtl d_goes_first\nTr 0.9\nd 0.5\n"
+                                                    "newmtl in_any_order\nd 0.5\nTr 0.9\n"
+                                                    "newmtl mixed_up\nTr 1\n" // more likely to be a d than something nobody can see
+                                                    "newmtl nobody_can_see_it\nd 0\nTr 1\n"
+                                                    "newmtl out_of_range\nd 7\n"
+                                                    "newmtl negative\nd -1\nTr 0.5\n"
+                                                    "newmtl broken\nd nan\nTr x\n"
+                                                    "newmtl halo\nd -halo 0.5\n");
+    const float expected[] = {1.0f, 1.0f, 0.25f, 0.25f, 1.0f, 0.5f, 0.5f, 1.0f, 0.0f, 1.0f, 0.5f, 1.0f, 1.0f};
+    CHECK(m.size() == std::size(expected), "mtl alphas: %zu materials", m.size());
+    for (size_t i = 0; i < std::min(m.size(), std::size(expected)); ++i) CHECK(m[i].alpha == expected[i], "mtl alphas: %s has %g", m[i].name.c_str(), m[i].alpha);
+}
+
 bool write_file(const std::string &path, const std::string &data) {
     FILE *file = fopen(path.c_str(), "wb");
     if (!file) return false;
@@ -538,6 +560,64 @@ void test_mesh_surfaces() {
     obj_free(&model);
 }
 
+/**
+ * @brief materials with a d less than 1 are blended, and map_d gives them an alpha for every texel instead of holes
+ */
+void test_blended_materials() {
+    char directory[] = "/tmp/openrast_blended_XXXXXX";
+    if (!mkdtemp(directory)) {
+        CHECK(false, "blended materials: no temporary directory");
+        return;
+    }
+    const std::string dir = directory;
+    const image_t color = make_image(2, 2, [](uint32_t x, uint32_t y) { return 0xFF000000u | (x * 200) << 16 | (y * 100) << 8 | 7; });
+    const image_t mask = make_image(2, 2, [](uint32_t x, uint32_t y) { return gray(x * 200 + y * 55); });
+    const std::string mtl = "newmtl solid\nmap_Kd color.ppm\nd 1\n"
+                            "newmtl glass\nKd 0.5 0.5 0.5\nd 0.25\n"
+                            "newmtl smoke\nmap_Kd color.ppm\nmap_d mask.pgm\nd 0.75\n"
+                            "newmtl leaf\nmap_Kd color.ppm\nmap_d mask.pgm\n"
+                            "newmtl gone\nTr 0.5\nd 0\n";
+    std::string obj = "mtllib m.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\n";
+    const char *names[] = {"gone", "smoke", "solid", "glass", "leaf"};
+    for (const char *name : names) obj += std::string("usemtl ") + name + "\nf 1/1 2/2 3/3\n";
+    const char *files[] = {"color.ppm", "mask.pgm", "m.mtl", "m.obj"};
+    const std::string data[] = {pnm(color, false), pnm(mask, true), mtl, obj};
+    for (size_t i = 0; i < std::size(files); ++i) CHECK(write_file(dir + "/" + files[i], data[i]), "blended materials: can't write %s", files[i]);
+
+    obj_model model{};
+    material_library_t library;
+    std::vector<std::string> warnings;
+    CHECK(obj_load((dir + "/m.obj").c_str(), &model) && materials_load((dir + "/m.obj").c_str(), &model, &library, &warnings) && library.materials.size() == 5, "blended materials: load failed");
+    if (library.materials.size() == 5) {
+        const float alphas[] = {0.0f, 0.75f, 1.0f, 0.25f, 1.0f};
+        for (size_t i = 0; i < 5; ++i) {
+            const material_t &m = library.materials[i];
+            CHECK(m.alpha == alphas[i] && m.blended == (alphas[i] < 1.0f) && m.alpha_cutoff == (i == 4 ? 0.5f : 0.0f), "blended materials: %s has the alpha %g and the cutoff %g", names[i], m.alpha,
+                  m.alpha_cutoff);
+        }
+        const auto &m = library.materials;
+        CHECK(m[1].image == m[4].image && m[1].image >= 0 && m[2].image >= 0 && m[1].image != m[2].image, "blended materials: the images are %d, %d and %d", m[1].image, m[2].image, m[4].image);
+        const image_t &smoke = library.images[static_cast<size_t>(m[1].image)];
+        for (size_t p = 0; p < 4; ++p) CHECK(smoke.pixels[p] == ((color.pixels[p] & 0x00FFFFFFu) | mask.pixels[p] << 24), "blended materials: texel %zu is %08x", p, smoke.pixels[p]);
+    }
+    CHECK(warnings.size() == 1 && warnings[0] == "material gone is see-through all over (d 0), nothing can be seen of it", "blended materials: %zu warnings", warnings.size());
+
+    // glass, smoke and what nobody can see come last. smoke and the leaf share an image, but not what its alpha means
+    mesh_t mesh;
+    CHECK(mesh_build(&model, &library, MESH_DEFAULT_CREASE_ANGLE, &mesh) && mesh.triangle_count() == 5 && mesh.blended_triangles == 3, "blended materials: %zu see-through triangles",
+          mesh.blended_triangles);
+    if (mesh.triangle_count() == 5 && mesh.blended_triangles == 3) {
+        const texture_t &leaf = mesh.textures[mesh.triangle_textures[1]], &smoke = mesh.textures[mesh.triangle_textures[3]];
+        CHECK(leaf.alpha_cutoff == 0.5f && !leaf.see_through && smoke.alpha_cutoff == 0.5f / 0.75f && smoke.see_through, "blended materials: cutoffs %g and %g", leaf.alpha_cutoff,
+              smoke.alpha_cutoff);
+        const float expected[] = {1.0f, 1.0f, 0.0f, 0.75f, 0.25f};
+        for (size_t t = 0; t < 5; ++t) CHECK(mesh.alphas[mesh.indexes[t * 3]] == expected[t], "blended materials: triangle %zu has the alpha %g", t, mesh.alphas[mesh.indexes[t * 3]]);
+    }
+    obj_free(&model);
+    for (const char *file : files) std::remove((dir + "/" + file).c_str());
+    rmdir(directory);
+}
+
 } // namespace
 
 void run_material_tests() {
@@ -546,6 +626,8 @@ void run_material_tests() {
     test_converted_images();
     test_maps_against_double();
     test_mtl_numbers();
+    test_mtl_alphas();
     test_mtl_maps();
+    test_blended_materials();
     test_mesh_surfaces();
 }

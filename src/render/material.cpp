@@ -104,7 +104,7 @@ mtl_map_t parse_map(const std::vector<std::string> &tokens, float *bump_multipli
 }
 
 /**
- * @brief the statements that say how shiny a material is, -1 for those it doesn't have
+ * @brief the statements that together say how shiny a material is and how much shows through it, -1 for those it doesn't have
  */
 struct shine_t {
     float exponent = -1.0f;  // Ns
@@ -113,14 +113,19 @@ struct shine_t {
     float ambient = -1.0f;   // Ka, the average
     float highlight = -1.0f; // Ks, the brightest channel
     int illumination = -1;   // illum
+    float dissolve = -1.0f;     // d
+    float transparency = -1.0f; // Tr
 };
 
+float share(const float v) {
+    return v > 0.0f ? std::min(v, 1.0f) : 0.0f; // nan is 0
+}
+
 /**
- * @brief how rough and how metallic a material is, see mtl_material_t
+ * @brief how rough and how metallic a material is and how much it hides, see mtl_material_t
  * @param from_blender its file was written by Blender 3 or later, with the exporter that says its version in the first line
  */
 void put_shine(const shine_t &shine, const bool from_blender, mtl_material_t *material) {
-    const auto share = [](const float v) { return v > 0.0f ? std::min(v, 1.0f) : 0.0f; };
     if (shine.roughness >= 0.0f) {
         material->roughness = share(shine.roughness);
     } else if (shine.highlight == 0.0f || shine.illumination == 0 || shine.illumination == 1) {
@@ -133,6 +138,12 @@ void put_shine(const shine_t &shine, const bool from_blender, mtl_material_t *ma
         material->metallic = share(shine.metallic);
     } else if (from_blender && (shine.illumination == 3 || shine.illumination == 6)) {
         material->metallic = share(shine.ambient);
+    }
+
+    if (shine.dissolve >= 0.0f) {
+        material->alpha = share(shine.dissolve);
+    } else if (shine.transparency < 1.0f) {
+        material->alpha = 1.0f - share(shine.transparency);
     }
 }
 
@@ -275,6 +286,10 @@ std::vector<mtl_material_t> mtl_parse(const std::string &text) {
             if (parse_numbers(tokens, number)) shine.metallic = number[0];
         } else if (keyword == "illum") {
             if (parse_numbers(tokens, number)) shine.illumination = number[0] >= 0.0f && number[0] <= 10.0f ? static_cast<int>(number[0]) : -1;
+        } else if (keyword == "d") {
+            if (parse_numbers(tokens, number)) shine.dissolve = number[0];
+        } else if (keyword == "Tr") {
+            if (parse_numbers(tokens, number)) shine.transparency = number[0];
         } else if (keyword == "map_Kd") {
             material.diffuse_map = parse_map(tokens);
         } else if (strcasecmp(keyword.c_str(), "map_Bump") == 0 || strcasecmp(keyword.c_str(), "bump") == 0 || keyword == "norm") {
@@ -437,6 +452,9 @@ bool materials_load(const char *obj_path, const obj_model *model, material_libra
         material_t &material = library->materials[i];
         const mtl_material_t &mtl = *d.mtl;
         material.diffuse = mtl.diffuse;
+        material.alpha = mtl.alpha;
+        material.blended = mtl.alpha < 1.0f;
+        if (mtl.alpha == 0.0f) warnings->push_back(std::string("material ") + name + " is see-through all over (d 0), nothing can be seen of it");
 
         // the -s and -o of the first map a material has count for all of them
         const mtl_map_t *first = nullptr;
@@ -502,7 +520,7 @@ bool materials_load(const char *obj_path, const obj_model *model, material_libra
                     put_alpha(&image, *mask, channel);
                 });
             });
-            material.alpha_cutoff = 0.5f;
+            if (!material.blended) material.alpha_cutoff = 0.5f;
         } else if (color) {
             material.image = plain_image(d.diffuse, color);
         }

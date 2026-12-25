@@ -64,6 +64,23 @@ library and builds the example against it, and checks that OpenRast draws the sa
   the samplers give for that are checked for every filter. The shadow map of a cutout is empty in the hole, and a closed box
   with a cutout lid lets the light through onto the inside of its floor.
 
+## Glass and smoke
+
+`test_blended.cpp`
+
+- The layers of random pixels are compared with lists kept on the side, also when there are more than fit, and what they
+  are mixed to with the formula in double precision: as light and as colors, with and without MSAA, with pixels behind them
+  that say how bright they are. So are the average colors at the edge of a lamp, colors no light has, and lamps that can hardly
+  be seen. What is behind something solid doesn't change a single bit.
+- Random triangles that cut through each other, with every shading, textures, normal maps, shadows, glow and MSAA, look like a
+  picture put together one by one: each triangle alone, drawn solid once for its color and once more for its alpha.
+- That picture is the same to the bit with any number of threads, in one call or in several. It is the same in any order of
+  the triangles, but for single pixels where two of them are exactly as far away.
+- With an alpha of 1 it is the same to the bit as the picture of a solid material.
+- Up to 300 panes behind each other look like the formula says, in light and in colors.
+- Things that hide less than half of what is behind them don't change a shadow map or soft shadows, others cast the shadow
+  a solid thing does.
+
 ## Physically based shading
 
 `test_pbr.cpp`, `test_environment.cpp`, `test_lighting.cpp`
@@ -141,7 +158,8 @@ files, with AddressSanitizer and UBSan:
   encoder and back, and checks that deflate gives back the input whatever it is.
 - `model` parses an OBJ and an MTL file, builds the mesh and renders it with every shading mode, with and without culling and
   MSAA, from near and far, with every lighting preset, with shadow maps of odd sizes, with soft shadows and bounced light, in
-  front of a panorama with and without a ground, with glow, with bump maps read as heights and as normals and with cutouts.
+  front of a panorama with and without a ground, with glow, with bump maps read as heights and as normals, with cutouts and
+  with see-through materials.
 - `gltf` reads a `.gltf` or `.glb` file, which the dictionary `tests/fuzz/gltf.dict` helps it put together, builds the mesh and
   renders it the same ways.
 

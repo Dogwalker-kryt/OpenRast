@@ -2,7 +2,8 @@
  * libFuzzer target: a flag byte, obj text, a NUL byte, mtl text. The model goes through mesh_build() and gets
  * rendered by fuzz_render(), the flags pick the shading, culling, filter, camera, lights and shadows. Bump maps of the mtl
  * text become normal maps made from the checkerboard, as heights or as normals. map_d makes a cutout of a checkerboard with
- * see-through texels, the x of its -s is the alpha cutoff. Roughness, metallic and emissive maps are checkerboards too.
+ * see-through texels, the x of its -s is the alpha cutoff, or smoke when there is a d too. Roughness, metallic and emissive maps
+ * are checkerboards too.
  * Build and run with `make fuzz`, see the README.
  */
 #include "../../src/render/material.hpp"
@@ -71,6 +72,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                 m.image = 3;
                 m.alpha_cutoff = p.alpha_map.uv_scale.x;
             }
+            m.alpha = p.alpha;
+            m.blended = p.alpha < 1.0f;
             m.surface.roughness = p.roughness;
             m.surface.metallic = p.metallic;
             m.surface.emissive = p.emissive;

@@ -143,13 +143,13 @@ std::vector<soft_direction_t> pick_directions(const environment_t &environment, 
 
 /**
  * @brief draws the triangles of a mesh without cutouts into the depth map of a direction, 8 at a time
+ * @param count how many of them
  * @param to_texel world space -> texel x and y, and depth
  * @note most triangles are about as big as a texel here. those with up to SMALL x SMALL texel centers in the box around them
  *       get tested right away, only the others go through the rasterizer. nothing has to be clipped, the map shows all there is
  */
-void draw_opaque(const mesh_t &mesh, const uint32_t *indexes, const mat4f_t &to_texel, const mat4f_t &model_matrix, float *depth) {
+void draw_opaque(const mesh_t &mesh, const uint32_t *indexes, const size_t count, const mat4f_t &to_texel, const mat4f_t &model_matrix, float *depth) {
     constexpr float SMALL = 5.0f, SIZE = static_cast<float>(SOFT_MAP_SIZE);
-    const size_t count = mesh.triangle_count();
     const vec3f_t *positions = mesh.positions.data();
     const __m128i three = _mm_setr_epi32(-1, -1, -1, 0);
     const __m256 zero = _mm256_setzero_ps(), one = _mm256_set1_ps(1.0f), half = _mm256_set1_ps(0.5f);
@@ -869,9 +869,14 @@ void soft_look(const soft_shadows_work_t &work, const soft_view_t &view, soft_lo
     for (size_t i = 0; i < work.meshes.size(); ++i) {
         const mesh_t &mesh = *work.meshes[i].mesh;
         const uint32_t *indexes = soft_indexes(work, i);
-        if (!mesh.has_cutouts()) {
-            draw_opaque(mesh, indexes, view.world_to_texel, work.meshes[i].model_matrix, looker->depth.data());
-            continue;
+        const bool cutouts = mesh.has_cutouts();
+        // those left for the rasterizer: with holes, or what is nearly solid of something see-through
+        size_t first = 0;
+        if (!cutouts) {
+            first = mesh.solid_triangles();
+            draw_opaque(mesh, indexes, first, view.world_to_texel, work.meshes[i].model_matrix, looker->depth.data());
+            while (first < mesh.triangle_count() && first < mesh.triangle_sides.size() && mesh.triangle_sides[first] & SIDE_NO_SHADOW) ++first;
+            if (first == mesh.triangle_count()) continue;
         }
         render_scratch_t &scratch = looker->scratch;
         scratch.screen.resize(mesh.vertex_count());
@@ -879,9 +884,15 @@ void soft_look(const soft_shadows_work_t &work, const soft_view_t &view, soft_lo
         frame_t frame = make_depth_frame(mesh, view.view_projection, work.meshes[i].model_matrix, looker->depth.data(), SOFT_MAP_SIZE, &scratch);
         frame.indexes = indexes;
         transform_vertices(frame, false, &scratch, 0, mesh.vertex_count());
-        const depth_cutout_policy_t policy;
-        direct_sink_t<depth_cutout_policy_t> sink{frame, policy, {0, 0, SOFT_MAP_SIZE - 1, SOFT_MAP_SIZE - 1}, scratch.screen.data()};
-        walk_triangles(frame, policy, 0, mesh.triangle_count(), sink);
+        const auto draw = [&](const auto &policy) {
+            direct_sink_t<std::decay_t<decltype(policy)>> sink{frame, policy, {0, 0, SOFT_MAP_SIZE - 1, SOFT_MAP_SIZE - 1}, scratch.screen.data()};
+            walk_triangles(frame, policy, first, mesh.triangle_count(), sink);
+        };
+        if (cutouts) {
+            draw(depth_cutout_policy_t{});
+        } else {
+            draw(depth_policy_t{});
+        }
     }
 }
 

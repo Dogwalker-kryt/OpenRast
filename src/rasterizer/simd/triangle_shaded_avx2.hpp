@@ -551,6 +551,21 @@ struct shader_owned<Shader, std::void_t<decltype(Shader::OWNED)>> {
 };
 
 /**
+ * @brief a shader that has static constexpr bool LAYERS = true draws something see-through: instead of being asked for colors it
+ *        gets everything there is with add_layer<S>(var, ddx, ddy, w, x, y, any, pass, z). that is what collect() gets, and how far
+ *        away each of the S samples is. it returns a mask: the depth is only written where nothing can be seen through it after all
+ */
+template <typename Shader, typename = void>
+struct shader_layers {
+    static constexpr bool value = false;
+};
+
+template <typename Shader>
+struct shader_layers<Shader, std::void_t<decltype(Shader::LAYERS)>> {
+    static constexpr bool value = Shader::LAYERS;
+};
+
+/**
  * @brief the pixel loop of fill_triangle_shaded(), Edges computes the edge values of a row for every sample
  *        (per_sample_edges_t, center_offset_edges_t or any_size_edges_t)
  * @tparam S samples per pixel, 1 or MSAA_SAMPLES
@@ -593,6 +608,8 @@ inline void fill_triangle_core(const sample_target_t &target, const raster_trian
     static_assert(!Cut || (shader_cutout<Shader>::value && D > 0), "cover() of a cutout shader, it gets the derivatives");
     constexpr bool OWNED = shader_owned<Shader>::value;
     static_assert(!OWNED || (!Cut && !DEPTH_ONLY), "what can be seen has been decided and has its depth");
+    constexpr bool LAYERS = shader_layers<Shader>::value;
+    static_assert(!LAYERS || (!Cut && !OWNED && !DEPTH_ONLY), "what is see-through has a depth only where it isn't");
 
     const float dev20_dx = -edges.dy[2];
     const float dev20_dy = edges.dx[2];
@@ -718,7 +735,7 @@ inline void fill_triangle_core(const sample_target_t &target, const raster_trian
                 }
 
                 // a cutout's depth waits for cover()
-                if constexpr (!Cut && !OWNED) {
+                if constexpr (!Cut && !OWNED && !LAYERS) {
                     for (int s = 0; s < S; ++s) store_lanes(depth_at(s), pass[s], z[s], whole);
                     if constexpr (DEPTH_ONLY) continue;
                 }
@@ -814,10 +831,16 @@ inline void fill_triangle_core(const sample_target_t &target, const raster_trian
                     for (int s = 0; s < S; ++s) store_lanes(depth_at(s), pass[s], z[s], whole);
                 }
 
-                if constexpr (shader_collect<Shader>::value) {
+                if constexpr (LAYERS) {
+                    const __m256i solid = shader.template add_layer<S>(var, D > 0 ? ddx : nullptr, D > 0 ? ddy : nullptr, w, tile_x, y, any_pass, pass, z);
+                    if (_mm256_testz_si256(solid, solid) == 0) {
+                        for (int s = 0; s < S; ++s) store_lanes(depth_at(s), _mm256_and_si256(pass[s], solid), z[s], whole);
+                    }
+                }
+                if constexpr (shader_collect<Shader>::value && !LAYERS) {
                     if (shader.template collect<S>(var, D > 0 ? ddx : nullptr, D > 0 ? ddy : nullptr, w, tile_x, y, any_pass, pass)) continue;
                 }
-                if constexpr (!DEPTH_ONLY) {
+                if constexpr (!DEPTH_ONLY && !LAYERS) {
                     __m256i color;
                     if constexpr (shader_position<Shader>::value) {
                         color = shader.shade(var, D > 0 ? ddx : nullptr, D > 0 ? ddy : nullptr, w, tile_x, y);
@@ -837,7 +860,8 @@ inline void fill_triangle_core(const sample_target_t &target, const raster_trian
 
 /**
  * @brief fill_triangle_core() with the edge values that suit the size of the triangle
- * @note a cutout takes any_size_edges_t, one pixel loop for every size, and so does a triangle that knows where it can be seen
+ * @note a cutout takes any_size_edges_t, one pixel loop for every size, and so do a triangle that knows where it can be seen and one
+ *       that is see-through
  */
 template <int S, bool Cut, int N, typename Shader>
 inline void fill_triangle_edges(const sample_target_t &target, const raster_triangle_t<N> &tri, const int i1, const int i2, const float area,
@@ -845,7 +869,7 @@ inline void fill_triangle_edges(const sample_target_t &target, const raster_tria
                                 const Shader &shader) {
     // below that a triangle hardly ever has a block all inside, the test would cost more than it saves
     const bool classify_blocks = extent >= 16.0f;
-    if constexpr (Cut || shader_owned<Shader>::value) {
+    if constexpr (Cut || shader_owned<Shader>::value || shader_layers<Shader>::value) {
         fill_triangle_core<N, S, any_size_edges_t<S>, Cut>(target, tri, i1, i2, area, edges, bounds, left, whole, classify_blocks, shader);
     } else {
         if constexpr (S > 1) {
@@ -878,7 +902,7 @@ inline void fill_triangle_edges(const sample_target_t &target, const raster_tria
  *        CUTOUT = true and its member cutout set, its cover() can leave out pixels after the depth test, see
  *        shader_cutout. shader_derivatives and shader_position say what else shade() can get, and
  *        shader_collect is for shaders that wait until they have 8 pixels. shader_wins_ties and shader_owned are for drawing
- *        in two steps: first which triangle can be seen where, then the colors
+ *        in two steps: first which triangle can be seen where, then the colors. shader_layers is for what is see-through
  * @note the edge functions are computed exactly (in float for small triangles, in double for big ones), so
  *       the top left rule works: triangles sharing edges or vertices never leave a gap or draw a pixel (or sample) twice
  * @note the result of a pixel never depends on bounds, so splitting the screen into tiles gives the same image

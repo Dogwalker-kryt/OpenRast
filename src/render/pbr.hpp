@@ -17,6 +17,7 @@
 #include "soft_shadows_sample.hpp"
 #include "srgb.hpp"
 #include "texture_sample.hpp"
+#include "tone.hpp"
 #include <immintrin.h>
 #include <algorithm>
 #include <cstddef>
@@ -38,79 +39,6 @@ __always_inline __m256 pbr_inverse_sqrt(const __m256 v) {
     const __m256 estimate = _mm256_rsqrt_ps(x);
     // one newton step
     return _mm256_mul_ps(estimate, _mm256_fnmadd_ps(_mm256_mul_ps(_mm256_mul_ps(x, _mm256_set1_ps(0.5f)), estimate), estimate, _mm256_set1_ps(1.5f)));
-}
-
-// tone_map() leaves light below the first one as it is, the second one is what there is left for all that is brighter
-constexpr float TONE_START = 0.8f - 0.04f, TONE_ROOM = 1.0f - TONE_START;
-constexpr float TONE_WHITER = 0.15f; // how quickly bright colors fade to white
-
-/**
- * @brief how bright tone_map() makes the brightest channel
- * @param peak the light in it, at least TONE_START
- */
-__always_inline __m256 tone_peak(const __m256 peak) {
-    return _mm256_sub_ps(_mm256_set1_ps(1.0f), _mm256_div_ps(_mm256_set1_ps(TONE_ROOM * TONE_ROOM), _mm256_add_ps(peak, _mm256_set1_ps(TONE_ROOM - TONE_START))));
-}
-
-/**
- * @brief squeezes light of any brightness into 0 to 1 (the PBR neutral tone mapper of the Khronos group). colors up to
- *        about 0.8 stay what they are, brighter ones come closer and closer to 1 and lose some of their color
- * @tparam Surface less the 0.04 that every surface mirrors: a base color looks on the screen like it was chosen. the sky
- *         isn't a surface, without that it would be too dark
- * @note nan becomes 0, infinity white
- */
-template <bool Surface = true>
-__always_inline rgb8_t tone_map(const rgb8_t &in) {
-    const __m256 one = _mm256_set1_ps(1.0f);
-    const auto clean = [](const __m256 v) { return _mm256_min_ps(_mm256_max_ps(v, _mm256_setzero_ps()), _mm256_set1_ps(1e6f)); };
-    __m256 r = clean(in.r), g = clean(in.g), b = clean(in.b);
-
-    if constexpr (Surface) {
-        const __m256 darkest = _mm256_min_ps(r, _mm256_min_ps(g, b));
-        const __m256 toe = _mm256_fnmadd_ps(_mm256_mul_ps(darkest, _mm256_set1_ps(6.25f)), darkest, darkest);
-        const __m256 offset = _mm256_blendv_ps(_mm256_set1_ps(0.04f), toe, _mm256_cmp_ps(darkest, _mm256_set1_ps(0.08f), _CMP_LT_OQ));
-        r = _mm256_sub_ps(r, offset);
-        g = _mm256_sub_ps(g, offset);
-        b = _mm256_sub_ps(b, offset);
-    }
-
-    // above TONE_START the brightest channel approaches 1, the others keep their share of it, then fade to white
-    const __m256 start = _mm256_set1_ps(TONE_START);
-    const __m256 peak = _mm256_max_ps(r, _mm256_max_ps(g, b));
-    const __m256 is_bright = _mm256_cmp_ps(peak, start, _CMP_GE_OQ);
-    // below TONE_START the divisions could be by 0, their result isn't used there
-    const __m256 bright = _mm256_max_ps(peak, start);
-    const __m256 new_peak = tone_peak(bright);
-    const __m256 scale = _mm256_div_ps(new_peak, bright);
-    const __m256 keep = _mm256_div_ps(one, _mm256_fmadd_ps(_mm256_set1_ps(TONE_WHITER), _mm256_sub_ps(bright, new_peak), one));
-    const __m256 white = _mm256_mul_ps(new_peak, _mm256_sub_ps(one, keep));
-    const __m256 share = _mm256_mul_ps(scale, keep);
-    const auto squeeze = [&](const __m256 v) { return _mm256_blendv_ps(v, _mm256_fmadd_ps(v, share, white), is_bright); };
-    return {squeeze(r), squeeze(g), squeeze(b)};
-}
-
-/**
- * @brief the way back from tone_peak()
- * @param shown at least TONE_START and less than 1
- */
-__always_inline __m256 tone_peak_back(const __m256 shown) {
-    const __m256 left = _mm256_sub_ps(_mm256_set1_ps(1.0f), shown);
-    return _mm256_sub_ps(_mm256_div_ps(_mm256_set1_ps(TONE_ROOM * TONE_ROOM), left), _mm256_set1_ps(TONE_ROOM - TONE_START));
-}
-
-/**
- * @brief the light that tone_map<false>() made these colors of
- * @param shown linear, from 0 to 1
- * @param peak how bright the brightest channel was, at least TONE_START
- */
-__always_inline rgb8_t tone_map_back(const rgb8_t &shown, const __m256 peak) {
-    const __m256 one = _mm256_set1_ps(1.0f);
-    const __m256 new_peak = tone_peak(peak);
-    const __m256 more = _mm256_fmadd_ps(_mm256_set1_ps(TONE_WHITER), _mm256_sub_ps(peak, new_peak), one); // 1 / keep there
-    const __m256 white = _mm256_mul_ps(new_peak, _mm256_sub_ps(one, _mm256_div_ps(one, more)));
-    const __m256 scale = _mm256_mul_ps(_mm256_div_ps(peak, new_peak), more);
-    const auto spread = [&](const __m256 v) { return _mm256_max_ps(_mm256_mul_ps(_mm256_sub_ps(v, white), scale), _mm256_setzero_ps()); };
-    return {spread(shown.r), spread(shown.g), spread(shown.b)};
 }
 
 /**
@@ -302,7 +230,7 @@ struct pbr_layout_t {
     static constexpr int DDX = VARYINGS;
     static constexpr int DDY = DDX + (Textured ? 2 : 0);
     static constexpr int W = DDY + (Textured ? 2 : 0), X = W + 1, Y = W + 2;
-    static constexpr int SAMPLES = W + 3; // a bit for each sample it covers, as an integer
+    static constexpr int WHERE = W + 3; // an integer: a bit for each sample it covers, or the number of its color, see pbr_collector_t
     static constexpr int BITANGENT_SIGN = W + 4;
     static constexpr int COUNT = BITANGENT_SIGN + (NormalMap ? 1 : 0);
 
@@ -335,7 +263,15 @@ struct pbr_layout_t {
 template <typename Layout>
 class pbr_collector_t {
 public:
+    /**
+     * @param target where the pixels are
+     */
     pbr_collector_t(const pbr_frame_t &frame, const openrast::simd::sample_target_t &target) : frame_(frame), target_(target) {}
+
+    /**
+     * @param colors every pixel that comes says which of these it is
+     */
+    pbr_collector_t(const pbr_frame_t &frame, uint32_t *colors) : frame_(frame), target_{}, colors_(colors) {}
     pbr_collector_t(const pbr_collector_t &) = delete;
     pbr_collector_t &operator=(const pbr_collector_t &) = delete;
 
@@ -371,20 +307,29 @@ public:
         pixels_.count = 0;
     }
 
+    /**
+     * @brief the colors are somewhere else now. nobody may be waiting
+     */
+    void move_to(uint32_t *colors) { colors_ = colors; }
+
 private:
     // in the order they came, so where two are the same pixel the later one stays, which is closer
     void draw(const int count) {
         const __m256 *v = pixels_.lanes;
         const __m256 sign = Layout::COUNT > Layout::BITANGENT_SIGN ? v[Layout::COUNT - 1] : _mm256_setzero_ps();
-        alignas(32) int32_t color[8], x[8], y[8], samples[8];
+        alignas(32) int32_t color[8], x[8], y[8], where[8];
         const auto store = [](int32_t *out, const __m256i n) { _mm256_store_si256(reinterpret_cast<__m256i *>(out), n); };
         store(color, pbr_shade(frame_, material_, Layout::pixels(v, v + Layout::DDX, v + Layout::DDY, v[Layout::W], v[Layout::X], v[Layout::Y], sign)));
+        store(where, _mm256_castps_si256(v[Layout::WHERE]));
+        if (colors_) {
+            for (int i = 0; i < count; ++i) colors_[where[i]] = static_cast<uint32_t>(color[i]);
+            return;
+        }
         store(x, _mm256_cvttps_epi32(v[Layout::X]));
         store(y, _mm256_cvttps_epi32(v[Layout::Y]));
-        store(samples, _mm256_castps_si256(v[Layout::SAMPLES]));
         for (int i = 0; i < count; ++i) {
             uint32_t *pixel = target_.color + static_cast<size_t>(y[i]) * target_.stride + static_cast<size_t>(x[i]);
-            for (int left = samples[i]; left != 0; left &= left - 1) pixel[static_cast<size_t>(__builtin_ctz(static_cast<uint32_t>(left))) * target_.plane] = static_cast<uint32_t>(color[i]);
+            for (int left = where[i]; left != 0; left &= left - 1) pixel[static_cast<size_t>(__builtin_ctz(static_cast<uint32_t>(left))) * target_.plane] = static_cast<uint32_t>(color[i]);
         }
     }
 
@@ -392,6 +337,7 @@ private:
     pbr_material_t material_ = {nullptr, nullptr, nullptr};
     const pbr_frame_t &frame_;
     const openrast::simd::sample_target_t target_;
+    uint32_t *colors_ = nullptr;
 };
 
 /**
@@ -438,6 +384,19 @@ struct pbr_shader_t {
             if (collector->waits_for(x, y)) collector->flush();
             return false;
         }
+        __m256i samples = _mm256_setzero_si256();
+        for (int s = 0; s < S; ++s) samples = _mm256_or_si256(samples, _mm256_and_si256(pass[s], _mm256_set1_epi32(1 << s)));
+        shade_later(var, ddx, ddy, w, x, y, mask, samples);
+        return true;
+    }
+
+    /**
+     * @brief hands some of 8 pixels to the collector
+     * @param mask which of them, not 0
+     * @param where see pbr_layout_t::WHERE
+     */
+    __always_inline void shade_later(const __m256 *var, const __m256 *ddx, const __m256 *ddy, const __m256 w, const int32_t x, const int32_t y,
+                                     const uint32_t mask, const __m256i where) const {
         __m256 v[layout_t::COUNT];
         std::copy(var, var + VARYINGS, v);
         for (int i = 0; i < DERIVATIVES; ++i) {
@@ -447,12 +406,9 @@ struct pbr_shader_t {
         v[layout_t::W] = w;
         v[layout_t::X] = pixel_middles_x(x);
         v[layout_t::Y] = pixel_middles_y(y);
-        __m256i samples = _mm256_setzero_si256();
-        for (int s = 0; s < S; ++s) samples = _mm256_or_si256(samples, _mm256_and_si256(pass[s], _mm256_set1_epi32(1 << s)));
-        v[layout_t::SAMPLES] = _mm256_castsi256_ps(samples);
+        v[layout_t::WHERE] = _mm256_castsi256_ps(where);
         if constexpr (NormalMap) v[layout_t::BITANGENT_SIGN] = _mm256_set1_ps(bitangent_sign);
         collector->add(v, mask, material);
-        return true;
     }
 
     __always_inline __m256i shade(const __m256 *var, const __m256 *ddx, const __m256 *ddy, const __m256 w, const int32_t x, const int32_t y) const {

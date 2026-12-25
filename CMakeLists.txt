@@ -74,6 +74,9 @@ set(OPENRAST_CORE_SOURCES
     src/render/renderer_textured.cpp
     src/render/renderer_textured_shadows.cpp
     src/render/renderer_pbr.cpp
+    src/render/renderer_blended.cpp
+    src/render/renderer_blended_pbr.cpp
+    src/render/blended.cpp
     src/render/visible_first.cpp
     src/render/tile_shares.cpp
     src/render/pbr.cpp
@@ -169,6 +172,7 @@ if(OPENRAST_BUILD_TESTS)
         tests/test_materials.cpp
         tests/test_thread_pool.cpp
         tests/test_visible_first.cpp
+        tests/test_blended.cpp
         tests/test_tile_shares.cpp
     )
     target_compile_options(openrast_tests PRIVATE ${OPENRAST_COMPILE_OPTIONS})
@@ -205,6 +209,8 @@ if(OPENRAST_INSTALL)
             PATTERN "soft_shadows_detail.hpp" EXCLUDE
             PATTERN "tile_shares.hpp" EXCLUDE
             PATTERN "visible_first.hpp" EXCLUDE
+            PATTERN "layers.hpp" EXCLUDE
+            PATTERN "blended.hpp" EXCLUDE
             PATTERN "c_numbers.hpp" EXCLUDE
     )
     install(FILES ${PROJECT_BINARY_DIR}/generated/openrast_version.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/openrast)

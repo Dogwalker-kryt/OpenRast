@@ -23,7 +23,7 @@ flowchart TD
         env --> soft
     end
 
-    subgraph frame["Every frame: renderer_t::render_mesh(), render/renderer.cpp, renderer_detail.hpp"]
+    subgraph frame["Every frame: renderer_t::render_mesh(), render/renderer.cpp, renderer_detail.hpp<br/>first for what is solid, after the background once more for what is see-through"]
         smap["render_shadow_map(): depth seen from the light<br/>same pipeline, depth only"] -.->|shadows| setup
         setup["frame setup<br/>MVP, normal matrix, lights"] --> vtx["vertex stage<br/>transform_vertices()"]
         vtx --> walk["triangle walk<br/>walk_triangles(): reject, clip_triangle()"]
@@ -36,6 +36,8 @@ flowchart TD
         visible -.-> raster
         fill --> raster["fill_triangle_shaded()<br/>rasterizer/simd/triangle_shaded_avx2.hpp"]
         raster --> shade["shaders<br/>render/shading.hpp, pbr.cpp, texture_sample.hpp"]
+        shade -.->|see-through| layers["tile_layers_t: all layers of every pixel<br/>mix_layers(): from the farthest to the nearest<br/>render/layers.hpp, blended.cpp"]
+        layers -.-> samples
         shade -.->|msaa| samples[("4 color + depth samples per pixel<br/>msaa_buffers_t")]
         samples -.-> resolve["resolve_samples(): average color, closest depth"]
     end
@@ -44,6 +46,7 @@ flowchart TD
     env -.->|pbr| shade
     soft -.->|pbr| shade
     shade --> fb[("FB2 framebuffer + DB depth buffer<br/>rasterizer/Framebuffer/Framebuffer.hpp")]
+    layers -.-> fb
     resolve -.-> fb
     pano -.->|background| behind["renderer_t::render_background()<br/>where no mesh is"]
     soft -.-> behind
@@ -80,9 +83,12 @@ flowchart TD
 | `src/render/environment.*`, `environment_sample.hpp` | The light from all around for pbr shading: made from a panorama or a function, blurred for every roughness, and looked up for 8 directions at a time |
 | `src/render/panorama.*`, `panorama_sample.hpp` | Panoramas, the pictures of everything around that environments are made from and backgrounds show: computing one, taking the sun out, and looking up 8 directions at a time |
 | `src/render/sky.*` | The computed sky, its ground and its sun |
-| `src/render/pbr.*` | The physically based shader, its table of how much microfacets reflect, tone mapping |
+| `src/render/pbr.*` | The physically based shader and its table of how much microfacets reflect |
+| `src/render/tone.hpp` | Tone mapping: light of any brightness into colors of the screen, and back |
 | `src/render/renderer_pbr.cpp` | Compiles the pbr draws, in parallel with `renderer.cpp` |
 | `src/render/visible_first.*` | Finds out which triangle can be seen at every pixel of a tile before any of them gets its color |
+| `src/render/blended.*`, `layers.hpp` | Glass, smoke and everything else that is see-through: collects the layers of every pixel of a tile, sorts and mixes them |
+| `src/render/renderer_blended*.cpp` | Compile the draws of what is see-through, in parallel with `renderer.cpp` |
 | `src/render/glow.*` | How bright a pixel really is, kept in its alpha, and the glow around what is too bright for the screen |
 | `src/render/srgb.hpp`, `lanes.hpp` | Small AVX2 helpers: screen colors to linear light and back, masks for the last lanes |
 | `src/render/shadow_map.*` | Shadow maps: aiming one at the scene from a light |
@@ -138,7 +144,9 @@ their own thread to the C locale while they run (`uselocale()`).
    `normal_map_from_normals()` only applies `-bm`. `map_d` makes the material a cutout: its image goes into the alpha
    of the texture of `map_Kd` (a white one without `map_Kd`), resized to it by nearest texel, from the channel
    `-imfchan` names, else from the image's own alpha when it has one and from its brightness when it hasn't. Each
-   pair of color and alpha image is built once. Paths written on Windows still resolve: backslashes become slashes
+   pair of color and alpha image is built once. A `d` below 1, or without a `d` a `Tr` above 0, makes it
+   [see-through](#glass-and-smoke) instead (`material_t::blended`), `map_d` then says texel by texel how much. Some programs
+   write 1 into `Tr` for solid things, so that alone doesn't make them vanish. Paths written on Windows still resolve: backslashes become slashes
    and every path component is matched without regard to case (`find_file()`). Each texture is decoded by
    `image_load()`, which picks the decoder from the file's first bytes; TGA has no signature and is chosen by the
    `.tga` ending. Images with more than `IMAGE_MAX_PIXELS` pixels (as many as 8192 × 8192) or a side longer than 16384
@@ -187,7 +195,8 @@ their own thread to the C locale while they run (`uselocale()`).
    - `alphaMode` `MASK` makes a cutout. glTF compares the factor's alpha times the texture's with `alphaCutoff`; the
      shaders only look at the texture, so the factor moves into the cutoff the texture gets (`alphaCutoff / alpha`).
      A material whose factor alone is below the cutoff is see-through everywhere, and its primitives are left out.
-     `BLEND` draws solid, with a warning.
+   - `alphaMode` `BLEND` makes it [see-through](#glass-and-smoke): how much of what is behind it a place hides is the alpha of
+     the factor times that of the texture and that of the vertex color. With a factor of 0 the primitives are left out.
    - The file can't make the loader take more than it may: more than `GLTF_MAX_TRIANGLES` triangles (2^25), three
      times as many vertices, or as many placements of primitives that add none, fail with a reason, since nodes and
      instances can place one mesh again and again.
@@ -215,6 +224,11 @@ their own thread to the C locale while they run (`uselocale()`).
    - Corners with the same position, normal, texture coordinate and material are merged into one render vertex.
      Vertices on hard edges, texture seams and material borders are split. With normal maps also where a texture is
      mirrored: there the two sides have tangent frames of opposite handedness, which can't be averaged.
+   - What is see-through goes to the end of the triangles (`mesh_t::blended_triangles` says how many they are), so solid
+     triangles and these can be drawn separately, and every vertex gets an alpha (`mesh_t::alphas`). A blended material only
+     counts when its alpha, a texel of its image or one of its vertices isn't solid: some programs call all materials blended.
+     These triangles never count as closed, their back faces show, and the ones that hide less than half of what is behind them
+     get `SIDE_NO_SHADOW`.
    - With normal maps every vertex gets a **tangent**: the direction in which u grows, averaged over its triangles by
      area and made perpendicular to its normal, plus the handedness in w. The bitangent, where v grows, is
      `w · cross(normal, tangent)` and is computed per pixel instead of stored.
@@ -228,7 +242,8 @@ their own thread to the C locale while they run (`uselocale()`).
      map at the end for the triangles without one. A texture carries the alpha cutoff of the material that uses it and
      its sampler (`texture_sampler_t`: what it shows past its edges, and whether its texels are squares up close). An
      image that materials use in different ways gets a copy for each of them, and a normal map has no cutoff. Averaging
-     thins out the alpha of thin things, so in the smaller levels of a cutout less and less would be solid;
+     thins out the alpha of thin things, so in the smaller levels of a cutout less and less would be solid (smoke has to get
+     thinner that way, and keeps it);
      `texture_keep_coverage()` counts the solid texels of level 0 and scales the alpha of every other level so that about
      the same share of it reaches the cutoff, as texture tools do with their "preserve alpha coverage" option.
      `texture_build()` builds the mip levels down to 1 × 1 (at most 16) with a 2 × 2 box filter. All levels live in one
@@ -565,7 +580,8 @@ mesh. That changes no shadow: a ray from the light enters a closed surface throu
 back face, so the nearest depth always belongs to a front face. Pieces with cutouts are drawn with both sides, since the
 light can come in through a hole, and with `depth_cutout_policy_t`, which cuts the holes into the map (always
 trilinear). One-sided materials cast shadows with both sides: what isn't drawn from behind is still in the way of the
-light.
+light. A depth map only knows light and shadow, nothing in between, so what is see-through casts a full shadow where it hides at
+least half of what is behind it, and none elsewhere: its texture has a cutoff for that too.
 
 When `render_settings_t::shadows` is set, the vertex stage gives every vertex 3 more varyings, its texel x, y and
 depth in the map. They are affine in world space, so with perspective-correct interpolation they are exact at every
@@ -705,6 +721,54 @@ subtracts the 4 % every surface mirrors: the sky isn't a surface.
 - **Blurred**: `panorama_blur()` makes every pixel the average of a circle, like a lens that is focused on the model,
   with the octahedral maps of the environments. The sun would become a disc still a thousand times as bright as white
   then, with an edge like a staircase, so lights get dimmed to 64 times the average beforehand.
+
+### Glass and smoke
+
+What is behind glass has to be there before the glass can be drawn on top of it. So the program draws a frame in this order:
+everything solid (`PARTS_SOLID`), the background, everything see-through (`PARTS_BLENDED`), and the glow. Other programs
+have the same choice in `render_settings_t::parts`.
+
+That leaves the see-through things among themselves. Mixing isn't like the depth test, the order matters: smoke in front of
+a flame looks different from smoke behind it. The usual way is to sort the triangles, which costs time in every frame and
+still goes wrong where they pass through each other. Here every pixel sorts what it has:
+
+1. **Collecting.** The triangles of a tile come in mesh order. Their pixels get the same colors as if they were solid, but
+   nothing gets drawn: `tile_layers_t` (`src/render/layers.hpp`) keeps for every pixel each surface as a layer, with its
+   color, its alpha and how far away it is, with MSAA for every sample. What is behind something solid isn't even looked at,
+   the depth test of the rasterizer is still there. There is only one such buffer per thread, for the tile it is working on,
+   so it stays small: room for 8 layers at first, more when a pixel needs them, up to 255. Beyond that the farthest ones are
+   left out.
+2. **Solid places.** Leaves whose texture only fades at the edges are solid nearly everywhere. Where the alpha is above
+   0.999 a pixel writes its depth like solid triangles do, and what comes later and is behind it needs no color and no
+   layer. The picture is the same without.
+3. **Mixing.** When all triangles of the tile are done, `mix_layers()` sorts the layers of 8 pixels at a time from the
+   farthest to the nearest, by exchanging neighbours: there are only a few, and mostly they are in order already. Then each
+   one covers what is behind it by its alpha. Of two that are exactly as far away the later one in the mesh is on top.
+
+So triangles can come in any order, also when they cut through each other or are inside of each other, and the picture is
+the same with any number of threads.
+
+**Mixing light.** Glass in front of a lamp has to let its light through before the tone mapping: when half of a light 10
+times as bright as white gets through, that is still white, not gray. With physically based shading the layers keep how
+bright they are in their alpha byte, like pixels do for the [glow](#the-glow), and so do the pixels behind them.
+`mix_layers()` turns all colors back into light (`tone_map_back()`), mixes that, and applies the tone mapping once more at
+the end. The other shading modes mix the colors of the screen, as they do everything. Some pixels need care:
+
+- Without the glow the pixels behind don't say how bright they are. Then they count as no brighter than white.
+- At the edge of a lamp a pixel is the average of the lamp and what is next to it. It says how much light that is, but it is
+  darker than something so bright looks. From that comes what share of the pixel the lamp has, and both parts get the glass
+  in front of them on their own.
+- Pure red, or a white background, isn't what the tone mapping makes of any light. What is left over is added again at the
+  end, as much of it as gets through. So a layer that can hardly be seen hardly changes a pixel, whatever color it has.
+- A pixel that has nothing see-through in front of it is never touched, and where the nearest layer turns out to be solid
+  its color comes out exactly as it went in.
+
+**With MSAA** each sample has its own layers, since at an edge some of them are covered and others aren't. Away from the
+edges they are all alike, and then the pixel is mixed once for all 4.
+
+**What it isn't**: real glass bends the light, colors it by how thick it is, and mirrors as strongly as if it was solid. An
+alpha fades all of a surface evenly, its highlights too. That is what glTF says about `BLEND`, and what most models are made
+for.
 
 ### The glow
 

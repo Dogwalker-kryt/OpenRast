@@ -435,6 +435,14 @@ __attribute__((noinline)) inline __m256i alpha_cover(const texture_t &t, const _
 }
 
 /**
+ * @brief the alpha of a texture at (u, v), filtered like the color, from 0 to 1
+ * @param ddx, ddy the derivatives of u and v
+ */
+__attribute__((noinline)) inline __m256 alpha_at(const texture_t &t, const __m256 u, const __m256 v, const __m256 *ddx, const __m256 *ddy, const texture_filter_t filter) {
+    return _mm256_mul_ps(texture_sample<alpha8_t>(t, filter, u, v, ddx, ddy).a, _mm256_set1_ps(1.0f / 255.0f));
+}
+
+/**
  * @brief what msaa asks a cutout at the shading point of 8 pixels: margin, how far its alpha is above the cutoff, and
  *        dx and dy, how much that changes per pixel step. a sample x and y pixels away from the shading point stays
  *        where margin + dx * x + dy * y is at least 0

@@ -11,8 +11,9 @@
 
 #include "../rasterizer/simd/stores.hpp"
 #include "lanes.hpp"
-#include "pbr.hpp"
+#include "shading.hpp"
 #include "thread_pool.hpp"
+#include "tone.hpp"
 
 namespace openrast {
 
@@ -86,21 +87,6 @@ shares_t make_shares() {
         for (int y = 0; y < SIDE; ++y) out.down[y][i] = shares[y];
     }
     return out;
-}
-
-__always_inline rgb8_t times(const rgb8_t &c, const __m256 v) { return {_mm256_mul_ps(c.r, v), _mm256_mul_ps(c.g, v), _mm256_mul_ps(c.b, v)}; }
-__always_inline rgb8_t plus(const rgb8_t &a, const rgb8_t &b) { return {_mm256_add_ps(a.r, b.r), _mm256_add_ps(a.g, b.g), _mm256_add_ps(a.b, b.b)}; }
-__always_inline __m256 peak_of(const rgb8_t &c) { return _mm256_max_ps(c.r, _mm256_max_ps(c.g, c.b)); }
-__always_inline rgb8_t to_linear(const rgb8_t &c) { return {srgb_to_linear(c.r), srgb_to_linear(c.g), srgb_to_linear(c.b)}; }
-
-/**
- * @brief 8 pixels as sRGB values from 0 to 1
- */
-__always_inline rgb8_t colors_of(const __m256i pixels) {
-    const __m256i low = _mm256_set1_epi32(0xFF);
-    const __m256 scale = _mm256_set1_ps(1.0f / 255.0f);
-    const auto channel = [&](const __m256i v) { return _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(v, low)), scale); };
-    return {channel(_mm256_srli_epi32(pixels, 16)), channel(_mm256_srli_epi32(pixels, 8)), channel(pixels)};
 }
 
 /**

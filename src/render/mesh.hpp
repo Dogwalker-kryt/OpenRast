@@ -22,6 +22,7 @@ enum triangle_side_t : uint8_t {
     SIDE_NO_BACK = 1,     // it can't be seen from the back, its material is one-sided (material_t::one_sided)
     SIDE_NO_FRONT = 2,    // the same, but mesh_build() turned it around, so it is its front that can't be seen
     SIDE_BACK_HIDDEN = 4, // it is part of a closed surface without holes: seen from outside there is a front face before its back
+    SIDE_NO_SHADOW = 8,   // more than half of the light gets through, so it doesn't cast a shadow, see mesh_t::blended_triangles
 };
 
 /**
@@ -57,6 +58,13 @@ struct mesh_t {
     std::vector<surface_t> surfaces;
     std::vector<uint32_t> triangle_surfaces;
 
+    // only when something can be seen through (material_t::blended), glass or smoke for example: its triangles are the last ones
+    // of indexes, this many, and alphas has for every vertex how much of what is behind it it hides, from 0 to 1, times the
+    // alpha of the texture. they always take their color from colors, uniform_color doesn't matter. shadows are all or nothing:
+    // where it hides at least half it casts one, that is what the alpha_cutoff of its texture says
+    size_t blended_triangles = 0;
+    std::vector<float> alphas;
+
     std::vector<vec3f_t> face_normals;  // per triangle, unit length, (0, 0, 0) for degenerate triangles
     std::vector<vec3f_t> face_colors;   // per triangle, average of its corners
 
@@ -76,10 +84,11 @@ struct mesh_t {
     size_t reoriented_triangles = 0;    // triangles that got flipped to agree with their neighbours
 
     size_t triangle_count() const { return indexes.size() / 3; }
+    size_t solid_triangles() const { return triangle_count() - blended_triangles; }
     size_t vertex_count() const { return positions.size(); }
     bool textured() const { return !textures.empty(); }
     bool normal_mapped() const { return !tangents.empty(); }
-    // some of its textures are cutouts (texture_t::alpha_cutoff)
+    // some of its textures have holes, at least for the light (texture_t::alpha_cutoff)
     bool has_cutouts() const {
         for (const texture_t &t : textures) {
             if (t.alpha_cutoff > 0.0f) return true;

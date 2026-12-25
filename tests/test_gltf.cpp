@@ -1242,7 +1242,7 @@ void test_warnings() {
 
 void test_alpha_modes() {
     // MASK: the alpha of the base color factor moves into the cutoff the texture gets, without a texture it decides
-    // alone. BLEND is drawn solid, with a warning
+    // alone. BLEND keeps it
     doc_t d;
     const size_t positions = d.floats({0, 0, 0, 1, 0, 0, 0, 1, 0}, "VEC3");
     const size_t texcoords = d.floats({0, 0, 1, 0, 0, 1}, "VEC2");
@@ -1257,8 +1257,11 @@ void test_alpha_modes() {
         "{\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,0,0,0.25]},\"alphaMode\":\"MASK\"}",          // see-through everywhere
         texture + "},\"alphaMode\":\"MASK\",\"alphaCutoff\":0}",                                       // solid
         texture + "},\"alphaMode\":\"MASK\",\"alphaCutoff\":-1}",                                      // bad, solid
-        texture + "},\"alphaMode\":\"BLEND\"}",                                                        // solid
+        texture + "},\"alphaMode\":\"BLEND\"}",                                                        // the texture has the alpha
         texture + "},\"alphaMode\":\"OPAQUE\",\"alphaCutoff\":0.7}",                                   // the cutoff doesn't count
+        "{\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,0,0,0.25]},\"alphaMode\":\"BLEND\",\"alphaCutoff\":0.7}",
+        "{\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,0,0,0]},\"alphaMode\":\"BLEND\"}",            // nothing can be seen of it
+        "{\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,0,0,0.25]}}",                                 // OPAQUE, solid
     };
     std::string primitives;
     for (size_t m = 0; m < d.materials.size(); ++m) {
@@ -1267,25 +1270,65 @@ void test_alpha_modes() {
     }
     d.meshes.push_back("{\"primitives\":[" + primitives + "]}");
     loaded_t l(d.json());
-    CHECK(l.ok && l.library.materials.size() == 9, "%s", l.error.c_str());
-    if (!l.ok || l.library.materials.size() != 9) return;
+    CHECK(l.ok && l.library.materials.size() == 12, "%s", l.error.c_str());
+    if (!l.ok || l.library.materials.size() != 12) return;
 
-    const float cutoffs[9] = {0.5f, 0.5f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    for (size_t m = 0; m < 9; ++m) CHECK(l.library.materials[m].alpha_cutoff == cutoffs[m], "material %zu has the cutoff %g", m, l.library.materials[m].alpha_cutoff);
+    const float cutoffs[12] = {0.5f, 0.5f}, alphas[12] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.25f, 0.0f, 1.0f};
+    for (size_t m = 0; m < 12; ++m) {
+        const material_t &material = l.library.materials[m];
+        CHECK(material.alpha_cutoff == cutoffs[m] && material.blended == (m == 7 || m == 9 || m == 10) && material.alpha == alphas[m],
+              "material %zu has the cutoff %g and the alpha %g, blended %d", m, material.alpha_cutoff, material.alpha, material.blended);
+    }
     // the primitives of the materials that are see-through everywhere are left out, the materials stay
-    const uint32_t materials[7] = {0, 1, 3, 5, 6, 7, 8};
-    CHECK(l.model.face_count == 7, "%zu faces", l.model.face_count);
-    for (size_t f = 0; f < 7 && f < l.model.face_count; ++f) CHECK(l.model.faces[f].material == materials[f], "face %zu has material %u", f, l.model.faces[f].material);
+    const uint32_t materials[9] = {0, 1, 3, 5, 6, 7, 8, 9, 11};
+    CHECK(l.model.face_count == 9, "%zu faces", l.model.face_count);
+    for (size_t f = 0; f < 9 && f < l.model.face_count; ++f) CHECK(l.model.faces[f].material == materials[f], "face %zu has material %u", f, l.model.faces[f].material);
     CHECK(l.warned("material 6 has a bad alphaCutoff, it is drawn solid"), "bad alphaCutoff");
-    CHECK(l.warned("material 7 is see-through (alphaMode BLEND), OpenRast draws it solid"), "BLEND");
-    CHECK(l.warnings.size() == 2, "%zu warnings", l.warnings.size());
+    CHECK(l.warnings.size() == 1, "%zu warnings", l.warnings.size());
 
-    // the cutouts keep their texture, the others get a copy of it without the cutoff
+    // the cutouts keep their texture, the others get a copy of it without the cutoff. the image has no alpha, so only one triangle
+    // is see-through, and it is the last one now
     mesh_t mesh;
-    const std::vector<uint32_t> textures = {1, 1, 0, 2, 2, 2, 2};
+    const std::vector<uint32_t> textures = {1, 1, 0, 2, 2, 2, 2, 0, 0};
     CHECK(mesh_build(&l.model, &l.library, MESH_DEFAULT_CREASE_ANGLE, &mesh) && mesh.textures.size() == 3 && mesh.triangle_textures == textures &&
               mesh.textures[1].alpha_cutoff == 0.5f && mesh.textures[2].alpha_cutoff == 0.0f,
           "mesh textures");
+    CHECK(mesh.blended_triangles == 1 && mesh.alphas.size() == mesh.vertex_count() && mesh.alphas[mesh.indexes.back()] == 0.25f, "%zu see-through triangles", mesh.blended_triangles);
+}
+
+/**
+ * @brief the alpha of COLOR_0 counts for a blended material, and only there
+ */
+void test_vertex_alphas() {
+    doc_t d;
+    const size_t positions = d.floats({0, 0, 0, 1, 0, 0, 0, 1, 0}, "VEC3");
+    const size_t colors = d.floats({1, 0, 0, 0.5f, 0, 1, 0, 1, 0, 0, 1, 0}, "VEC4"), solid = d.floats({1, 0, 0, 0, 1, 0, 0, 0, 1}, "VEC3"),
+                 strange = d.floats({1, 0, 0, 7, 0, 1, 0, -3, 0, 0, 1, 1}, "VEC4");
+    d.materials = {"{\"alphaMode\":\"BLEND\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,1,1,0.5]}}", "{\"alphaMode\":\"BLEND\"}", "{}"};
+    std::string primitives;
+    for (const size_t c : {colors, solid, strange}) {
+        for (size_t m = 0; m < d.materials.size(); ++m) {
+            primitives += std::string(primitives.empty() ? "" : ",") + "{\"attributes\":{\"POSITION\":" + text_of(positions) + ",\"COLOR_0\":" + text_of(c) + "},\"material\":" + text_of(m) + "}";
+        }
+    }
+    d.meshes.push_back("{\"primitives\":[" + primitives + "]}");
+    loaded_t l(d.json());
+    CHECK(l.ok && l.model.vertex_count == 27 && l.warnings.empty(), "%s", l.error.c_str());
+    if (!l.ok || l.model.vertex_count != 27) return;
+    const uint32_t expected[3][3] = {{128, 255, 0}, {255, 255, 255}, {255, 0, 255}};
+    for (size_t v = 0; v < 27; ++v) CHECK(l.model.vertices[v].color >> 24 == expected[v / 9][v % 3], "vertex %zu has the alpha %u", v, l.model.vertices[v].color >> 24);
+
+    // the first material is see-through anyway. the second one is where a vertex is, which goes for all of its triangles
+    mesh_t mesh;
+    CHECK(mesh_build(&l.model, &l.library, MESH_DEFAULT_CREASE_ANGLE, &mesh) && mesh.triangle_count() == 9 && mesh.blended_triangles == 6, "%zu see-through triangles", mesh.blended_triangles);
+    if (mesh.triangle_count() != 9 || mesh.blended_triangles != 6) return;
+    // material 0 and 1 with each of the colors, in the order of the file
+    for (size_t t = 0; t < 6; ++t) {
+        for (size_t k = 0; k < 3; ++k) {
+            const float alpha = static_cast<float>(expected[t / 2][k]) / 255.0f * (t % 2 ? 1.0f : 0.5f), got = mesh.alphas[mesh.indexes[(3 + t) * 3 + k]];
+            CHECK(std::fabs(got - alpha) < 1e-6f, "corner %zu of see-through triangle %zu has the alpha %g", k, t, got);
+        }
+    }
 }
 
 } // namespace
@@ -1314,4 +1357,5 @@ void run_gltf_tests() {
     test_required_extensions();
     test_warnings();
     test_alpha_modes();
+    test_vertex_alphas();
 }
