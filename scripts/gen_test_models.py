@@ -23,6 +23,8 @@ The model is picked by the file name:
                         sun, for the light that surfaces give each other. writes room.mtl next to it
     neon_knot.obj       the knot as a thin tube that glows in all colors, and white spheres, for the light that it
                         gives them and the ground at dusk. writes neon_knot.mtl and hues.png next to it
+    glass_balls.obj     a circle of 8 glass balls in all colors that cut through each other, with a lamp or a golden
+                        ball in each, for what can be seen through. writes glass_balls.mtl next to it
 """
 
 import math
@@ -523,6 +525,24 @@ def neon_knot(f, N=400, M=32):
         count = sphere(f, (x, r, z), r, count)
 
 
+def glass_balls(f, count=8, r=0.5):
+    with open(os.path.join(os.path.dirname(f.name), "glass_balls.mtl"), "w") as m:
+        m.write("# made by gen_test_models.py\nnewmtl lamp\nKd 0 0 0\nPr 0.5\nKe 14 10 5\nnewmtl gold\nKd 1 0.889 0.614\nPm 1\nPr 0.15\n")
+        for i in range(count):
+            color = rainbow(i / count)
+            m.write(f"newmtl glass_{i}\nKd " + " ".join(f"{(c / max(color)) ** 1.6:.3f}" for c in color) + "\nPr 0.05\nd 0.3\n")
+
+    f.write("# a circle of glass balls that cut through each other, with a lamp or a golden ball in each\nmtllib glass_balls.mtl\n")
+    vertices = 0
+    for i in range(count):
+        a = 2 * math.pi * i / count
+        center = (math.sin(a), r, math.cos(a))
+        f.write(f"usemtl glass_{i}\n")
+        vertices = sphere(f, center, r, vertices)
+        f.write("usemtl gold\n" if i % 2 else "usemtl lamp\n")
+        vertices = sphere(f, center, 0.2 if i % 2 else 0.12, vertices)
+
+
 MODELS = {
     "torus.obj": torus,
     "cube.obj": cube,
@@ -535,6 +555,7 @@ MODELS = {
     "material_spheres.obj": material_spheres,
     "room.obj": room,
     "neon_knot.obj": neon_knot,
+    "glass_balls.obj": glass_balls,
 }
 
 

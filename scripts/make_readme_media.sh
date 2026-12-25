@@ -4,9 +4,9 @@
 # usage: scripts/make_readme_media.sh        (make media also draws the benchmark chart)
 #
 # Needs build/openrast (make), ffmpeg with drawtext and python3 for the test models.
-# Environment: BIN (default build/openrast), OUT (default docs/media), ONLY (some of neon, sky, room, knot, panorama, materials,
-# pbr, shading, filtering, msaa, viewer, separated by spaces, to make only those; default all), PANORAMA (an .hdr file for
-# the panorama picture, which is skipped without it. The README's is san_giuseppe_bridge_2k.hdr from
+# Environment: BIN (default build/openrast), OUT (default docs/media), ONLY (some of neon, sky, room, glass, knot, panorama,
+# materials, pbr, shading, filtering, msaa, viewer, separated by spaces, to make only those; default all), PANORAMA (an .hdr
+# file for the panorama picture, which is skipped without it. The README's is san_giuseppe_bridge_2k.hdr from
 # https://polyhaven.com/a/san_giuseppe_bridge, CC0), QUALITY (of the animations, as libwebp counts it, default 80).
 #
 # The pictures are one and a half times to twice as large as the README shows them, so that they are sharp on screens with small
@@ -18,7 +18,7 @@ cd "$(dirname "$0")/.."
 
 BIN=${BIN:-build/openrast}
 OUT=${OUT:-docs/media}
-ONLY=${ONLY:-neon sky room knot panorama materials pbr shading filtering msaa viewer}
+ONLY=${ONLY:-neon sky room glass knot panorama materials pbr shading filtering msaa viewer}
 PANORAMA=${PANORAMA:-}
 QUALITY=${QUALITY:-80}
 WORK=$(mktemp -d)
@@ -34,7 +34,7 @@ wanted() {
     [[ " $ONLY " == *" $1 "* ]]
 }
 
-for model in torus knot_100k knot_400k checker_plane bumpy_torus lattice_torus material_spheres room neon_knot; do
+for model in torus knot_100k knot_400k checker_plane bumpy_torus lattice_torus material_spheres room neon_knot glass_balls; do
     [ -f "models/$model.obj" ] || python3 scripts/gen_test_models.py "models/$model.obj"
 done
 mkdir -p "$OUT"
@@ -80,15 +80,16 @@ turntable() {
 }
 
 # animation <out> <fps> <dir>[:<label>] ...
-# Puts the frame sequences side by side, with a thin line between them.
+# Puts the frame sequences side by side, with a thin line between them. CROP=<width>:<height> only takes the middle of the frames.
 animation() {
     local out=$1 fps=$2
     shift 2
     local inputs=() graph="" stack="" n=$# k=0
     for spec in "$@"; do
-        local dir=${spec%%:*} filters=null
+        local dir=${spec%%:*} filters=${CROP:+crop=$CROP}
+        filters=${filters:-null}
         inputs+=(-framerate "$fps" -i "$WORK/$dir/%03d.ppm")
-        [[ $spec == *:* ]] && filters=$(label "${spec#*:}" 24)
+        [[ $spec == *:* ]] && filters+=",$(label "${spec#*:}" 24)"
         [ $((k + 1)) -lt "$n" ] && filters+=",pad=iw+4:ih:0:0:0x2a2a2a"
         graph+="[$k:v]$filters[p$k];"
         stack+="[p$k]"
@@ -140,6 +141,13 @@ if wanted room; then
         done
     done
     animation room.webp 16 "room_off:-softshadows off" "room_on:-softshadows on"
+fi
+
+if wanted glass; then
+    # once around glass balls after sunset. from further away and cut, close to a wide view they would look like eggs
+    echo "rendering the glass ..."
+    turntable glass glass_balls 1800 900 120 12 3 -sun -6 -envturn 180 -shadows -floor -zoom 0.95
+    CROP=1200:600 animation glass.webp 20 glass
 fi
 
 if wanted knot; then

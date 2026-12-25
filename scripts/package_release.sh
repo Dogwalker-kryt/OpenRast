@@ -24,14 +24,14 @@ cmake -S . -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release -DOPENRAST_ARCH=x86-6
     -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" >/dev/null
 cmake --build "$BUILD" --target openrast openrast_tests
 # without the GTK 4 headers CMake leaves the window out with only a warning
-if ! readelf -d "$BUILD/openrast" | grep -q 'libgtk-4'; then
+if ! readelf -d "$BUILD/openrast" | grep 'libgtk-4' >/dev/null; then
     echo "openrast was built without the GTK 4 window: install the GTK 4 headers (libgtk-4-dev)" >&2
     exit 1
 fi
 
 rm -rf "$STAGE" "$OUT/$NAME.zip"
 mkdir -p "$STAGE/models"
-for model in torus cube knot_100k textured_torus checker_plane bumpy_torus lattice_torus material_spheres room neon_knot; do
+for model in torus cube knot_100k textured_torus checker_plane bumpy_torus lattice_torus material_spheres room neon_knot glass_balls; do
     python3 scripts/gen_test_models.py "$STAGE/models/$model.obj" >/dev/null
 done
 
@@ -44,6 +44,7 @@ done
 "$BUILD/openrast" -model "$STAGE/models/room.obj" -w 320 -h 240 -sun 57 -envturn 75 -shadows -yaw 0 -pitch 3 -zoom 0.6 \
     -png "$BUILD/check.png" >/dev/null
 "$BUILD/openrast" "$STAGE/models/neon_knot.obj" -w 320 -h 240 -sun -9 -shadows -floor -png "$BUILD/check.png" >/dev/null
+"$BUILD/openrast" "$STAGE/models/glass_balls.obj" -w 320 -h 240 -sun -6 -shadows -floor -png "$BUILD/check.png" >/dev/null
 
 cp "$BUILD/openrast" "$STAGE/"
 strip "$STAGE/openrast"
@@ -65,6 +66,7 @@ Needs
 
 Try it
   ./openrast models/neon_knot.obj -sun -9 -envturn 180 -shadows -floor -msaa 4     a knot that glows after sunset
+  ./openrast models/glass_balls.obj -sun -6 -envturn 180 -shadows -floor -msaa 4   glass with lamps in it
   ./openrast models/lattice_torus.obj -env sky -shadows -floor -msaa 4             up and down move the sun
   ./openrast models/material_spheres.obj -shade pbr -msaa 4                        gold, copper and plastic
   ./openrast models/bumpy_torus.obj -lights sun -shadows -floor                    tiles and studded steel

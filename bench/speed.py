@@ -41,6 +41,7 @@ SCENES = [
     ('knot, sky, shadows, ground, MSAA', 'knot_100k', '-sun 20 -shadows -floor -msaa 4'),
     ('cutouts, sky, shadows, ground', 'lattice_torus', '-sun 20 -shadows -floor'),
     ('glowing knot at dusk, MSAA', 'neon_knot', '-sun -9 -shadows -floor -msaa 4'),
+    ('glass balls at dusk, MSAA', 'glass_balls', '-sun -6 -shadows -floor -msaa 4'),
 ]
 
 

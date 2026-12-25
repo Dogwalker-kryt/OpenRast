@@ -19,7 +19,7 @@ OpenRast turns 3D models into pictures without a graphics card. It loads Wavefro
 - **Lit like the real world**: metal and plastic, polished or dull, lit from all around by a photo studio, a sky with the sun at any height or a panorama photo, with soft shadows, bounced light and glowing lamps.
 - **Reads real files**: OBJ with MTL materials, glTF 2.0 as `.gltf` and `.glb`, and PNG, JPEG, TGA, PNM and `.hdr` images.
 - **Easy to build in**: one header, one static library, with CMake, `find_package` or pkg-config.
-- **Tested**: more than 6,000 checks, three fuzzers, and Clang's and GCC's sanitizers on every push.
+- **Tested**: more than 7,000 checks, three fuzzers, and Clang's and GCC's sanitizers on every push.
 
 > **Status: work in progress.** This is an experimental learning project, not a complete 3D engine or a stable library. Interfaces and features may change.
 
@@ -62,6 +62,10 @@ All of these are OpenRast's own pixels, at up to twice the size they are shown a
 **Light from surface to surface**. A day in a room with white, red and blue walls and a hole in its roof, without and with `-softshadows` and `-bounces`: the sun lights a patch of the floor, the floor lights the walls, and those color each other, the ball and the shadows. Corners get darker, because less light finds its way there.
 
 <p align="center"><img src="docs/media/room.webp" width="856" alt="Two pictures of the same room side by side, a patch of sunlight moves over the floor and the walls. On the left everything in the shadow has the same flat gray, on the right the walls glow red and blue onto the ball, the box and the floor, and the corners are dark"></p>
+
+**Glass** (`-sun -6 -envturn 180 -shadows -floor`). A circle of glass balls after sunset, with a lamp or a golden ball in each. They cut through each other, so there is no right order to draw them in. Instead every pixel collects all the surfaces that can be seen there, and mixes their light from the farthest to the nearest.
+
+<p align="center"><img src="docs/media/glass.webp" width="800" alt="Eight big glass balls in all colors stand in a circle on a dark plain and overlap. Lamps and golden balls shine through them, and through several of them behind each other, while the camera goes around from the glowing horizon to the dark side of the sky"></p>
 
 **409,600 triangles** (`-sun 17 -roughness 0.15 -shadows -floor`) at 40 frames per second, 1200 × 600 on the same 4 cores: a knot of polished plastic in all colors, while the camera goes around it.
 
@@ -182,7 +186,7 @@ Useful `make` targets:
 | `make gtk` | Open the real-time preview of `MODEL` with the depth buffer. |
 | `make bench` | Run the headless benchmark on `MODEL`. |
 | `make test` | Build and run the unit tests (`build/openrast_tests`), every group in a process of its own. `ARGS="raster texture"` runs only those groups. |
-| `make models` | Generate the test models (torus, cube, 100k and 400k triangle knots, a textured torus, a checkerboard plane, a torus with normal maps, one full of holes, spheres of gold, copper and plastic, a room with colored walls, and a knot that glows) into `models/`. |
+| `make models` | Generate the test models (torus, cube, 100k and 400k triangle knots, a textured torus, a checkerboard plane, a torus with normal maps, one full of holes, spheres of gold, copper and plastic, a room with colored walls, a knot that glows, and glass balls with lamps in them) into `models/`. |
 | `make asan` | Build with AddressSanitizer and UBSan into `build-asan/`; run the tests there with `build-asan/openrast_tests`. |
 | `make fuzz` | Build the libFuzzer targets with Clang into `build-fuzz/` and run one (`FUZZER=image`, `model` or `gltf`, `FUZZ_TIME` seconds). |
 | `make compare` | Render the test models with OpenRast and with Mesa's llvmpipe: check that the images match, then time both (`QUICK=1` for a short run). See [bench/RESULTS.md](bench/RESULTS.md). |
@@ -430,7 +434,7 @@ OpenRast is faster in 33 of the 34 configurations: by 2.2× to 6.2× on the big 
 make test
 ```
 
-More than 6,000 checks compare OpenRast with formulas, with simpler second versions of its code in double precision, with rays and paths followed one by one, and with the same picture made in another way: that triangles sharing an edge never leave a gap or draw a pixel twice, that every thread count gives the same picture to the last bit, that white things in white surroundings can't be seen, that a room whose walls all glow is as bright as a formula says, that JPEG images decode to exactly the pixels of libjpeg-turbo, that broken files fail with the right reason. Three fuzzers feed random input to everything that reads files. [docs/testing.md](docs/testing.md) has all of it.
+More than 7,000 checks compare OpenRast with formulas, with simpler second versions of its code in double precision, with rays and paths followed one by one, and with the same picture made in another way: that triangles sharing an edge never leave a gap or draw a pixel twice, that every thread count gives the same picture to the last bit, that white things in white surroundings can't be seen, that a room whose walls all glow is as bright as a formula says, that JPEG images decode to exactly the pixels of libjpeg-turbo, that broken files fail with the right reason. Three fuzzers feed random input to everything that reads files. [docs/testing.md](docs/testing.md) has all of it.
 
 GitHub Actions (`.github/workflows/ci.yml`) runs the tests with GCC and Clang on every push, again under AddressSanitizer and UBSan, and the fuzzers for a minute each. It also installs the library and builds the example against it, builds the API reference, checks that OpenRast draws the same images as Mesa's llvmpipe, and measures whether a change makes it faster or slower.
 
