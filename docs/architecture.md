@@ -92,9 +92,10 @@ flowchart TD
 | `src/render/glow.*` | How bright a pixel really is, kept in its alpha, and the glow around what is too bright for the screen |
 | `src/render/srgb.hpp`, `lanes.hpp` | Small AVX2 helpers: screen colors to linear light and back, masks for the last lanes |
 | `src/render/shadow_map.*` | Shadow maps: aiming one at the scene from a light |
+| `src/render/shadow_filter.*` | Looking a shadow map up for 8 pixels at a time, with edges that get softer the farther away what casts them is |
 | `src/render/soft_shadows.*`, `soft_bounces.cpp`, `soft_shadows_detail.hpp` | Soft shadows in the light from all around, and the light that surfaces give each other |
 | `src/render/soft_shadows_sample.hpp` | Looking both up for 8 pixels at a time |
-| `src/render/shading.hpp` | Lights in view space, Blinn-Phong, shadow lookups and the per-pixel shaders |
+| `src/render/shading.hpp` | Lights in view space, Blinn-Phong and the per-pixel shaders |
 | `src/render/thread_pool.*` | Persistent worker threads |
 | `src/render/tile_shares.*` | Which thread draws which tiles |
 | `src/render/cpus.*` | How many CPUs and cores the process may use |
@@ -586,16 +587,49 @@ least half of what is behind it, and none elsewhere: its texture has a cutoff fo
 
 When `render_settings_t::shadows` is set, the vertex stage gives every vertex 3 more varyings, its texel x, y and
 depth in the map. They are affine in world space, so with perspective-correct interpolation they are exact at every
-pixel. `shadow8_t` then compares each pixel's depth with the 4 texels around it, counts the ones outside the map as
-lit and blends the 4 results bilinearly (percentage-closer filtering): a shadow edge becomes a soft step one texel
-wide instead of a stair of texels.
+pixel. How much of the light gets to that place is what `shadow8_t` finds out (`src/render/shadow_filter.*`).
 
-The map stores flat steps where the surface is tilted, so a surface would shadow itself in stripes (shadow acne).
-Two things prevent that: before the vertex is projected into the map it moves 1.5 texels along its normal, toward the
-side that faces the light, and the comparison allows one texel of depth. The offset along the normal grows with the
-texel size and keeps surfaces clean that the light only grazes, where a depth bias alone would have to be so large
-that shadows come loose from the objects that cast them (peter panning). The tests render planes at many angles and a
-sphere at several map sizes and check that no lit pixel gets darker.
+The sun is a disc, half a degree wide. Near the edge of a shadow one part of it looks past the thing that casts the
+shadow and the rest is hidden, and the farther away that thing is the wider this edge gets: the shadow of a pole is sharp at
+its foot and soft at its top. Seen from a pixel the disc (`shadow_map_t::disc`) is the end of a narrow cone. In the map the
+cone covers a circle of texels, a small one for things nearby and a big one for those far away. Every texel in it hides the
+light or doesn't, and the share of those that don't is the share of the light that arrives (percentage-closer filtering).
+Finding the right circle takes two steps:
+
+1. How far away is what hides the light? Every texel in the way gets a circle as big as the cone is at its depth. Those
+   whose circle reaches the pixel are counted, the smaller the circle the more, for an average distance.
+2. The cone at that distance has one circle for all of them, and in there the open and the blocked texels are counted. Where
+   the surface itself comes nearer to the light within the circle, only what is in front of that is in the way.
+
+No circle gets smaller than 1.5 texels, or edges would show the texels as stairs, and texels at its rim count in part, so that
+nothing jumps when a pixel moves. Things so close that their circle would be smaller are kept apart from the others: their
+share is counted in a circle of exactly that size, the wide circle leaves them out, since nobody knows what is behind them, and
+the two results are multiplied. So the foot of a wall stays sharp in the soft shadow of a roof high above it. Without a disc only
+that smallest circle is left, and all edges are equally sharp.
+
+Compared with the average of 64 sharp shadows from all over the disc, the light at the edges of the shadow that a knot throws onto
+the ground is off by 0.02 on average, where 1 is all of the light. A single circle for everything that is far away is too simple
+where things at very different distances hide the light together: for a torus full of holes it is 0.02 to 0.06.
+
+A circle can have a radius of 192 texels, that is more than 100,000 of them. So there are six copies of the map, each with a
+quarter of the texels of the one before, and a circle is looked up in the first one in which its radius is at most 7. A
+texel of a copy is one of the map and not an average, because halfway between a near and a far thing there is nothing that could
+hide any light. Which one it is changes from cell to cell, and together they take every row and every column of the map equally
+often, so that a thin wire doesn't fall between them.
+
+**Most pixels aren't near any edge**, and `shadow_search_t` tells them so. It knows for every cell of 8 × 8 texels what is around
+it: the nearest and the farthest depth in all circles that a pixel there could have, and two parallel planes with everything
+between them that the smallest circle can see. A surface that is tilted against the light is deep, but close to such a plane.
+One look at that is enough for about 9 of 10 pixels: nothing is in the way, or everything. `shadow_at_edges()` gets the others.
+Most of them only need a look at smaller or bigger cells or at the 4 × 4 texels around them, for all 8 at once, and in the picture
+of a knot on a floor 1 of 150 pixels takes the two steps above. All of this is made anew when the map gets another drawing
+(`shadow_map_t::drawing`), for 1024 × 1024 texels in about 0.3 ms with 4 threads.
+
+The map stores flat steps where the surface is tilted, so a surface would shadow itself in stripes (shadow acne). Two things
+prevent that: the place that is looked up lies 2 texels off the surface, along its normal and on the side that is seen, and the
+comparison allows one texel of depth. The texels of the smallest circle are less than 2 texels away, so a flat surface is never in
+its own way, however little the light grazes it. A depth bias alone would have to be so large there that shadows come loose from
+the objects that cast them (peter panning). Surfaces that are turned away from the light are dark without a look at the map.
 
 The shadow only blocks the light the map was made for: the shaders keep that light apart from the others and
 multiply its diffuse and specular terms by how lit the pixel is. In pbr shading only that light is dimmed, what comes

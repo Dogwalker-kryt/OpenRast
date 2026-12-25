@@ -81,6 +81,7 @@ set(OPENRAST_CORE_SOURCES
     src/render/tile_shares.cpp
     src/render/pbr.cpp
     src/render/glow.cpp
+    src/render/shadow_filter.cpp
     src/render/shadow_map.cpp
     src/render/soft_bounces.cpp
     src/render/soft_shadows.cpp
@@ -159,6 +160,7 @@ if(OPENRAST_BUILD_TESTS)
         tests/test_texture.cpp
         tests/test_samplers.cpp
         tests/test_lighting.cpp
+        tests/test_shadow_filter.cpp
         tests/test_normal_map.cpp
         tests/test_obj.cpp
         tests/test_gltf.cpp

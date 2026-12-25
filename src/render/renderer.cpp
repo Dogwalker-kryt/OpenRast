@@ -160,7 +160,7 @@ void add_discs(const lighting_t &lighting, const mat4f_t &to_view, const float t
 /**
  * @brief the ground and what is needed to look up the shadows on it, out->view and out->soft have to be there
  */
-void add_ground(const ground_t &ground, const camera_t *camera, const render_settings_t &settings, background_frame_t *out) {
+void add_ground(const ground_t &ground, const camera_t *camera, const render_settings_t &settings, render_state_t *state, background_frame_t *out) {
     const vec3f_t place = place_of(camera);
     const float above = place.y - ground.height;
     if (!(above > 0.0f) || !std::isfinite(above)) return;
@@ -189,7 +189,8 @@ void add_ground(const ground_t &ground, const camera_t *camera, const render_set
                          around_of(level.around.z, level.all.z - sun.z, missing.z)};
     const auto per_light = [](const float all) { return all > 1e-20f ? 1.0f / all : 0.0f; };
     out->per_light = {per_light(level.all.x), per_light(level.all.y), per_light(level.all.z)};
-    if (!(missing.x > 0.0f || missing.y > 0.0f || missing.z > 0.0f)) return;
+    // a light from below doesn't get to the ground at all, and has no shadows there
+    if (!(missing.x > 0.0f || missing.y > 0.0f || missing.z > 0.0f) || !(map->direction.y > 0.0f)) return;
     const mat4f_t to_texel = mat4f_mul(map->world_to_texel, turn);
     const auto along = [&to_texel](const vec3f_t v, const float w) -> vec3f_t {
         const vec4f_t t = mat4f_mul_vec4f(&to_texel, {v.x, v.y, v.z, w});
@@ -198,7 +199,7 @@ void add_ground(const ground_t &ground, const camera_t *camera, const render_set
     out->shadow_share = missing;
     out->shadow_camera = along(out->camera, 1.0f);
     for (int i = 0; i < 3; ++i) out->shadow_view[i] = along(out->view[i], 0.0f);
-    out->shadow = shadow_lookup(*map);
+    out->shadow = shadow_lookup(*map, mat4f_identity(), &state->shadow_search, &state->pool);
 }
 
 /**
@@ -374,6 +375,8 @@ void renderer_t::render_shadow_map(shadow_map_t *map, const mesh_t *mesh, const 
     const color_t unused = 0;
     const color_t *clear = map->empty ? &unused : nullptr;
     map->empty = false;
+    static std::atomic<uint64_t> drawings{0};
+    map->drawing = 1 + drawings.fetch_add(1, std::memory_order_relaxed);
 
     if (mesh->triangle_count() == 0) {
         if (clear) state_->clear(frame, grid, 0);
@@ -414,7 +417,7 @@ void renderer_t::render_background(openrast::FB2 *fb, const openrast::DB *db, co
     add_discs(settings->lighting, to_view, settings->environment_turn, settings->exposure, 2.0f / (projection.m[1][1] * static_cast<float>(fb->height)), &frame);
     if (ground) {
         frame.soft = soft_shadows_of(fb, camera, projection, *settings);
-        add_ground(*ground, camera, *settings, &frame);
+        add_ground(*ground, camera, *settings, state_.get(), &frame);
     }
 
     const tile_grid_t grid = tile_grid_t::make({0, 0, static_cast<int32_t>(fb->width) - 1, static_cast<int32_t>(fb->height) - 1});
@@ -535,23 +538,9 @@ void renderer_t::render_mesh(openrast::FB2 *fb, openrast::DB *db, const mesh_t *
     frame.normal_matrix = rotation_of(pbr ? mat4f_mul(mat4f_rotate_y(-settings->environment_turn), *model_matrix) : model_view);
 
     if (frame.shadows) {
-        const mat4f_t &m = *model_matrix;
-        frame.model_to_shadow = mat4f_mul(map->world_to_texel, m);
-        // a model normal turned into world space (scale divided out), then into shadow map units, times the offset
-        const float model_scale = std::sqrt(m.m[0][0] * m.m[0][0] + m.m[1][0] * m.m[1][0] + m.m[2][0] * m.m[2][0]);
-        const float offset = SHADOW_NORMAL_OFFSET * map->texel / (model_scale > 0.0f ? model_scale : 1.0f);
-        for (int r = 0; r < 3; ++r) {
-            for (int c = 0; c < 3; ++c) {
-                float sum = 0.0f;
-                for (int k = 0; k < 3; ++k) sum += map->world_to_texel.m[r][k] * m.m[k][c];
-                frame.normal_to_shadow.m[r][c] = sum * offset;
-            }
-        }
-        const vec3f_t d = map->direction;
-        frame.light_in_model = {m.m[0][0] * d.x + m.m[1][0] * d.y + m.m[2][0] * d.z,
-                                m.m[0][1] * d.x + m.m[1][1] * d.y + m.m[2][1] * d.z,
-                                m.m[0][2] * d.x + m.m[1][2] * d.y + m.m[2][2] * d.z};
-        frame.shadow = shadow_lookup(*map);
+        frame.model_to_shadow = mat4f_mul(map->world_to_texel, *model_matrix);
+        const mat4f_t to_normals = pbr ? mat4f_rotate_y(-settings->environment_turn) : camera_rotation(camera);
+        frame.shadow = shadow_lookup(*map, to_normals, &state_->shadow_search, &pool);
     }
 
     // a few panes of glass in a big mesh have their vertices at its end

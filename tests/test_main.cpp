@@ -1484,6 +1484,7 @@ constexpr test_group_t GROUPS[] = {
     {"render", run_render_tests},
     {"visible_first", run_visible_first_tests},
     {"blended", run_blended_tests},
+    {"shadow_filter", run_shadow_filter_tests},
     {"tile_shares", run_tile_share_tests},
     {"image", run_image_tests},
     {"texture", run_texture_tests},

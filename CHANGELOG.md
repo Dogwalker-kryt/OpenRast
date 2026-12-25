@@ -23,8 +23,11 @@ Each version's section is also the text of its GitHub release.
   library, on by default with `-env`. With `-floor` the model stands on the ground of the sky or the photo and throws
   its shadow onto it. It is only drawn where no mesh is, smooth outlines with MSAA included, and adds about 2.5 ms to a
   frame of 1280 × 720 on 4 cores
-- A sun in an `.hdr` panorama is found and becomes a directional light (`panorama_take_sun()`), so photos give sharp shadows
-  that lie like the real ones in the picture
+- A sun in an `.hdr` panorama is found and becomes a directional light (`panorama_take_sun()`), so photos give shadows that lie
+  like the real ones in the picture and have edges as soft as those
+- The edges of shadows get softer the farther away what casts them is, as in the light of the real sun: sharp at the foot of a
+  pole, soft at its top. `directional_light_t::disc` says how big a light looks in the sky, and `shadow_map_t::disc` can change
+  that for the shadows alone. A frame with shadows takes 7 % longer on average than with the hard edges before, at most 19 %
 - Soft shadows in the light from all around, with every pbr picture: it gets darker in folds, between the parts of a model,
   under it and on the ground it stands on. The model is looked at from 256 directions, more of them where more light comes
   from, and what is known about a grid of points holds for every camera until the light or the model changes.
@@ -144,6 +147,7 @@ Each version's section is also the text of its GitHub release.
   normals around it and was turned against its neighbours, so it was lit from the wrong side. Neighbours with matching
   normals now stay wound alike, and such a mesh counts as closed again, which makes its shadow map faster
 - Single pixels in the wrong color at the outlines of closed models, where the back of the model won against its front
+- Stripes and dots of shadow where a round surface turns away from the light, above all with normal maps
 - Whether a picture was the same down to the last bit with any number of threads depended on how the compiler joined
   multiplications and additions, which it can do differently in every copy of a loop. The library is built with
   `-ffp-contract=off` now

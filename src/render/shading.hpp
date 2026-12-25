@@ -9,6 +9,7 @@
 #include "../rasterizer/simd/loads.hpp"
 #include "../rasterizer/vector/vec.h"
 #include "lighting.hpp"
+#include "shadow_filter.hpp"
 #include "texture_sample.hpp"
 #include <immintrin.h>
 #include <algorithm>
@@ -228,78 +229,6 @@ private:
 };
 
 /**
- * @brief looks up a shadow map for 8 pixels
- * @note percentage closer filtering: the 4 texels around the point are each lit or not, blended bilinearly.
- *       that gives shadow edges a 1 texel wide soft border instead of stair steps
- */
-struct shadow8_t {
-    const float *depth;  // size * size, see shadow_map_t
-    __m256i size;
-    __m256 bias;         // NDC depth, a surface only shadows itself when it is this far behind the stored depth
-
-    /**
-     * @param u texel x, see shadow_map_t::world_to_texel
-     * @param v texel y
-     * @param z NDC depth seen from the light
-     * @return how much light reaches the 8 pixels, 0 to 1. outside the map everything is lit, nan is in shadow
-     */
-    __always_inline __m256 lit(const __m256 u, const __m256 v, const __m256 z) const {
-        const __m256 half = _mm256_set1_ps(0.5f);
-        // texel i has its center at i + 0.5
-        const __m256 x = _mm256_sub_ps(u, half);
-        const __m256 y = _mm256_sub_ps(v, half);
-        const __m256 x0 = _mm256_floor_ps(x);
-        const __m256 y0 = _mm256_floor_ps(y);
-        const __m256 fx = _mm256_sub_ps(x, x0);
-        const __m256 fy = _mm256_sub_ps(y, y0);
-        // nan and anything too big for an int become INT_MIN, which is outside
-        const __m256i ix = _mm256_cvttps_epi32(x0);
-        const __m256i iy = _mm256_cvttps_epi32(y0);
-        const __m256 reference = _mm256_sub_ps(z, bias);
-        const __m256 one = _mm256_set1_ps(1.0f);
-        const __m256i minus_one = _mm256_set1_epi32(-1);
-        const __m256i jx = _mm256_sub_epi32(ix, minus_one);
-        const __m256i jy = _mm256_sub_epi32(iy, minus_one);
-
-        const auto within = [&](const __m256i cx, const __m256i cy) {
-            return _mm256_and_si256(_mm256_and_si256(_mm256_cmpgt_epi32(cx, minus_one), _mm256_cmpgt_epi32(size, cx)),
-                                    _mm256_and_si256(_mm256_cmpgt_epi32(cy, minus_one), _mm256_cmpgt_epi32(size, cy)));
-        };
-        // the 4 texels around the place: mostly all of them are inside, or none. outside nothing is in the way
-        const __m256i far = _mm256_castps_si256(_mm256_set1_ps(INFINITY));
-        openrast::simd::two8_t near_row = {far, far}, next_row = {far, far};
-        const __m256i first = within(ix, iy), last = within(jx, jy);
-        if (openrast::simd::all_lanes(_mm256_and_si256(first, last))) {
-            openrast::simd::indexes8_t index;
-            openrast::simd::store_indexes(_mm256_add_epi32(_mm256_mullo_epi32(iy, size), ix), &index);
-            near_row = openrast::simd::load8_twice(depth, index);
-            next_row = openrast::simd::load8_twice(depth + _mm_cvtsi128_si32(_mm256_castsi256_si128(size)), index);
-        } else {
-            const __m256i others = _mm256_or_si256(within(jx, iy), within(ix, jy));
-            if (_mm256_movemask_epi8(_mm256_or_si256(_mm256_or_si256(first, last), others)) != 0) {
-                // only texels inside get looked at, the others load the first one
-                const auto texel = [&](const __m256i cx, const __m256i cy) {
-                    const __m256i inside = within(cx, cy);
-                    const __m256i index = _mm256_and_si256(_mm256_add_epi32(_mm256_mullo_epi32(cy, size), cx), inside);
-                    return _mm256_blendv_epi8(far, openrast::simd::load8(depth, index), inside);
-                };
-                near_row = {texel(ix, iy), texel(jx, iy)};
-                next_row = {texel(ix, jy), texel(jx, jy)};
-            }
-        }
-        const auto free = [&](const __m256i stored) { return _mm256_and_ps(_mm256_cmp_ps(reference, _mm256_castsi256_ps(stored), _CMP_LE_OQ), one); };
-        const __m256 t00 = free(near_row.first);
-        const __m256 t10 = free(near_row.second);
-        const __m256 t01 = free(next_row.first);
-        const __m256 t11 = free(next_row.second);
-        const __m256 top = _mm256_fmadd_ps(fx, _mm256_sub_ps(t10, t00), t00);
-        const __m256 bottom = _mm256_fmadd_ps(fx, _mm256_sub_ps(t11, t01), t01);
-        // max(nan, 0) is 0: a nan coordinate ends up in shadow instead of making the color nan
-        return _mm256_max_ps(_mm256_fmadd_ps(fy, _mm256_sub_ps(bottom, top), top), _mm256_setzero_ps());
-    }
-};
-
-/**
  * @brief rgb in [0, 1] to packed ARGB, clamps and maps nan to 0 like pack_rgb() (std::clamp would let nan through,
  *        and converting that to an integer is undefined)
  */
@@ -345,13 +274,15 @@ struct flat_shader_t {
  */
 struct flat_shadow_shader_t {
     static constexpr int VARYINGS = 3;
+    static constexpr bool DRAWN = true;
 
     const shadow8_t *shadow;
+    __m256 normal[3];              // of the triangle, on the side that is seen
     __m256 rest_r, rest_g, rest_b; // the color without the shadowed light
     __m256 add_r, add_g, add_b;    // what the shadowed light adds where nothing is in its way
 
-    __always_inline __m256i shade(const __m256 *var) const {
-        const __m256 s = shadow->lit(var[0], var[1], var[2]);
+    __always_inline __m256i shade(const __m256 *var, const __m256i drawn) const {
+        const __m256 s = shadow->lit(var[0], var[1], var[2], normal[0], normal[1], normal[2], _mm256_castsi256_ps(drawn));
         return pack_rgb(_mm256_fmadd_ps(s, add_r, rest_r), _mm256_fmadd_ps(s, add_g, rest_g), _mm256_fmadd_ps(s, add_b, rest_b));
     }
 };
@@ -364,6 +295,7 @@ template <bool VertexColor, bool Shadow = false>
 struct phong_shader_t {
     static constexpr int SHADOW = VertexColor ? 6 : 3;
     static constexpr int VARYINGS = SHADOW + (Shadow ? 3 : 0);
+    static constexpr bool DRAWN = true;
 
     light8_t light;
     __m256 base_r, base_g, base_b; // used when there are no vertex colors
@@ -372,10 +304,11 @@ struct phong_shader_t {
     phong_shader_t(const frame_lights_t &l, const vec3f_t base, const shadow8_t *s = nullptr)
         : light(l), base_r(_mm256_set1_ps(base.x)), base_g(_mm256_set1_ps(base.y)), base_b(_mm256_set1_ps(base.z)), shadow(s) {}
 
-    __always_inline __m256i shade(const __m256 *var) const {
+    __always_inline __m256i shade(const __m256 *var, [[maybe_unused]] const __m256i drawn) const {
         __m256 lit[3], shine[3];
         if constexpr (Shadow) {
-            light.template terms<true>(var[0], var[1], var[2], lit, shine, shadow->lit(var[SHADOW], var[SHADOW + 1], var[SHADOW + 2]));
+            const __m256 in_light = shadow->lit(var[SHADOW], var[SHADOW + 1], var[SHADOW + 2], var[0], var[1], var[2], _mm256_castsi256_ps(drawn));
+            light.template terms<true>(var[0], var[1], var[2], lit, shine, in_light);
         } else {
             light.terms(var[0], var[1], var[2], lit, shine);
         }
@@ -489,6 +422,7 @@ struct textured_shader_t {
     static constexpr int VARYINGS = SHADOW + (Shadow ? 3 : 0);
     static constexpr int DERIVATIVE_FIRST = UV;
     static constexpr int DERIVATIVES = 2;
+    static constexpr bool DRAWN = true;
 
     const texture_t *texture;
     const texture_t *normal_map;      // NormalMap only
@@ -496,6 +430,7 @@ struct textured_shader_t {
     const light8_t *light;            // Smooth only
     __m256 lit[3], shine[3];          // flat only, the triangle is lit once (without the shadowed light with Shadow)
     __m256 shadow_lit[3], shadow_shine[3]; // flat with Shadow: what the shadowed light adds
+    __m256 face[3];                   // flat with Shadow: the normal of the triangle, on the side that is seen
     __m256 base_r, base_g, base_b;    // surface color / 255, without VertexColor
     const shadow8_t *shadow;          // Shadow only
     texture_filter_t filter;
@@ -516,7 +451,7 @@ struct textured_shader_t {
         return alpha_cover_slope(*texture, var[UV], var[UV + 1], ddx, ddy, filter, cutoff);
     }
 
-    __always_inline __m256i shade(const __m256 *var, const __m256 *ddx, const __m256 *ddy) const {
+    __always_inline __m256i shade(const __m256 *var, const __m256 *ddx, const __m256 *ddy, [[maybe_unused]] const __m256i drawn) const {
         const __m256 u = var[UV], v = var[UV + 1];
         const texel8_t texel = texture_sample(*texture, filter, u, v, ddx, ddy);
 
@@ -534,7 +469,11 @@ struct textured_shader_t {
         b = _mm256_mul_ps(b, texel.b);
 
         [[maybe_unused]] __m256 in_light = _mm256_setzero_ps();
-        if constexpr (Shadow) in_light = shadow->lit(var[SHADOW], var[SHADOW + 1], var[SHADOW + 2]);
+        if constexpr (Shadow) {
+            // the light can't get to what the surface itself is in front of, whatever its normal map says
+            const __m256 *normal = Smooth ? var : face;
+            in_light = shadow->lit(var[SHADOW], var[SHADOW + 1], var[SHADOW + 2], normal[0], normal[1], normal[2], _mm256_castsi256_ps(drawn));
+        }
 
         if constexpr (Smooth) {
             __m256 normal[3] = {var[0], var[1], var[2]};

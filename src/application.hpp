@@ -115,6 +115,7 @@ struct application_t {
     hdr_image_t blurred_panorama;  // empty until it is needed
     bool has_sun = false;          // the sky has one, and some panoramas do
     directional_light_t sun;       // before the environment gets turned. its disc is 0 when panorama shows it already
+    float sun_size = SUN_DISC;     // how big its disc is, for the edges of the shadows
     float metallic = -1.0f;        // -metallic and -roughness of all materials, below 0: what they say
     float roughness = -1.0f;
     uint32_t environment_number = 0; // of the environment load_environment() made last
@@ -281,6 +282,7 @@ inline bool load_environment(application_t *state) {
         state->panorama = std::move(sky.panorama);
         state->has_sun = true;
         state->sun = sky.sun;
+        state->sun_size = sky.sun.disc;
         // nothing in the sky needs more texels, and with 512 moving the sun takes twice as long
         state->environment = environment_from_panorama(state->panorama, 256);
         log_info("environment   " ANSI_BOLD "sky" ANSI_RESET ANSI_GRAY " · sun " ANSI_RESET ANSI_BOLD "%.1f°" ANSI_RESET ANSI_GRAY " high · computed in %.0f ms" ANSI_RESET,
@@ -295,6 +297,7 @@ inline bool load_environment(application_t *state) {
         // the picture keeps its sun, only the light from all around has to do without it
         state->panorama = panorama;
         state->has_sun = panorama_take_sun(&panorama, &state->sun);
+        state->sun_size = state->sun.disc;
         state->sun.disc = 0.0f;
         state->environment = environment_from_panorama(panorama);
         char sun[64] = "";
@@ -490,6 +493,7 @@ inline void update_shadow_map(application_t *state, render_settings_t *settings)
     const mat4f_t before = map.world_to_texel, &now = map.world_to_texel; // the size of the map is in there too
     // the model fits into a sphere with radius 1 around the origin, everything that casts shadows
     if (!shadow_map_aim(&map, settings->lighting, 0, state->camera, {0.0f, 0.0f, 0.0f}, 1.0f, shadow_map_size(state))) return;
+    map.disc = sun_shines(state) ? state->sun_size : SUN_DISC;
     if (drawn && std::equal(&before.m[0][0], &before.m[0][0] + 16, &now.m[0][0])) {
         map.empty = false; // it still shows the model
     } else {

@@ -342,7 +342,10 @@ __m256i pbr_shade(const pbr_frame_t &frame, const pbr_material_t &material, cons
             const __m256 grazing = pow5(_mm256_sub_ps(one, v_dot_h));
 
             __m256 reaches = one;
-            if (i == frame.shadowed && p.shadow) reaches = frame.shadow->lit(p.shadow[0], p.shadow[1], p.shadow[2]);
+            if (i == frame.shadowed && p.shadow) {
+                const __m256 facing = _mm256_cmp_ps(n_dot_l, zero, _CMP_GT_OQ);
+                reaches = frame.shadow->lit(p.shadow[0], p.shadow[1], p.shadow[2], p.normal[0], p.normal[1], p.normal[2], facing);
+            }
             const float color[3] = {l.color.x, l.color.y, l.color.z};
             for (int c = 0; c < 3; ++c) {
                 const __m256 fresnel = _mm256_fmadd_ps(_mm256_sub_ps(one, f0[c]), grazing, f0[c]);
@@ -383,11 +386,10 @@ __m256i pbr_background(const background_frame_t &frame, const int32_t first_x, c
             s[1] = _mm256_fmadd_ps(s[1], far, _mm256_set1_ps(frame.shadow_camera.y));
             s[2] = _mm256_fmadd_ps(s[2], far, _mm256_set1_ps(frame.shadow_camera.z));
             // only a small part of the ground is on the map
-            const __m256 low = _mm256_min_ps(s[0], s[1]), high = _mm256_max_ps(s[0], s[1]);
-            const __m256 on_map = _mm256_and_ps(_mm256_cmp_ps(low, _mm256_set1_ps(-1.0f), _CMP_GT_OQ),
-                                                _mm256_cmp_ps(high, _mm256_cvtepi32_ps(_mm256_add_epi32(frame.shadow.size, _mm256_set1_epi32(1))), _CMP_LT_OQ));
-            if (_mm256_movemask_ps(_mm256_and_ps(on_map, on_ground)) != 0) {
-                in_shadow = _mm256_and_ps(_mm256_sub_ps(one, frame.shadow.lit(s[0], s[1], s[2])), on_ground);
+            const __m256 looked_up = _mm256_and_ps(on_ground, frame.shadow.on_map(s[0], s[1], s[2]));
+            if (_mm256_movemask_ps(looked_up) != 0) {
+                const __m256 zero = _mm256_setzero_ps();
+                in_shadow = _mm256_and_ps(_mm256_sub_ps(one, frame.shadow.lit(s[0], s[1], s[2], zero, one, zero, looked_up)), looked_up);
             }
         }
         if (frame.soft.ground) {

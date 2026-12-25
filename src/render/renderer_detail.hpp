@@ -107,12 +107,6 @@ __always_inline vec3f_t mat3f_mul_vec3f(const mat3f_t &mat, const vec3f_t v) {
     };
 }
 
-// shadow lookups start this many texels off the surface, along its normal towards the light. that keeps a
-// surface from shadowing itself where it is tilted against the light (shadow acne)
-constexpr float SHADOW_NORMAL_OFFSET = 1.5f;
-// and a surface has to be this many texels behind the stored depth to be in shadow
-constexpr float SHADOW_DEPTH_BIAS = 1.0f;
-
 /**
  * @return whether something can be looked up in map
  */
@@ -120,8 +114,36 @@ inline bool shadow_map_ready(const shadow_map_t *map) {
     return map && map->light >= 0 && !map->empty && map->size > 0 && map->depth.size() == static_cast<size_t>(map->size) * map->size;
 }
 
-inline shadow8_t shadow_lookup(const shadow_map_t &map) {
-    return {map.depth.data(), _mm256_set1_epi32(static_cast<int>(map.size)), _mm256_set1_ps(SHADOW_DEPTH_BIAS * map.texel / map.radius)};
+/**
+ * @param to_normals turns world space into that of the normals that lit() gets
+ * @param search gets ready for the map, on all threads of pool. null looks at the map for every place, with equally sharp edges
+ *        whatever the size of the light: for a few lookups in many maps
+ */
+inline shadow8_t shadow_lookup(const shadow_map_t &map, const mat4f_t &to_normals, shadow_search_t *search, thread_pool_t *pool) {
+    shadow8_t out;
+    out.depth = map.depth.data();
+    out.size = static_cast<int32_t>(map.size);
+    out.texel = map.texel / map.radius;
+    out.bias = SHADOW_DEPTH_BIAS * out.texel;
+    const auto turned = [&to_normals](const float x, const float y, const float z) -> vec3f_t {
+        const vec4f_t v = mat4f_mul_vec4f(&to_normals, {x, y, z, 0.0f});
+        return vec3f_normalize({v.x, v.y, v.z});
+    };
+    const auto &m = map.world_to_texel.m;
+    out.right = turned(m[0][0], m[0][1], m[0][2]);
+    out.up = turned(-m[1][0], -m[1][1], -m[1][2]); // texels go down
+    out.towards = turned(map.direction.x, map.direction.y, map.direction.z);
+    if (search) {
+        if (map.disc > 0.0f && std::isfinite(map.disc)) {
+            out.spread = map.disc / out.texel;
+            out.wide = SHADOW_LEAST_RADIUS / out.spread;
+        }
+        // enough for something as near to the light as possible around places as far away as possible, both on the map
+        const float most = std::clamp(2.0f * out.spread, SHADOW_LEAST_RADIUS, SHADOW_MOST_RADIUS);
+        search->build(map.depth.data(), map.size, most, map.drawing, pool);
+        out.set_search(search);
+    }
+    return out;
 }
 
 /**
@@ -169,9 +191,7 @@ struct frame_t {
 
     // shadows: transform_vertices() fills scratch->shadow and the policies with Shadow read it
     bool shadows;
-    mat4f_t model_to_shadow;   // model space -> shadow map texel x, y and NDC depth
-    mat3f_t normal_to_shadow;  // model space normal -> the normal offset in shadow map coordinates
-    vec3f_t light_in_model;    // towards the shadowed light in model space, says which side of a surface faces it
+    mat4f_t model_to_shadow; // model space -> shadow map texel x, y and NDC depth
     shadow8_t shadow;
 };
 
@@ -267,19 +287,15 @@ inline uint16_t transform_vertices(const frame_t &frame, const bool need_normals
         for (size_t i = first; i < last; ++i) view_tangents[i] = mat3f_mul_vec3f(normal_matrix, {tangents[i].x, tangents[i].y, tangents[i].z});
     }
 
-    if (!frame.shadows) return static_cast<uint16_t>(all_codes);
-    const mat4f_t to_shadow = frame.model_to_shadow;
-    const mat3f_t offset = frame.normal_to_shadow;
-    const vec3f_t light = frame.light_in_model;
-    vec3f_t *shadow = scratch->shadow.data();
-    for (size_t i = first; i < last; ++i) {
-        const vec3f_t p = positions[i];
-        const vec3f_t n = normals[i];
-        const vec4f_t s = mat4f_mul_vec4f(&to_shadow, {p.x, p.y, p.z, 1.0f});
-        // off the surface on the side that faces the light, also when the camera sees its back
-        const vec3f_t o = mat3f_mul_vec3f(offset, n);
-        const float side = n.x * light.x + n.y * light.y + n.z * light.z >= 0.0f ? 1.0f : -1.0f;
-        shadow[i] = {s.x + o.x * side, s.y + o.y * side, s.z + o.z * side};
+    if (frame.shadows) {
+        const mat4f_t to_shadow = frame.model_to_shadow;
+        const shadow8_t light = frame.shadow;
+        vec3f_t *shadow = scratch->shadow.data();
+        for (size_t i = first; i < last; ++i) {
+            const vec4f_t s = mat4f_mul_vec4f(&to_shadow, {positions[i].x, positions[i].y, positions[i].z, 1.0f});
+            const vec3f_t place = {s.x, s.y, s.z};
+            shadow[i] = need_normals ? light.lift_off(place, view_normals[i]) : place;
+        }
     }
     return static_cast<uint16_t>(all_codes);
 }
@@ -312,7 +328,8 @@ inline frame_t make_depth_frame(const mesh_t &mesh, const mat4f_t &view_projecti
     return frame;
 }
 
-// a policy says which varyings a shade mode needs and builds its shader
+// a policy says which varyings a shade mode needs and builds its shader. load() gets those of a vertex for the front of its
+// triangle, and turn() makes those of all three corners fit the side that is seen: facing is -1 when that is the back and else 1
 
 /**
  * @brief the shadow map coordinates of a vertex, the last 3 varyings of a policy with shadows
@@ -325,13 +342,70 @@ __always_inline void load_shadow(const frame_t &frame, const uint32_t vertex, fl
 }
 
 /**
+ * @brief shading with normals looks up places above the front of the surface, this takes them to the other side when that is seen
+ * @param var the normals come first, turned to it already
+ * @param first which varying the shadow map coordinates begin with
+ */
+template <size_t N>
+__always_inline void turn_shadows(const frame_t &frame, const float facing, float (&var)[3][N], const int first) {
+    if (__builtin_expect(facing > 0.0f, 1)) return;
+    for (float *corner : {var[0], var[1], var[2]}) {
+        float *place = corner + first;
+        const vec3f_t turned = frame.shadow.lift_off({place[0], place[1], place[2]}, {corner[0], corner[1], corner[2]}, 2.0f * SHADOW_NORMAL_OFFSET);
+        place[0] = turned.x;
+        place[1] = turned.y;
+        place[2] = turned.z;
+    }
+}
+
+/**
+ * @brief the normal of a vertex, the first 3 varyings of a policy with normals
+ */
+__always_inline void load_normal(const frame_t &frame, const uint32_t vertex, float *out) {
+    const vec3f_t n = frame.scratch->normals[vertex];
+    out[0] = n.x;
+    out[1] = n.y;
+    out[2] = n.z;
+}
+
+/**
+ * @brief turns a direction of all three corners to the side that is seen
+ * @param first which varying its x is
+ */
+template <size_t N>
+__always_inline void turn_directions(const float facing, float (&var)[3][N], const int first) {
+    for (float *corner : {var[0], var[1], var[2]}) {
+        for (int i = first; i < first + 3; ++i) corner[i] *= facing;
+    }
+}
+
+/**
+ * @return the normal of a triangle on the side that is seen, in the space of the lights
+ */
+__always_inline vec3f_t seen_normal(const frame_t &frame, const size_t triangle, const float facing) {
+    const vec3f_t n = mat3f_mul_vec3f(frame.normal_matrix, frame.mesh->face_normals[triangle]);
+    return {n.x * facing, n.y * facing, n.z * facing};
+}
+
+/**
+ * @brief flat shading looks up places above the triangle itself, on the side that is seen
+ * @param first which varying the shadow map coordinates begin with
+ */
+template <size_t N>
+__always_inline void lift_shadows(const frame_t &frame, const size_t triangle, const float facing, float (&var)[3][N], const int first) {
+    const vec3f_t lift = frame.shadow.lift_off({0.0f, 0.0f, 0.0f}, seen_normal(frame, triangle, facing));
+    for (float *corner : {var[0], var[1], var[2]}) {
+        corner[first] += lift.x;
+        corner[first + 1] += lift.y;
+        corner[first + 2] += lift.z;
+    }
+}
+
+/**
  * @brief the color a flat lit triangle gets, base times light plus highlight. with shadows split into the part
  *        without the shadowed light (rest) and what that light adds (add)
  */
-__always_inline void flat_light(const frame_t &frame, const size_t triangle, const float facing, const vec3f_t base,
-                                vec3f_t *rest, vec3f_t *add) {
-    const vec3f_t n = mat3f_mul_vec3f(frame.normal_matrix, frame.mesh->face_normals[triangle]);
-    const vec3f_t normal = {n.x * facing, n.y * facing, n.z * facing};
+__always_inline void flat_light(const frame_t &frame, const vec3f_t normal, const vec3f_t base, vec3f_t *rest, vec3f_t *add) {
     vec3f_t lit, shine, shadow_lit, shadow_shine;
     light_terms_scalar(frame.lights, normal, &lit, &shine, &shadow_lit, &shadow_shine);
     *rest = {base.x * lit.x + shine.x, base.y * lit.y + shine.y, base.z * lit.z + shine.z};
@@ -342,23 +416,23 @@ template <bool Shadow>
 struct flat_policy_t {
     static constexpr int N = Shadow ? 3 : 0;
 
-    __always_inline void load(const frame_t &frame, const uint32_t vertex, float, float *out) const {
+    __always_inline void load(const frame_t &frame, const uint32_t vertex, float *out) const {
         if constexpr (Shadow) load_shadow(frame, vertex, out);
     }
-    __always_inline void copy(const float *var, float, float *out) const {
-        for (int i = 0; i < N; ++i) out[i] = var[i];
+    template <size_t M>
+    __always_inline void turn(const frame_t &frame, const size_t triangle, const float facing, float (&var)[3][M]) const {
+        if constexpr (Shadow) lift_shadows(frame, triangle, facing, var, 0);
     }
 
     __always_inline auto shader(const frame_t &frame, const size_t triangle, const float facing) const {
+        const vec3f_t normal = seen_normal(frame, triangle, facing);
         if constexpr (Shadow) {
             vec3f_t rest, add;
-            flat_light(frame, triangle, facing, frame.mesh->face_colors[triangle], &rest, &add);
-            return flat_shadow_shader_t{&frame.shadow, _mm256_set1_ps(rest.x), _mm256_set1_ps(rest.y), _mm256_set1_ps(rest.z),
+            flat_light(frame, normal, frame.mesh->face_colors[triangle], &rest, &add);
+            return flat_shadow_shader_t{&frame.shadow, {_mm256_set1_ps(normal.x), _mm256_set1_ps(normal.y), _mm256_set1_ps(normal.z)},
+                                        _mm256_set1_ps(rest.x), _mm256_set1_ps(rest.y), _mm256_set1_ps(rest.z),
                                         _mm256_set1_ps(add.x), _mm256_set1_ps(add.y), _mm256_set1_ps(add.z)};
         } else {
-            const vec3f_t n = mat3f_mul_vec3f(frame.normal_matrix, frame.mesh->face_normals[triangle]);
-            const vec3f_t normal = {n.x * facing, n.y * facing, n.z * facing};
-
             const color_t color = rgb_to_color(shade_scalar(frame.lights, normal, frame.mesh->face_colors[triangle]));
             return flat_shader_t{_mm256_set1_epi32(static_cast<int>(color))};
         }
@@ -371,11 +445,8 @@ struct smooth_policy_t {
     static constexpr int N = shader_t::VARYINGS;
     shader_t phong;
 
-    __always_inline void load(const frame_t &frame, const uint32_t vertex, const float facing, float *out) const {
-        const vec3f_t n = frame.scratch->normals[vertex];
-        out[0] = n.x * facing;
-        out[1] = n.y * facing;
-        out[2] = n.z * facing;
+    __always_inline void load(const frame_t &frame, const uint32_t vertex, float *out) const {
+        load_normal(frame, vertex, out);
         if constexpr (VertexColor) {
             const vec3f_t c = frame.mesh->colors[vertex];
             out[3] = c.x;
@@ -385,11 +456,10 @@ struct smooth_policy_t {
         if constexpr (Shadow) load_shadow(frame, vertex, out + shader_t::SHADOW);
     }
 
-    __always_inline void copy(const float *var, const float facing, float *out) const {
-        out[0] = var[0] * facing;
-        out[1] = var[1] * facing;
-        out[2] = var[2] * facing;
-        for (int i = 3; i < N; ++i) out[i] = var[i];
+    template <size_t M>
+    __always_inline void turn(const frame_t &frame, size_t, const float facing, float (&var)[3][M]) const {
+        turn_directions(facing, var, 0);
+        if constexpr (Shadow) turn_shadows(frame, facing, var, shader_t::SHADOW);
     }
 
     __always_inline const shader_t &shader(const frame_t &, size_t, float) const { return phong; }
@@ -405,7 +475,7 @@ struct textured_flat_policy_t {
     texture_filter_t filter;
     __m256 base_r, base_g, base_b; // uniform color / 255
 
-    __always_inline void load(const frame_t &frame, const uint32_t vertex, const float, float *out) const {
+    __always_inline void load(const frame_t &frame, const uint32_t vertex, float *out) const {
         const vec2f_t uv = frame.mesh->uvs[vertex];
         out[0] = uv.x;
         out[1] = uv.y;
@@ -418,15 +488,15 @@ struct textured_flat_policy_t {
         if constexpr (Shadow) load_shadow(frame, vertex, out + shader_t::SHADOW);
     }
 
-    __always_inline void copy(const float *var, const float, float *out) const {
-        for (int i = 0; i < N; ++i) out[i] = var[i];
+    template <size_t M>
+    __always_inline void turn(const frame_t &frame, const size_t triangle, const float facing, float (&var)[3][M]) const {
+        if constexpr (Shadow) lift_shadows(frame, triangle, facing, var, shader_t::SHADOW);
     }
 
     __always_inline shader_t shader(const frame_t &frame, const size_t triangle, const float facing) const {
-        const vec3f_t n = mat3f_mul_vec3f(frame.normal_matrix, frame.mesh->face_normals[triangle]);
+        const vec3f_t normal = seen_normal(frame, triangle, facing);
         vec3f_t lit, shine, shadow_lit, shadow_shine;
-        light_terms_scalar(frame.lights, {n.x * facing, n.y * facing, n.z * facing}, &lit, &shine,
-                           Shadow ? &shadow_lit : nullptr, Shadow ? &shadow_shine : nullptr);
+        light_terms_scalar(frame.lights, normal, &lit, &shine, Shadow ? &shadow_lit : nullptr, Shadow ? &shadow_shine : nullptr);
 
         shader_t s;
         s.texture = &frame.mesh->textures[frame.mesh->triangle_textures[triangle]];
@@ -446,6 +516,9 @@ struct textured_flat_policy_t {
             s.shadow_shine[0] = _mm256_set1_ps(shadow_shine.x);
             s.shadow_shine[1] = _mm256_set1_ps(shadow_shine.y);
             s.shadow_shine[2] = _mm256_set1_ps(shadow_shine.z);
+            s.face[0] = _mm256_set1_ps(normal.x);
+            s.face[1] = _mm256_set1_ps(normal.y);
+            s.face[2] = _mm256_set1_ps(normal.z);
         }
         s.base_r = base_r;
         s.base_g = base_g;
@@ -461,16 +534,13 @@ struct textured_flat_policy_t {
  *        when Textured, rgb when VertexColor and the shadow map coordinates when Shadow. Shader says where they go
  */
 template <typename Shader, bool Textured, bool NormalMap, bool VertexColor, bool Shadow>
-__always_inline void load_lit_varyings(const frame_t &frame, const uint32_t vertex, const float facing, float *out) {
-    const vec3f_t n = frame.scratch->normals[vertex];
-    out[0] = n.x * facing;
-    out[1] = n.y * facing;
-    out[2] = n.z * facing;
+__always_inline void load_lit_varyings(const frame_t &frame, const uint32_t vertex, float *out) {
+    load_normal(frame, vertex, out);
     if constexpr (NormalMap) {
         const vec3f_t t = frame.scratch->tangents[vertex];
-        out[Shader::TANGENT] = t.x * facing;
-        out[Shader::TANGENT + 1] = t.y * facing;
-        out[Shader::TANGENT + 2] = t.z * facing;
+        out[Shader::TANGENT] = t.x;
+        out[Shader::TANGENT + 1] = t.y;
+        out[Shader::TANGENT + 2] = t.z;
     }
     if constexpr (Textured) {
         const vec2f_t uv = frame.mesh->uvs[vertex];
@@ -487,13 +557,13 @@ __always_inline void load_lit_varyings(const frame_t &frame, const uint32_t vert
 }
 
 /**
- * @brief copies those varyings, the normal and with NormalMap the tangent turn with the facing
+ * @brief turns them to the side that is seen
  */
-template <typename Shader, bool NormalMap>
-__always_inline void copy_lit_varyings(const float *var, const float facing, float *out) {
-    constexpr int TURNED = NormalMap ? 6 : 3;
-    for (int i = 0; i < TURNED; ++i) out[i] = var[i] * facing;
-    for (int i = TURNED; i < Shader::VARYINGS; ++i) out[i] = var[i];
+template <typename Shader, bool NormalMap, bool Shadow, size_t M>
+__always_inline void turn_lit_varyings(const frame_t &frame, const float facing, float (&var)[3][M]) {
+    turn_directions(facing, var, 0);
+    if constexpr (NormalMap) turn_directions(facing, var, Shader::TANGENT);
+    if constexpr (Shadow) turn_shadows(frame, facing, var, Shader::SHADOW);
 }
 
 /**
@@ -516,12 +586,13 @@ struct textured_smooth_policy_t {
     __m256 base_r, base_g, base_b;
     const light8_t *light;
 
-    __always_inline void load(const frame_t &frame, const uint32_t vertex, const float facing, float *out) const {
-        load_lit_varyings<shader_t, true, NormalMap, VertexColor, Shadow>(frame, vertex, facing, out);
+    __always_inline void load(const frame_t &frame, const uint32_t vertex, float *out) const {
+        load_lit_varyings<shader_t, true, NormalMap, VertexColor, Shadow>(frame, vertex, out);
     }
 
-    __always_inline void copy(const float *var, const float facing, float *out) const {
-        copy_lit_varyings<shader_t, NormalMap>(var, facing, out);
+    template <size_t M>
+    __always_inline void turn(const frame_t &frame, size_t, const float facing, float (&var)[3][M]) const {
+        turn_lit_varyings<shader_t, NormalMap, Shadow>(frame, facing, var);
     }
 
     __always_inline shader_t shader(const frame_t &frame, const size_t triangle, [[maybe_unused]] const float facing) const {
@@ -536,7 +607,7 @@ struct textured_smooth_policy_t {
             s.bitangent_sign = _mm256_set1_ps(bitangent_sign(frame, triangle, facing));
         }
         s.light = light;
-        for (int i = 0; i < 3; ++i) s.lit[i] = s.shine[i] = s.shadow_lit[i] = s.shadow_shine[i] = _mm256_setzero_ps();
+        for (int i = 0; i < 3; ++i) s.lit[i] = s.shine[i] = s.shadow_lit[i] = s.shadow_shine[i] = s.face[i] = _mm256_setzero_ps();
         s.base_r = base_r;
         s.base_g = base_g;
         s.base_b = base_b;
@@ -561,12 +632,13 @@ struct pbr_policy_t {
     const uint32_t *triangle_surfaces; // null = all triangles have the first one
     collector_t *collector = nullptr;  // see with_collector()
 
-    __always_inline void load(const frame_t &frame, const uint32_t vertex, const float facing, float *out) const {
-        load_lit_varyings<shader_t, Textured, NormalMap, VertexColor, Shadow>(frame, vertex, facing, out);
+    __always_inline void load(const frame_t &frame, const uint32_t vertex, float *out) const {
+        load_lit_varyings<shader_t, Textured, NormalMap, VertexColor, Shadow>(frame, vertex, out);
     }
 
-    __always_inline void copy(const float *var, const float facing, float *out) const {
-        copy_lit_varyings<shader_t, NormalMap>(var, facing, out);
+    template <size_t M>
+    __always_inline void turn(const frame_t &frame, size_t, const float facing, float (&var)[3][M]) const {
+        turn_lit_varyings<shader_t, NormalMap, Shadow>(frame, facing, var);
     }
 
     texture_filter_t texture_filter() const { return pbr->filter; }
@@ -666,8 +738,9 @@ struct depth_policy_t {
     static constexpr int N = 0;
     static constexpr float NEAR_TO_FAR = 1.2f;
 
-    __always_inline void load(const frame_t &, uint32_t, float, float *) const {}
-    __always_inline void copy(const float *, float, float *) const {}
+    __always_inline void load(const frame_t &, uint32_t, float *) const {}
+    template <size_t M>
+    __always_inline void turn(const frame_t &, size_t, float, float (&)[3][M]) const {}
     __always_inline depth_only_shader_t shader(const frame_t &, size_t, float) const { return {}; }
 };
 
@@ -698,15 +771,13 @@ struct depth_cutout_policy_t {
     static constexpr int N = depth_cutout_shader_t::VARYINGS;
     static constexpr float NEAR_TO_FAR = 1.2f;
 
-    __always_inline void load(const frame_t &frame, const uint32_t vertex, float, float *out) const {
+    __always_inline void load(const frame_t &frame, const uint32_t vertex, float *out) const {
         const vec2f_t uv = frame.mesh->uvs[vertex];
         out[0] = uv.x;
         out[1] = uv.y;
     }
-    __always_inline void copy(const float *var, float, float *out) const {
-        out[0] = var[0];
-        out[1] = var[1];
-    }
+    template <size_t M>
+    __always_inline void turn(const frame_t &, size_t, float, float (&)[3][M]) const {}
     __always_inline depth_cutout_shader_t shader(const frame_t &frame, const size_t triangle, float) const {
         const texture_t &texture = frame.mesh->textures[frame.mesh->triangle_textures[triangle]];
         return {&texture, texture.alpha_cutoff > 0.0f, _mm256_set1_ps(texture.alpha_cutoff * 255.0f)};
@@ -717,17 +788,11 @@ struct normals_policy_t {
     static constexpr int N = normal_shader_t::VARYINGS;
     normal_shader_t normal_shader;
 
-    __always_inline void load(const frame_t &frame, const uint32_t vertex, const float facing, float *out) const {
-        const vec3f_t n = frame.scratch->normals[vertex];
-        out[0] = n.x * facing;
-        out[1] = n.y * facing;
-        out[2] = n.z * facing;
-    }
+    __always_inline void load(const frame_t &frame, const uint32_t vertex, float *out) const { load_normal(frame, vertex, out); }
 
-    __always_inline void copy(const float *var, const float facing, float *out) const {
-        out[0] = var[0] * facing;
-        out[1] = var[1] * facing;
-        out[2] = var[2] * facing;
+    template <size_t M>
+    __always_inline void turn(const frame_t &, size_t, const float facing, float (&var)[3][M]) const {
+        turn_directions(facing, var, 0);
     }
 
     __always_inline const normal_shader_t &shader(const frame_t &, size_t, float) const { return normal_shader; }
@@ -760,22 +825,16 @@ struct normals_cutout_policy_t {
     static constexpr int N = normal_cutout_shader_t::VARYINGS;
     texture_filter_t filter;
 
-    __always_inline void load(const frame_t &frame, const uint32_t vertex, const float facing, float *out) const {
-        const vec3f_t n = frame.scratch->normals[vertex];
+    __always_inline void load(const frame_t &frame, const uint32_t vertex, float *out) const {
+        load_normal(frame, vertex, out);
         const vec2f_t uv = frame.mesh->uvs[vertex];
-        out[0] = n.x * facing;
-        out[1] = n.y * facing;
-        out[2] = n.z * facing;
         out[3] = uv.x;
         out[4] = uv.y;
     }
 
-    __always_inline void copy(const float *var, const float facing, float *out) const {
-        out[0] = var[0] * facing;
-        out[1] = var[1] * facing;
-        out[2] = var[2] * facing;
-        out[3] = var[3];
-        out[4] = var[4];
+    template <size_t M>
+    __always_inline void turn(const frame_t &, size_t, const float facing, float (&var)[3][M]) const {
+        turn_directions(facing, var, 0);
     }
 
     __always_inline normal_cutout_shader_t shader(const frame_t &frame, const size_t triangle, float) const {
@@ -868,18 +927,16 @@ constexpr pixel_rect_t EMPTY_RECT = {INT32_MAX, INT32_MAX, INT32_MIN, INT32_MIN}
  * @param rect the pixels only this thread draws to
  * @param bounds the ones in there that the triangle can cover
  * @param area from triangle_area_exact()
- * @param var_source called as var_source(k, float *out) to fill the varyings of corner k
+ * @param load_varyings called with float (&)[3][N] to fill those of all corners, when there are any
  */
-template <int N, typename VarSource, typename Shader>
+template <int N, typename LoadVaryings, typename Shader>
 __always_inline void fill_triangle(const frame_t &frame, const pixel_rect_t &rect, const pixel_rect_t &bounds, const double area, const vec4f_t s0,
-                                   const vec4f_t s1, const vec4f_t s2, const VarSource &var_source, const Shader &shader) {
+                                   const vec4f_t s1, const vec4f_t s2, const LoadVaryings &load_varyings, const Shader &shader) {
     raster_triangle_t<N> tri;
     set_raster_vertex(tri, 0, s0);
     set_raster_vertex(tri, 1, s1);
     set_raster_vertex(tri, 2, s2);
-    if constexpr (N > 0) {
-        for (int k = 0; k < 3; ++k) var_source(k, tri.var[k]);
-    }
+    if constexpr (N > 0) load_varyings(tri.var);
 
     // the exact area is a multiple of 1/256, rounding it to float keeps it away from 0
     if (frame.samples == 1) {
@@ -900,8 +957,7 @@ __always_inline float facing_of(const frame_t &frame, const double area) {
 
 /**
  * @brief decides culling and facing for a screen space triangle, then fills it
- * @param var_source called as var_source(k, facing, float *out) to fill the varyings of corner k,
- *        facing is -1 when the back side is visible and normals have to be flipped, else 1
+ * @param var_source called as var_source(k, float *out) to load the varyings of corner k
  * @param drawn when not null, grows to cover the pixels the triangle could have drawn
  */
 template <typename Policy, typename VarSource>
@@ -915,8 +971,11 @@ __always_inline void shade_and_fill(const frame_t &frame, const Policy &policy, 
     pixel_rect_t bounds;
     if (!openrast::simd::triangle_pixel_bounds(s0.x, s0.y, s1.x, s1.y, s2.x, s2.y, rect, &bounds, frame.sample_reach)) return;
     if (drawn) grow_rect(*drawn, bounds);
-    fill_triangle<Policy::N>(frame, rect, bounds, area, s0, s1, s2, [&](const int k, float *out) { var_source(k, facing, out); },
-                             policy.shader(frame, triangle, facing));
+    const auto load_varyings = [&](auto &var) {
+        for (int k = 0; k < 3; ++k) var_source(k, var[k]);
+        policy.turn(frame, triangle, facing, var);
+    };
+    fill_triangle<Policy::N>(frame, rect, bounds, area, s0, s1, s2, load_varyings, policy.shader(frame, triangle, facing));
 }
 
 /**
@@ -940,18 +999,18 @@ template <typename Policy>
 __always_inline void draw_mesh_triangle(const frame_t &frame, const Policy &policy, const pixel_rect_t &rect, const vec4f_t *screen,
                                         const size_t triangle, const uint32_t *corner, pixel_rect_t *drawn = nullptr) {
     shade_and_fill(frame, policy, rect, triangle, screen[corner[0]], screen[corner[1]], screen[corner[2]],
-                   [&](const int c, const float facing, float *out) { policy.load(frame, corner[c], facing, out); }, drawn);
+                   [&](const int c, float *out) { policy.load(frame, corner[c], out); }, drawn);
 }
 
 /**
- * @brief draws one triangle of a clipped polygon, var are the varyings of its corners before the facing flip
+ * @brief draws one triangle of a clipped polygon, var are the varyings of its corners before the policy turns them
  */
 template <typename Policy>
 __always_inline void draw_clipped_triangle(const frame_t &frame, const Policy &policy, const pixel_rect_t &rect, const size_t triangle,
                                            const vec4f_t s0, const vec4f_t s1, const vec4f_t s2, const float *const *var,
                                            pixel_rect_t *drawn = nullptr) {
     shade_and_fill(frame, policy, rect, triangle, s0, s1, s2,
-                   [&](const int c, const float facing, float *out) { policy.copy(var[c], facing, out); }, drawn);
+                   [&](const int c, float *out) { std::copy_n(var[c], Policy::N, out); }, drawn);
 }
 
 /**
@@ -968,7 +1027,7 @@ __attribute__((noinline, cold)) void clip_triangle(const frame_t &frame, const P
         // recomputed instead of stored for every vertex, few triangles need clipping. same math, same result
         const vec3f_t p = frame.mesh->positions[corner[k]];
         buffers[0][k].pos = mat4f_mul_vec4f(&frame.mvp, {p.x, p.y, p.z, 1.0f});
-        policy.load(frame, corner[k], 1.0f, buffers[0][k].var);
+        policy.load(frame, corner[k], buffers[0][k].var);
     }
 
     int current = 0;
@@ -1400,17 +1459,21 @@ pixel_rect_t draw_tile_visible_first(const frame_t &frame, const Policy &policy,
                 const double area = openrast::simd::triangle_area_exact(s0.x, s0.y, s1.x, s1.y, s2.x, s2.y);
                 const float facing = facing_of(frame, area);
                 const owned_shader_t<shader_t> shader = {p.shader(frame, triangle, facing), &scratch->owners, _mm256_set1_epi32(static_cast<int>(n))};
-                fill_triangle<Policy::N>(frame, rect, bounds, area, s0, s1, s2, [&](const int k, float *out) { var_source(k, facing, out); }, shader);
+                const auto load_varyings = [&](auto &var) {
+                    for (int k = 0; k < 3; ++k) var_source(k, var[k]);
+                    p.turn(frame, triangle, facing, var);
+                };
+                fill_triangle<Policy::N>(frame, rect, bounds, area, s0, s1, s2, load_varyings, shader);
             };
             if (t.entry & CLIPPED_BIT) {
                 const clipped_triangle_t &clipped = (*view.chunks)[t.chunk].clipped[t.entry & ~CLIPPED_BIT];
                 fill(clipped.triangle, clipped.screen[0], clipped.screen[1], clipped.screen[2],
-                     [&](const int k, const float facing, float *out) { p.copy(clipped.var[k], facing, out); });
+                     [&](const int k, float *out) { std::copy_n(clipped.var[k], Policy::N, out); });
             } else {
                 const uint32_t *corner = &frame.indexes[static_cast<size_t>(t.entry) * 3];
                 const vec4f_t *screen = frame.scratch->screen.data();
                 fill(t.entry, screen[corner[0]], screen[corner[1]], screen[corner[2]],
-                     [&](const int k, const float facing, float *out) { p.load(frame, corner[k], facing, out); });
+                     [&](const int k, float *out) { p.load(frame, corner[k], out); });
             }
         }
     });
@@ -1509,6 +1572,7 @@ struct render_state_t {
     size_t tile_entries = 0;              // how many there are in all tiles together
     tile_shares_t picture_shares;
     tile_shares_t shadow_shares;          // a shadow map has other tiles
+    shadow_search_t shadow_search;        // for the last shadow map
     std::vector<tile_scratch_t> tile_scratch; // one per thread
     std::vector<pbr_surface_t> surfaces; // those of the mesh, for SHADE_PBR
     msaa_buffers_t msaa;

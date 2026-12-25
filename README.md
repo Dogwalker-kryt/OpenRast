@@ -19,7 +19,7 @@ OpenRast turns 3D models into pictures without a graphics card. It loads Wavefro
 - **Lit like the real world**: metal and plastic, polished or dull, lit from all around by a photo studio, a sky with the sun at any height or a panorama photo, with soft shadows, bounced light and glowing lamps.
 - **Reads real files**: OBJ with MTL materials, glTF 2.0 as `.gltf` and `.glb`, and PNG, JPEG, TGA, PNM and `.hdr` images.
 - **Easy to build in**: one header, one static library, with CMake, `find_package` or pkg-config.
-- **Tested**: more than 7,000 checks, three fuzzers, and Clang's and GCC's sanitizers on every push.
+- **Tested**: more than 9,000 checks, three fuzzers, and Clang's and GCC's sanitizers on every push.
 
 > **Status: work in progress.** This is an experimental learning project, not a complete 3D engine or a stable library. Interfaces and features may change.
 
@@ -115,7 +115,7 @@ All of these are OpenRast's own pixels, at up to twice the size they are shown a
 - **Sky, sun and backgrounds**: `-env sky` computes a clear sky with the sun at any height (`-sun`), from noon to a sunset and the dusk after it: how air, haze and ozone scatter and swallow its light on the way around a round earth, and what gets scattered more than once. Its sun is a light that casts shadows. In a panorama the sun is found and becomes such a light too. `-background` shows the environment behind the model, sharp or blurred, and with `-floor` the model stands on its ground and throws its shadow there, in a photo as well.
 - **Glow**: a screen can't show how bright a lamp is, or the sun. What gets brighter than white in pbr shading shines onto the picture around it instead, as in a camera or an eye. That light is added before the tone mapping, so it keeps its color, and a picture with nothing that bright in it stays exactly as it is (`-glow`).
 - **Glass and smoke**: materials that let through some of what is behind them, from `alphaMode` `BLEND` in glTF and `d` or `Tr` in MTL files, with alphas of their textures and vertices. Nothing has to be sorted for it: every pixel collects its layers and mixes them from the farthest to the nearest, so they are right in any order of the triangles, also where surfaces cut through each other. In pbr shading it is light that gets mixed, so a lamp behind a pane of glass still shines. Where a texture is solid it hides what is behind it as always, so leaves that only fade at their edges take 1.3 to 1.6 times as long as leaves that are cut out.
-- **Lights and shadows**: ambient light and up to 4 directional lights, each with its own diffuse and specular color, fixed in the world or moving with the camera; presets `camera`, `sun` and `studio`, and `none` for physically based shading (`-lights`). One light can cast shadows (`-shadows`): the renderer draws the depth seen from the light into a shadow map with the same rasterizer, and every pixel looks it up with 2 × 2 bilinear filtering (percentage-closer filtering). An offset along the normal keeps surfaces from shadowing themselves (no shadow acne). `-floor` puts a floor under the model to catch them.
+- **Lights and shadows**: ambient light and up to 4 directional lights, each with its own diffuse and specular color, fixed in the world or moving with the camera; presets `camera`, `sun` and `studio`, and `none` for physically based shading (`-lights`). One light can cast shadows (`-shadows`): the renderer draws the depth seen from the light into a shadow map with the same rasterizer, and every pixel looks up how much of the light gets past what is in there. The sun is a disc, so the edges of its shadows get softer the farther away what casts them is, sharp at the foot of a pole and soft at its top. An offset along the normal keeps surfaces from shadowing themselves (no shadow acne). `-floor` puts a floor under the model to catch them.
 - **Other shading modes**: flat (per face), smooth (Blinn-Phong for every pixel with interpolated normals) and normals (view-space normals as colors), all with two-sided lighting
 
 ### Textures
@@ -141,7 +141,7 @@ All of these are OpenRast's own pixels, at up to twice the size they are shown a
 ## Current limitations
 
 - What is see-through fades as a whole, with what it mirrors. There is no glass that bends the light or colors it by its thickness (`KHR_materials_transmission`, `illum` 4 to 9 in MTL files). Its shadows are all or nothing: it casts one where it hides at least half of what is behind it.
-- Only one light casts shadows, the first one or the sun, and they have hard edges, softened only over about a texel of the map.
+- Only one light casts shadows, the first one or the sun.
 - In pbr shading polished surfaces mirror the environment but not each other: where something else is in the way they only take on its color.
 - Soft shadows and bounced light are computed for a grid of at most 64 points along the longest side of the model. Folds smaller than its cells stay bright without an occlusion map, a little light gets around the edges of walls that have no thickness, and both are only up to date again a moment after the light has changed.
 - Flat and smooth shading only use the color, the texture, an alpha mask for cutouts and the bump or normal map of a material: how metallic or rough it is and whether it glows shows in pbr shading.
@@ -434,7 +434,7 @@ OpenRast is faster in 33 of the 34 configurations: by 2.2× to 6.2× on the big 
 make test
 ```
 
-More than 7,000 checks compare OpenRast with formulas, with simpler second versions of its code in double precision, with rays and paths followed one by one, and with the same picture made in another way: that triangles sharing an edge never leave a gap or draw a pixel twice, that every thread count gives the same picture to the last bit, that white things in white surroundings can't be seen, that a room whose walls all glow is as bright as a formula says, that JPEG images decode to exactly the pixels of libjpeg-turbo, that broken files fail with the right reason. Three fuzzers feed random input to everything that reads files. [docs/testing.md](docs/testing.md) has all of it.
+More than 9,000 checks compare OpenRast with formulas, with simpler second versions of its code in double precision, with rays and paths followed one by one, and with the same picture made in another way: that triangles sharing an edge never leave a gap or draw a pixel twice, that every thread count gives the same picture to the last bit, that white things in white surroundings can't be seen, that a room whose walls all glow is as bright as a formula says, that JPEG images decode to exactly the pixels of libjpeg-turbo, that broken files fail with the right reason. Three fuzzers feed random input to everything that reads files. [docs/testing.md](docs/testing.md) has all of it.
 
 GitHub Actions (`.github/workflows/ci.yml`) runs the tests with GCC and Clang on every push, again under AddressSanitizer and UBSan, and the fuzzers for a minute each. It also installs the library and builds the example against it, builds the API reference, checks that OpenRast draws the same images as Mesa's llvmpipe, and measures whether a change makes it faster or slower.
 
@@ -462,7 +462,7 @@ cmake/                # Templates for the CMake package, the pkg-config file and
 
 ## Development direction
 
-Possible next steps: clear glass, shadows with softer edges, loading more than one model, and runtime CPU-feature dispatch for portable binaries. These are ideas for future work, not features available in the current build.
+Possible next steps: clear glass, loading more than one model, and runtime CPU-feature dispatch for portable binaries. These are ideas for future work, not features available in the current build.
 
 ## Contributing
 

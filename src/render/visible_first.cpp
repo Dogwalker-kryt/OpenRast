@@ -135,16 +135,18 @@ __always_inline void fill_depth(const frame_t &frame, const pixel_rect_t &rect, 
     const clipped_triangle_t *clipped = entry & CLIPPED_BIT ? &chunk.clipped[entry & ~CLIPPED_BIT] : nullptr;
     const texture_t *texture = frame.cutouts ? &mesh.textures[mesh.triangle_textures[clipped ? clipped->triangle : entry]] : nullptr;
     if (!texture || !(texture->alpha_cutoff > 0.0f)) {
-        fill_triangle<0>(frame, rect, bounds, area, *s[0], *s[1], *s[2], [](int, float *) {}, solid);
+        fill_triangle<0>(frame, rect, bounds, area, *s[0], *s[1], *s[2], [](auto &) {}, solid);
         return;
     }
-    const auto load = [&](const int k, float *out) {
-        if (clipped) {
-            std::copy_n(clipped->var[k] + uv, 2, out);
-        } else {
-            const vec2f_t at = mesh.uvs[frame.indexes[static_cast<size_t>(entry) * 3 + static_cast<size_t>(k)]];
-            out[0] = at.x;
-            out[1] = at.y;
+    const auto load = [&](float (&var)[3][2]) {
+        for (size_t k = 0; k < 3; ++k) {
+            if (clipped) {
+                std::copy_n(clipped->var[k] + uv, 2, var[k]);
+            } else {
+                const vec2f_t at = mesh.uvs[frame.indexes[static_cast<size_t>(entry) * 3 + k]];
+                var[k][0] = at.x;
+                var[k][1] = at.y;
+            }
         }
     };
     fill_triangle<2>(frame, rect, bounds, area, *s[0], *s[1], *s[2], load, with_holes(*texture, _mm256_set1_ps(texture->alpha_cutoff * 255.0f)));

@@ -24,7 +24,8 @@ struct directional_light_t {
     // true: direction is in view space (x right, y up, z towards the viewer) and the light moves with the camera.
     // false: world space, the light stays where it is when the camera moves
     bool follow_camera = true;
-    // the radius of its disc in the sky in radians, like SUN_DISC. renderer_t::render_background() shows it when it isn't 0
+    // the radius of its disc in the sky in radians, like SUN_DISC. when it isn't 0 renderer_t::render_background() shows it, and the
+    // edges of its shadows get softer with the distance from what casts them, see shadow_map_t::disc
     float disc = 0.0f;
 };
 

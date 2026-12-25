@@ -68,14 +68,7 @@ struct blended_shader_t {
                 return hides;
             }
         }
-        __m256i color;
-        if constexpr (openrast::simd::shader_position<Shader>::value) {
-            color = shader.shade(var, ddx, ddy, w, x, y);
-        } else if constexpr (DERIVATIVES > 0) {
-            color = shader.shade(var, ddx, ddy);
-        } else {
-            color = shader.shade(var);
-        }
+        const __m256i color = openrast::simd::shade_pixels(shader, var, ddx, ddy, w, x, y, some);
         layers->add<S>(x, y, some, pass, z, alpha, &color);
         return hides;
     }
@@ -91,14 +84,13 @@ struct blended_policy_t {
     texture_filter_t filter;
     tile_layers_t *layers = nullptr; // those of the tile
 
-    __always_inline void load(const frame_t &frame, const uint32_t vertex, const float facing, float *out) const {
-        policy.load(frame, vertex, facing, out);
+    __always_inline void load(const frame_t &frame, const uint32_t vertex, float *out) const {
+        policy.load(frame, vertex, out);
         out[N - 1] = frame.mesh->alphas[vertex];
     }
-
-    __always_inline void copy(const float *var, const float facing, float *out) const {
-        policy.copy(var, facing, out);
-        out[N - 1] = var[N - 1];
+    template <size_t M>
+    __always_inline void turn(const frame_t &frame, const size_t triangle, const float facing, float (&var)[3][M]) const {
+        policy.turn(frame, triangle, facing, var);
     }
 
     __always_inline auto shader(const frame_t &frame, const size_t triangle, const float facing) const {

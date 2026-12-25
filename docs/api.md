@@ -122,7 +122,19 @@ renderer.render_mesh(fb, db, &floor, &floor_matrix, &camera, &settings, nullptr)
 Only the light the map was aimed with casts shadows, in every shading mode but normals. The map can be kept between frames
 while that light stays in the world and the meshes that cast shadows don't move; aim it again (which empties it) and
 redraw it when they do, or when the light follows the camera and the camera moves. A map with as many texels per side
-as the shorter side of the image has pixels gives sharp shadows when the sphere about fills the view.
+as the shorter side of the image has pixels is enough when the sphere about fills the view.
+
+The edges of shadows get softer the farther away what casts them is when the light has a size: `directional_light_t::disc`, the
+radius of its disc in the sky in radians. `SUN_DISC` is that of the sun, a lamp in a studio is more like 0.05. The map takes it
+over when it is aimed, and `shadow_map_t::disc` can be changed at any time after that without drawing the map again. With 0, the
+default, all edges are equally sharp:
+
+```cpp
+settings.lighting.lights[0].disc = openrast::SUN_DISC; // before shadow_map_aim()
+```
+
+The renderer keeps some tables about the map and makes them again when `render_shadow_map()` has drawn into it. When you write to
+`shadow_map_t::depth` yourself, set `shadow_map_t::drawing` to 0.
 
 ## Physically based shading
 
@@ -236,8 +248,10 @@ openrast::hdr_image_t photo;
 if (!openrast::hdr_load("photo.hdr", &photo, &error)) return false;
 openrast::hdr_image_t surroundings = photo; // the photo keeps its sun, the light from all around must not have it twice
 openrast::directional_light_t sun;
+float sun_size = 0.0f;
 if (openrast::panorama_take_sun(&surroundings, &sun)) {
-    sun.disc = 0.0f; // the photo shows it already
+    sun_size = sun.disc; // for the edges of its shadows: shadow_map.disc = sun_size, after shadow_map_aim()
+    sun.disc = 0.0f;     // render_background() doesn't have to draw it, the photo shows it already
     settings.lighting.lights[0] = sun;
 }
 const openrast::environment_t environment = openrast::environment_from_panorama(surroundings);

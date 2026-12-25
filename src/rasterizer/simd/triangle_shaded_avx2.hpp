@@ -490,6 +490,44 @@ struct shader_position<Shader, std::void_t<decltype(Shader::POSITION)>> {
 };
 
 /**
+ * @brief a shader that has static constexpr bool DRAWN = true gets one more argument at the end: a mask of the pixels that take
+ *        their color, so that it can spare itself the work for the others
+ */
+template <typename Shader, typename = void>
+struct shader_drawn {
+    static constexpr bool value = false;
+};
+
+template <typename Shader>
+struct shader_drawn<Shader, std::void_t<decltype(Shader::DRAWN)>> {
+    static constexpr bool value = Shader::DRAWN;
+};
+
+template <typename Shader, typename... What>
+__always_inline __m256i shade_drawn(const Shader &shader, [[maybe_unused]] const __m256i drawn, const What... what) {
+    if constexpr (shader_drawn<Shader>::value) {
+        return shader.shade(what..., drawn);
+    } else {
+        return shader.shade(what...);
+    }
+}
+
+/**
+ * @brief asks a shader for the colors of 8 pixels, with what it wants to know about them
+ */
+template <typename Shader>
+__always_inline __m256i shade_pixels(const Shader &shader, const __m256 *var, [[maybe_unused]] const __m256 *ddx, [[maybe_unused]] const __m256 *ddy,
+                                     [[maybe_unused]] const __m256 w, [[maybe_unused]] const int32_t x, [[maybe_unused]] const int32_t y, const __m256i drawn) {
+    if constexpr (shader_position<Shader>::value) {
+        return shade_drawn(shader, drawn, var, ddx, ddy, w, x, y);
+    } else if constexpr (shader_derivatives<Shader>::count > 0) {
+        return shade_drawn(shader, drawn, var, ddx, ddy);
+    } else {
+        return shade_drawn(shader, drawn, var);
+    }
+}
+
+/**
  * @brief a shader that has static constexpr bool COLLECT = true gets asked first with collect<S>(var, ddx, ddy, w, x, y, any,
  *        pass), where any has the lanes that count and pass the same for each of the S samples. it can take these pixels and
  *        draw them later on its own, for a small triangle covers only a few of the 8 and there are more to come. it returns
@@ -841,16 +879,7 @@ inline void fill_triangle_core(const sample_target_t &target, const raster_trian
                     if (shader.template collect<S>(var, D > 0 ? ddx : nullptr, D > 0 ? ddy : nullptr, w, tile_x, y, any_pass, pass)) continue;
                 }
                 if constexpr (!DEPTH_ONLY && !LAYERS) {
-                    __m256i color;
-                    if constexpr (shader_position<Shader>::value) {
-                        color = shader.shade(var, D > 0 ? ddx : nullptr, D > 0 ? ddy : nullptr, w, tile_x, y);
-                    } else if constexpr (N == 0) {
-                        color = shader.shade(nullptr);
-                    } else if constexpr (D > 0) {
-                        color = shader.shade(var, ddx, ddy);
-                    } else {
-                        color = shader.shade(var);
-                    }
+                    const __m256i color = shade_pixels(shader, N > 0 ? var : nullptr, D > 0 ? ddx : nullptr, D > 0 ? ddy : nullptr, w, tile_x, y, any_pass);
                     for (int s = 0; s < S; ++s) store_lanes(target.color + static_cast<size_t>(s) * target.plane + index, pass[s], color, whole);
                 }
             }
@@ -900,7 +929,7 @@ inline void fill_triangle_edges(const sample_target_t &target, const raster_tria
  *        it only runs for pixels that passed the depth test. with static constexpr bool DEPTH_ONLY = true it
  *        never runs and only the depth gets written, target.color can be null then. with static constexpr bool
  *        CUTOUT = true and its member cutout set, its cover() can leave out pixels after the depth test, see
- *        shader_cutout. shader_derivatives and shader_position say what else shade() can get, and
+ *        shader_cutout. shader_derivatives, shader_position and shader_drawn say what else shade() can get, and
  *        shader_collect is for shaders that wait until they have 8 pixels. shader_wins_ties and shader_owned are for drawing
  *        in two steps: first which triangle can be seen where, then the colors. shader_layers is for what is see-through
  * @note the edge functions are computed exactly (in float for small triangles, in double for big ones), so

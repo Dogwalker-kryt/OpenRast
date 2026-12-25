@@ -93,6 +93,22 @@ library and builds the example against it, and checks that OpenRast draws the sa
 - Blurred environments are compared with the integrals they stand for, for every roughness, and what is on the right in an
   `.hdr` panorama is mirrored on the right.
 
+## Shadows
+
+`test_shadow_filter.cpp`, `test_lighting.cpp`
+
+- How much light gets to a place is computed a second time, in double precision and texel by texel: for 74,000 places in random
+  maps of 1 to 512 texels, with lights of all sizes, the library is less than 0.000002 off. The tables that only save work are
+  compared with the map, and without them every bit stays the same.
+- The light at a straight edge fades like that of a disc that a line cuts, over a width that grows with the distance of the edge
+  and the size of the light. A bigger light makes a shadow softer, but as much light is missing in all of it as before, and no
+  light gets through what is closed.
+- Flat surfaces that the light only grazes, up to 89.9 degrees, and spheres and bowls don't shadow themselves, seen from
+  either side.
+- In pictures of a floor every pixel has the light that the second version gives the place it shows: with every shading, with
+  textures, normal maps, glass and MSAA, from both sides, mirrored, and where the floor goes on behind the camera. So does the
+  ground of a panorama.
+
 ## Soft shadows and bounced light
 
 `test_soft_shadows.cpp`

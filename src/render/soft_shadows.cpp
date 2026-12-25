@@ -702,7 +702,7 @@ bool soft_shadows_aim(soft_shadows_t *soft, const placed_mesh_t *meshes, const s
     work.sun_share = std::min(sun / all, 1.0f);
     work.around_share = std::clamp(gray(level.around) / all, 0.0f, 1.0f);
     work.sun.resize(SOFT_GROUND_VALUES);
-    const shadow8_t shadow = shadow_lookup(*map);
+    const shadow8_t shadow = shadow_lookup(*map, mat4f_identity(), nullptr, nullptr);
     const mat4f_t &m = map->world_to_texel;
     uint16_t *values = work.sun.data();
     for (int i = 0; i < SOFT_SQUARES; ++i) {
@@ -714,7 +714,7 @@ bool soft_shadows_aim(soft_shadows_t *soft, const placed_mesh_t *meshes, const s
                 const __m256 x = _mm256_fmadd_ps(_mm256_add_ps(_mm256_set1_ps(static_cast<float>(column)), _mm256_setr_ps(0, 1, 2, 3, 4, 5, 6, 7)),
                                                  _mm256_set1_ps(square.step), _mm256_set1_ps(square.x));
                 const auto coordinate = [&](const int r) { return _mm256_fmadd_ps(x, _mm256_set1_ps(m.m[r][0]), _mm256_set1_ps(m.m[r][1] * ground + m.m[r][2] * z + m.m[r][3])); };
-                const __m256i lit = _mm256_cvtps_epi32(_mm256_mul_ps(shadow.lit(coordinate(0), coordinate(1), coordinate(2)), _mm256_set1_ps(65535.0f)));
+                const __m256i lit = _mm256_cvtps_epi32(_mm256_mul_ps(shadow.lit_unprepared(coordinate(0), coordinate(1), coordinate(2), {0.0f, 1.0f, 0.0f}), _mm256_set1_ps(65535.0f)));
                 _mm_storeu_si128(reinterpret_cast<__m128i *>(values), _mm_packus_epi32(_mm256_castsi256_si128(lit), _mm256_extracti128_si256(lit, 1)));
             }
         }

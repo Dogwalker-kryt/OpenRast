@@ -70,6 +70,7 @@ bool shadow_map_aim(shadow_map_t *map, const lighting_t &lighting, const int lig
     map->size = size;
     map->light = light;
     map->direction = z;
+    map->disc = lighting.lights[light].disc;
     map->radius = extent;
     map->texel = 2.0f * extent / static_cast<float>(size);
     map->view_projection = vp;
