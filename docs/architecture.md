@@ -575,7 +575,8 @@ A shadow map is the depth of the scene as one directional light sees it. `shadow
 casts shadows (the viewer uses the unit sphere the model is fitted into) and stores the matrix from world space to
 texels. `renderer_t::render_shadow_map()` draws meshes into it with the same vertex stage, clipping, binning, threads
 and rasterizer as a frame, but with a shader that has no color (`depth_only_shader_t`): the fill loop stops after
-the depth test and store. It skips the back faces of closed pieces, unless the near plane of the map cuts through the
+the depth test and store. Where several surfaces lie behind each other the nearest come first, see
+[Every pixel once](#every-pixel-once). It skips the back faces of closed pieces, unless the near plane of the map cuts through the
 mesh. That changes no shadow: a ray from the light enters a closed surface through a front face before it can reach a
 back face, so the nearest depth always belongs to a front face. Pieces with cutouts are drawn with both sides, since the
 light can come in through a hole, and with `depth_cutout_policy_t`, which cuts the holes into the map (always
@@ -885,6 +886,12 @@ gives each of them the part that its bounding box has in common with it), and wh
 the tile and a quarter of a pixel for every triangle, it is drawn in two steps. The numbers are from the times of single tiles
 in 22 scenes. Only physically based shading does this, the colors of the other modes are too cheap, and one thread without
 MSAA has no tiles.
+
+A [shadow map](#shadows) needs no second step, and the nearest depth is the same in whatever order the triangles come. So its
+tiles follow the same rule, but there the triangles just get drawn from near to far (`draw_depth_near_to_far()`), and of most of
+those that are hidden not a single pixel gets looked at. That saves the most with cutouts, whose textures have to be read at
+every pixel to know whether there is a hole: the shadow map of a building with plants and curtains takes 40 % less time with
+4 threads.
 
 ## Showing the result
 

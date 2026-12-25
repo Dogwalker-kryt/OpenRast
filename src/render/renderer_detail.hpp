@@ -612,6 +612,20 @@ struct policy_visible_first<Policy, std::void_t<decltype(Policy::VISIBLE_FIRST)>
     static constexpr bool value = true;
 };
 
+/**
+ * @brief a policy with static constexpr float NEAR_TO_FAR draws nothing but the depth, which comes out the same in any order: where
+ *        the triangles of a tile cover it more than that many times, the nearest come first, see draw_depth_near_to_far()
+ */
+template <typename Policy, typename = void>
+struct policy_near_to_far {
+    static constexpr bool value = false;
+};
+
+template <typename Policy>
+struct policy_near_to_far<Policy, std::void_t<decltype(Policy::NEAR_TO_FAR)>> {
+    static constexpr bool value = true;
+};
+
 template <typename Policy, typename = void>
 struct policy_collects {
     static constexpr bool value = false;
@@ -650,6 +664,7 @@ struct depth_only_shader_t {
 
 struct depth_policy_t {
     static constexpr int N = 0;
+    static constexpr float NEAR_TO_FAR = 1.2f;
 
     __always_inline void load(const frame_t &, uint32_t, float, float *) const {}
     __always_inline void copy(const float *, float, float *) const {}
@@ -681,6 +696,7 @@ struct depth_cutout_shader_t {
 
 struct depth_cutout_policy_t {
     static constexpr int N = depth_cutout_shader_t::VARYINGS;
+    static constexpr float NEAR_TO_FAR = 1.2f;
 
     __always_inline void load(const frame_t &frame, const uint32_t vertex, float, float *out) const {
         const vec2f_t uv = frame.mesh->uvs[vertex];
@@ -1057,7 +1073,7 @@ struct clipped_triangle_t {
  */
 struct tile_list_t {
     std::vector<uint32_t> entries; // in mesh order
-    float area = 0.0f;             // about how many pixels of the tile they cover, all of them together. only for policy_visible_first
+    float area = 0.0f;             // about how many pixels of the tile they cover, all of them together. only for the policies that ask
 
     void clear() {
         entries.clear();
@@ -1159,7 +1175,7 @@ struct bin_sink_t {
         const int32_t ty0 = bounds.min_y >> grid.shift;
         const int32_t ty1 = bounds.max_y >> grid.shift;
         // a triangle in one tile covers its area there, in one of several a part of what it has in common with the box around it
-        constexpr bool AREAS = policy_visible_first<Policy>::value;
+        constexpr bool AREAS = policy_visible_first<Policy>::value || policy_near_to_far<Policy>::value;
         const bool several = tx0 != tx1 || ty0 != ty1;
         float density = 0.0f;
         if (AREAS && several) {
@@ -1354,6 +1370,13 @@ struct tile_view_t {
 void find_visible(const frame_t &frame, const tile_view_t &view, int uv, texture_filter_t filter, tile_scratch_t *scratch);
 
 /**
+ * @brief draws the depth of a tile, and nothing else, roughly from near to far: what is hidden by then doesn't even get looked at.
+ *        that saves the most where triangles have holes, because their textures get read for every pixel that isn't hidden
+ * @param frame with depth_policy_t, or with depth_cutout_policy_t when its mesh has cutouts
+ */
+void draw_depth_near_to_far(const frame_t &frame, const tile_view_t &view, tile_scratch_t *scratch);
+
+/**
  * @brief draws a tile in two steps: first which triangle can be seen at every pixel, then the colors of these. so no pixel gets a
  *        color twice, however many triangles are behind each other, and those behind others don't even get looked at. the picture
  *        is the same to the bit as with triangle after triangle
@@ -1448,14 +1471,21 @@ void draw_tile(const frame_t &frame, const Policy &policy, const std::vector<bin
     // msaa resolves only the pixels the triangles reached: everywhere else fb already shows the samples
     pixel_rect_t drawn = EMPTY_RECT;
     const tile_view_t view = {&chunks, chunk_count, tile, rect, count, cleared};
-    bool visible_first = false;
-    if constexpr (policy_visible_first<Policy>::value) {
-        // finding out what can be seen costs something for every pixel, and for every triangle about what a quarter of a pixel does
+    // another order than that of the mesh costs something for every pixel, and for every triangle about what a quarter of a pixel does
+    [[maybe_unused]] const auto covered = [&](const float times) {
         const float pixels = static_cast<float>((rect.max_x - rect.min_x + 1) * (rect.max_y - rect.min_y + 1));
-        visible_first = area > Policy::VISIBLE_FIRST * pixels + 0.25f * static_cast<float>(count);
-        if (visible_first) drawn = draw_tile_visible_first(frame, policy, view, scratch);
+        return area > times * pixels + 0.25f * static_cast<float>(count);
+    };
+    bool in_order = true;
+    if constexpr (policy_visible_first<Policy>::value) {
+        in_order = !covered(Policy::VISIBLE_FIRST);
+        if (!in_order) drawn = draw_tile_visible_first(frame, policy, view, scratch);
     }
-    if (!visible_first) draw_tile_in_order(frame, policy, view, msaa ? &drawn : nullptr);
+    if constexpr (policy_near_to_far<Policy>::value) {
+        in_order = !covered(Policy::NEAR_TO_FAR);
+        if (!in_order) draw_depth_near_to_far(frame, view, scratch);
+    }
+    if (in_order) draw_tile_in_order(frame, policy, view, msaa ? &drawn : nullptr);
 
     if (msaa) {
         // with a clear the rest of the tile still has to show it, fb wasn't cleared

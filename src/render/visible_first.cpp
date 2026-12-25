@@ -1,7 +1,8 @@
 /**
  * @file
- * @brief the first step of drawing a tile in two: which triangle can be seen where. it doesn't depend on the colors, so it is
- *        compiled only once, here
+ * @brief tiles drawn from near to far. that is the first step of drawing one in two, which finds out which triangle can be seen
+ *        where, and all there is to do for the depth of a shadow map. neither depends on the colors, so they are compiled only once,
+ *        here
  */
 
 #include "renderer_detail.hpp"
@@ -120,6 +121,35 @@ void draw_from_near_to_far(const frame_t &frame, const tile_view_t &view, tile_t
     }
 }
 
+/**
+ * @brief fills one of the triangles that draw_from_near_to_far() hands over
+ * @param uv where the texture coordinates are among the varyings of clipped triangles, only for a mesh with cutouts
+ * @param solid the shader for a triangle without holes
+ * @param with_holes gives the shader for one with a cutout texture
+ */
+template <typename Solid, typename WithHoles>
+__always_inline void fill_depth(const frame_t &frame, const pixel_rect_t &rect, const bin_chunk_t &chunk, const uint32_t entry, const vec4f_t *const *s,
+                                const pixel_rect_t &bounds, const int uv, const Solid &solid, const WithHoles &with_holes) {
+    const mesh_t &mesh = *frame.mesh;
+    const double area = openrast::simd::triangle_area_exact(s[0]->x, s[0]->y, s[1]->x, s[1]->y, s[2]->x, s[2]->y);
+    const clipped_triangle_t *clipped = entry & CLIPPED_BIT ? &chunk.clipped[entry & ~CLIPPED_BIT] : nullptr;
+    const texture_t *texture = frame.cutouts ? &mesh.textures[mesh.triangle_textures[clipped ? clipped->triangle : entry]] : nullptr;
+    if (!texture || !(texture->alpha_cutoff > 0.0f)) {
+        fill_triangle<0>(frame, rect, bounds, area, *s[0], *s[1], *s[2], [](int, float *) {}, solid);
+        return;
+    }
+    const auto load = [&](const int k, float *out) {
+        if (clipped) {
+            std::copy_n(clipped->var[k] + uv, 2, out);
+        } else {
+            const vec2f_t at = mesh.uvs[frame.indexes[static_cast<size_t>(entry) * 3 + static_cast<size_t>(k)]];
+            out[0] = at.x;
+            out[1] = at.y;
+        }
+    };
+    fill_triangle<2>(frame, rect, bounds, area, *s[0], *s[1], *s[2], load, with_holes(*texture, _mm256_set1_ps(texture->alpha_cutoff * 255.0f)));
+}
+
 } // namespace
 
 void find_visible(const frame_t &frame, const tile_view_t &view, const int uv, const texture_filter_t filter, tile_scratch_t *scratch) {
@@ -130,30 +160,26 @@ void find_visible(const frame_t &frame, const tile_view_t &view, const int uv, c
     const pixel_rect_t &rect = view.rect;
     owners.reset(rect, frame.samples);
 
-    const mesh_t &mesh = *frame.mesh;
     draw_from_near_to_far(frame, view, scratch->triangles.data(),
                           [&](const uint32_t n, const bin_chunk_t &chunk, const uint32_t entry, const vec4f_t *const *s, const pixel_rect_t &bounds) {
-        const double area = openrast::simd::triangle_area_exact(s[0]->x, s[0]->y, s[1]->x, s[1]->y, s[2]->x, s[2]->y);
         seen_marks_t marks;
         const owner_shader_t shader = {&owners, &marks, rect.min_x, rect.min_y, _mm256_set1_epi32(static_cast<int>(n))};
-        const clipped_triangle_t *clipped = entry & CLIPPED_BIT ? &chunk.clipped[entry & ~CLIPPED_BIT] : nullptr;
-        const texture_t *texture = frame.cutouts ? &mesh.textures[mesh.triangle_textures[clipped ? clipped->triangle : entry]] : nullptr;
-        if (texture && texture->alpha_cutoff > 0.0f) {
-            const auto load = [&](const int k, float *out) {
-                if (clipped) {
-                    std::copy_n(clipped->var[k] + uv, 2, out);
-                } else {
-                    const vec2f_t at = mesh.uvs[frame.indexes[static_cast<size_t>(entry) * 3 + static_cast<size_t>(k)]];
-                    out[0] = at.x;
-                    out[1] = at.y;
-                }
-            };
-            const owner_cutout_shader_t cutout = {shader, texture, true, _mm256_set1_ps(texture->alpha_cutoff * 255.0f), filter};
-            fill_triangle<2>(frame, rect, bounds, area, *s[0], *s[1], *s[2], load, cutout);
-        } else {
-            fill_triangle<0>(frame, rect, bounds, area, *s[0], *s[1], *s[2], [](int, float *) {}, shader);
-        }
+        fill_depth(frame, rect, chunk, entry, s, bounds, uv, shader,
+                   [&](const texture_t &texture, const __m256 cutoff) { return owner_cutout_shader_t{shader, &texture, true, cutoff, filter}; });
         return seen[n] = marks.pixels();
+    });
+}
+
+void draw_depth_near_to_far(const frame_t &frame, const tile_view_t &view, tile_scratch_t *scratch) {
+    if (scratch->triangles.size() < view.count) scratch->triangles.resize(view.count);
+    const pixel_rect_t &rect = view.rect;
+    draw_from_near_to_far(frame, view, scratch->triangles.data(),
+                          [&](const uint32_t, const bin_chunk_t &chunk, const uint32_t entry, const vec4f_t *const *s, const pixel_rect_t &bounds) {
+        fill_depth(frame, rect, chunk, entry, s, bounds, 0, depth_only_shader_t{},
+                   [](const texture_t &texture, const __m256 cutoff) { return depth_cutout_shader_t{&texture, true, cutoff}; });
+        // some of these pixels may still be as far away as before. looking at them again for nothing is less work than keeping track
+        return seen_pixels_t{static_cast<uint8_t>(bounds.min_x - rect.min_x), static_cast<uint8_t>(bounds.min_y - rect.min_y),
+                             static_cast<uint8_t>(bounds.max_x - rect.min_x), static_cast<uint8_t>(bounds.max_y - rect.min_y)};
     });
 }
 

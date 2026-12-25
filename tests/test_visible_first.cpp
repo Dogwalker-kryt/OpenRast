@@ -1,6 +1,7 @@
 /**
  * Tests for drawing a tile in two steps, first which triangle can be seen where and then the colors: the parts it takes, and whole
- * pictures, which have to be the same to the bit as when every triangle gets drawn on its own, one after the other.
+ * pictures, which have to be the same to the bit as when every triangle gets drawn on its own, one after the other. the same for
+ * shadow maps, which have no colors but get drawn from near to far too.
  */
 
 #include "../src/render/visible_first.hpp"
@@ -455,6 +456,64 @@ void test_pictures() {
     CHECK(wrong == 0, "visible first: %d of %d pictures differ from those drawn triangle by triangle", wrong, pictures);
 }
 
+/**
+ * @brief a shadow map is the same to the bit whether its triangles are drawn from near to far, all at once or in two parts, or with
+ *        a call for every one of them, which draws them in mesh order
+ */
+void test_shadow_maps() {
+    const mat4f_t model = mat4f_identity();
+    renderer_t one(1), three(3), all(0);
+    lighting_t lighting;
+    lighting.count = 1;
+    lighting.lights[0].follow_camera = false;
+    int maps = 0, wrong = 0;
+    size_t covered = 0;
+    for (const int kind : {0, TEXTURES | HOLES}) {
+        const mesh_t mesh = make_layers(kind, 12);
+        const size_t triangles = mesh.triangle_count();
+        mesh_t first = mesh, second = mesh, single = mesh;
+        take_triangles(mesh, 0, triangles / 3, &first);
+        take_triangles(mesh, triangles / 3 + 1, triangles - 1, &second);
+        // tiles that are cut off at the borders, and a map that is big enough for large ones
+        for (const uint32_t size : {33u, 200u, 1030u}) {
+            // all of the scene, and its middle: there triangles get cut off where they reach out of the map towards the light
+            for (const float radius : {3.0f, 0.4f}) {
+                lighting.lights[0].direction = radius > 1.0f ? vec3f_t{0.4f, 0.8f, 0.5f} : vec3f_t{-0.6f, 0.3f, 0.7f};
+                const auto draw = [&](shadow_map_t *map, const auto &render) {
+                    CHECK(shadow_map_aim(map, lighting, 0, camera_t{}, {0.0f, 0.0f, 0.0f}, radius, size), "layers: no shadow map");
+                    render(map);
+                };
+                shadow_map_t expected;
+                draw(&expected, [&](shadow_map_t *map) {
+                    for (size_t t = 0; t < triangles; ++t) {
+                        take_triangles(mesh, t, t, &single);
+                        one.render_shadow_map(map, &single, &model);
+                    }
+                });
+                covered += static_cast<size_t>(std::count_if(expected.depth.begin(), expected.depth.end(), [](const float z) { return z != INFINITY; })) * 100 / expected.depth.size();
+                const auto compare = [&](const char *how, renderer_t &renderer, const bool parts) {
+                    shadow_map_t got;
+                    draw(&got, [&](shadow_map_t *map) {
+                        renderer.render_shadow_map(map, parts ? &first : &mesh, &model);
+                        if (parts) renderer.render_shadow_map(map, &second, &model);
+                    });
+                    ++maps;
+                    if (std::memcmp(got.depth.data(), expected.depth.data(), expected.depth.size() * sizeof(float)) == 0) return;
+                    size_t texels = 0;
+                    for (size_t i = 0; i < expected.depth.size(); ++i) texels += got.depth[i] != expected.depth[i];
+                    ++wrong;
+                    printf("    differs: %s, kind %d, size %u, radius %.1f: %zu texels\n", how, kind, size, radius, texels);
+                };
+                compare("1 thread", one, false);
+                compare("3 threads", three, false);
+                compare("all threads in two parts", all, true);
+            }
+        }
+    }
+    CHECK(wrong == 0, "visible first: %d of %d shadow maps differ from those drawn triangle by triangle", wrong, maps);
+    CHECK(covered > 12 * 50, "visible first: the shadow maps are nearly empty, %zu %% of them are covered", covered / 12);
+}
+
 } // namespace
 
 /**
@@ -466,4 +525,5 @@ void run_visible_first_tests() {
     test_order();
     test_farthest();
     test_pictures();
+    test_shadow_maps();
 }
