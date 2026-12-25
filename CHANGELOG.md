@@ -86,6 +86,9 @@ Each version's section is also the text of its GitHub release.
   surfaces that cut through each other look right. With physically based shading light gets mixed, from before the tone
   mapping: a lamp behind glass still shines and glows. Where another mesh or a background can be seen through a mesh, draw
   its solid parts first and the others last (`render_settings_t::parts`)
+- Unlit materials, `KHR_materials_unlit` in glTF files and `surface_t::unlit` in the library: scans, labels and painted shadows
+  show exactly the colors of their texture, with flat, smooth and physically based shading, whatever light there is. They
+  cast shadows and give back light like others, but they don't glow and are no lamps
 - Culling that only leaves out what can't be seen, now the default: `-cull auto`, `CULLING_AUTO` in the library. When a model
   is loaded OpenRast finds out which of its connected parts are closed; as long as the camera is outside of them, their back
   faces are hidden and don't get drawn. Frames of closed models are 1.3 to 1.8 times as fast, open ones look as before.

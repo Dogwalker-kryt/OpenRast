@@ -866,7 +866,7 @@ bool mesh_build(const obj_model *model, const material_library_t *library, const
 
     // how the triangles reflect light: each of the materials' surfaces once
     {
-        std::map<std::array<uint32_t, sizeof(surface_t) / sizeof(uint32_t)>, uint32_t> known;
+        std::map<std::array<uint32_t, sizeof(surface_t) / sizeof(uint32_t)>, uint32_t> known; // by the bits of their numbers
         const auto index_of = [&](const uint32_t material) {
             surface_t surface;
             if (material != NONE) {
@@ -877,9 +877,11 @@ bool mesh_build(const obj_model *model, const material_library_t *library, const
                 surface = library->default_surface;
                 surface.surface_map = surface.emissive_map = -1; // these triangles have no texture coordinates
             }
+            // the bytes behind the last member can be anything
             std::array<uint32_t, sizeof(surface_t) / sizeof(uint32_t)> bits;
-            static_assert(sizeof(bits) == sizeof(surface_t), "all of the surface has to be compared");
-            std::memcpy(bits.data(), &surface, sizeof(surface));
+            static_assert(sizeof(bits) == offsetof(surface_t, unlit) + sizeof(uint32_t), "all of the surface has to be compared");
+            std::memcpy(bits.data(), &surface, offsetof(surface_t, unlit));
+            bits.back() = surface.unlit;
             const auto entry = known.try_emplace(bits, static_cast<uint32_t>(mesh->surfaces.size()));
             if (entry.second) mesh->surfaces.push_back(surface);
             return entry.first->second;

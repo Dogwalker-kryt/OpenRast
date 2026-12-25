@@ -67,8 +67,8 @@ struct mtl_material_t {
 std::vector<mtl_material_t> mtl_parse(const std::string &text);
 
 /**
- * @brief how a material reflects light, for SHADE_PBR. its base color is the color and the texture that the other shade
- *        modes use too
+ * @brief how a material reflects light, for SHADE_PBR (unlit counts for the other shade modes too). its base color is the
+ *        color and the texture that they all use
  */
 struct surface_t {
     // 0 = plastic, wood, stone, ...: scatters light in its base color and mirrors a bit of it (4 % straight ahead) in
@@ -80,6 +80,10 @@ struct surface_t {
     // material_library_t::images, in a mesh_t into mesh_t::textures
     int surface_map = -1;  // green times roughness, blue times metallic, red is how much light from all around gets there
     int emissive_map = -1; // a color, times emissive
+    // it looks exactly like its base color, in any light and with every kind of shading that has light: no shadows on it, no
+    // highlights, no tone mapping, and nothing of the above. for scans, whose pictures have their light already, for labels and
+    // painted shadows. it casts shadows like others and gives back the light that falls on it, but it is no lamp
+    bool unlit = false;
 };
 
 /**

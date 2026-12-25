@@ -88,10 +88,11 @@ __always_inline rgb8_t light_from(const __m256i pixels, behind8_t *more) {
 
 /**
  * @brief mixes the layers of 8 pixels, sorted from the farthest to the nearest, into what is behind them
+ * @tparam LIGHT, UNLIT see mixing_t
  * @param pixels as they are
  * @param glow -1 in every lane, or 0: the pixels don't say how bright they are, see keep_brightness()
  */
-template <bool LIGHT>
+template <bool LIGHT, bool UNLIT>
 __always_inline __m256i mix(const __m256i pixels, const __m256i *color, const __m256 *alpha, const int count, const __m256i glow) {
     const __m256 one = _mm256_set1_ps(1.0f);
     // exactly what is there with an alpha of 0, and exactly the layer with one of 1
@@ -107,24 +108,42 @@ __always_inline __m256i mix(const __m256i pixels, const __m256i *color, const __
         __m256 through = one;                          // how much can still be seen of what was there
         __m256i as_it_is = _mm256_setzero_si256();     // the color of the nearest layer, where that is solid
         __m256 is_solid = _mm256_setzero_ps();
+        // what can be seen of unlit layers. their color is no light: the screen shall show just that, so it goes past the tone mapping
+        rgb8_t unlit = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
         for (int i = 0; i < count; ++i) {
-            const rgb8_t layer = light_from(color[i], nullptr);
+            rgb8_t layer = light_from(color[i], nullptr);
             const __m256 left = _mm256_sub_ps(one, alpha[i]);
+            __m256i pixel = color[i];
+            if constexpr (UNLIT) {
+                const __m256i is_unlit = _mm256_cmpeq_epi32(_mm256_srli_epi32(pixel, 24), _mm256_setzero_si256());
+                const __m256 mask = _mm256_castsi256_ps(is_unlit);
+                const rgb8_t c = to_linear(colors_of(pixel));
+                unlit = {towards(unlit.r, _mm256_and_ps(mask, c.r), alpha[i], left), towards(unlit.g, _mm256_and_ps(mask, c.g), alpha[i], left),
+                         towards(unlit.b, _mm256_and_ps(mask, c.b), alpha[i], left)};
+                layer = {_mm256_andnot_ps(mask, layer.r), _mm256_andnot_ps(mask, layer.g), _mm256_andnot_ps(mask, layer.b)};
+                pixel = _mm256_or_si256(pixel, _mm256_slli_epi32(is_unlit, 24));
+            }
             light = {towards(light.r, layer.r, alpha[i], left), towards(light.g, layer.g, alpha[i], left), towards(light.b, layer.b, alpha[i], left)};
             through = _mm256_mul_ps(through, left);
             const __m256 solid = _mm256_cmp_ps(alpha[i], one, _CMP_GE_OQ);
             is_solid = _mm256_blendv_ps(is_solid, solid, _mm256_cmp_ps(alpha[i], _mm256_setzero_ps(), _CMP_GT_OQ));
-            as_it_is = _mm256_blendv_epi8(as_it_is, color[i], _mm256_castps_si256(solid));
+            as_it_is = _mm256_blendv_epi8(as_it_is, pixel, _mm256_castps_si256(solid));
         }
         __m256 peak = peak_of(light);
         rgb8_t shown = light;
         if (_mm256_movemask_ps(_mm256_cmp_ps(peak, _mm256_set1_ps(TONE_START), _CMP_GT_OQ)) != 0) shown = tone_map<false>(light);
-        rgb8_t colors = to_srgb(plus(shown, times(start.rest, through)));
+        shown = plus(shown, times(start.rest, through));
+        // both together can be more than the screen has
+        const auto with_unlit = [&](const rgb8_t &c) {
+            if constexpr (!UNLIT) return c;
+            else return rgb8_t{_mm256_min_ps(_mm256_add_ps(c.r, unlit.r), one), _mm256_min_ps(_mm256_add_ps(c.g, unlit.g), one), _mm256_min_ps(_mm256_add_ps(c.b, unlit.b), one)};
+        };
+        rgb8_t colors = to_srgb(with_unlit(shown));
         if (__builtin_expect(start.partly, 0)) {
             // the dark part of a pixel has the same layers in front of it, and nothing behind them
             const auto without = [&](const __m256 all, const __m256 there) { return _mm256_max_ps(_mm256_fnmadd_ps(there, through, all), _mm256_setzero_ps()); };
             const rgb8_t dark = {without(light.r, start.light.r), without(light.g, start.light.g), without(light.b, start.light.b)};
-            const rgb8_t dark_colors = to_srgb(tone_map<false>(dark));
+            const rgb8_t dark_colors = to_srgb(with_unlit(tone_map<false>(dark)));
             const __m256 left = _mm256_sub_ps(one, start.share);
             colors = {towards(dark_colors.r, colors.r, start.share, left), towards(dark_colors.g, colors.g, start.share, left), towards(dark_colors.b, colors.b, start.share, left)};
             peak = towards(peak_of(dark), peak, start.share, left);
@@ -191,7 +210,7 @@ struct sample_layers_t {
     }
 };
 
-template <int S, bool LIGHT>
+template <int S, bool LIGHT, bool UNLIT>
 pixel_rect_t mix_all(const frame_t &frame, const bool keep_brightness, tile_layers_t *layers) {
     using openrast::simd::store_lanes, openrast::simd::load_lanes;
     const openrast::simd::sample_target_t &target = frame.target;
@@ -243,7 +262,7 @@ pixel_rect_t mix_all(const frame_t &frame, const bool keep_brightness, tile_laye
                 // away from the edges all samples of a pixel have the same layers in front of the same thing
                 const __m256i other = _mm256_xor_si256(behind, behind_before);
                 if (!before || !_mm256_testz_si256(other, other) || !now->looks_like(*before, count)) {
-                    mixed = mix<LIGHT>(behind, now->color, now->alpha, count, glow);
+                    mixed = mix<LIGHT, UNLIT>(behind, now->color, now->alpha, count, glow);
                     behind_before = behind;
                     before = now;
                     if constexpr (S > 1) now = now == &samples[0] ? &samples[1] : &samples[0];
@@ -255,12 +274,16 @@ pixel_rect_t mix_all(const frame_t &frame, const bool keep_brightness, tile_laye
     return all;
 }
 
+template <int S>
+pixel_rect_t mix_samples(const frame_t &frame, const mixing_t &mixing, tile_layers_t *layers) {
+    if (mixing.unlit) return mix_all<S, true, true>(frame, mixing.keep_brightness, layers);
+    return mixing.light ? mix_all<S, true, false>(frame, mixing.keep_brightness, layers) : mix_all<S, false, false>(frame, mixing.keep_brightness, layers);
+}
+
 } // namespace
 
 pixel_rect_t mix_layers(const frame_t &frame, const mixing_t &mixing, tile_layers_t *layers) {
-    if (frame.samples == 1) return mixing.light ? mix_all<1, true>(frame, mixing.keep_brightness, layers) : mix_all<1, false>(frame, mixing.keep_brightness, layers);
-    constexpr int S = openrast::simd::MSAA_SAMPLES;
-    return mixing.light ? mix_all<S, true>(frame, mixing.keep_brightness, layers) : mix_all<S, false>(frame, mixing.keep_brightness, layers);
+    return frame.samples == 1 ? mix_samples<1>(frame, mixing, layers) : mix_samples<openrast::simd::MSAA_SAMPLES>(frame, mixing, layers);
 }
 
 } // namespace openrast::render_detail

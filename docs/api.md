@@ -184,6 +184,11 @@ with the roughness, its blue one with how metallic it is, and its red one says h
 `surface_map_build()` puts one together from separate images. `surface_t::emissive_map` is a color, times `emissive`. In the
 built mesh the surfaces are in `mesh_t::surfaces`, and can still be changed between frames.
 
+`surface_t::unlit` is for pictures that have their light already, scans for example, and for labels and painted shadows. Such a
+surface has exactly the colors of its texture, times `diffuse`, whatever light there is, and that with flat and smooth shading
+too: no shadows on it, no highlights, no exposure and no tone mapping. It still casts shadows, and gives back light to the
+surfaces around it. The glTF loader sets it for materials with `KHR_materials_unlit`.
+
 ## Soft shadows and bounced light
 
 An environment lights every place as if nothing else was there. `soft_shadows_t` knows how much of that light gets to the

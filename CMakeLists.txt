@@ -175,6 +175,7 @@ if(OPENRAST_BUILD_TESTS)
         tests/test_thread_pool.cpp
         tests/test_visible_first.cpp
         tests/test_blended.cpp
+        tests/test_unlit.cpp
         tests/test_tile_shares.cpp
     )
     target_compile_options(openrast_tests PRIVATE ${OPENRAST_COMPILE_OPTIONS})

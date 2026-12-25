@@ -98,10 +98,18 @@ __always_inline reflectance8_t reflectance_lookup(const reflectance_table_t &tab
     return {_mm256_mul_ps(r.all, scale), _mm256_mul_ps(r.edge, scale)};
 }
 
+struct pbr_frame_t;
+struct pbr_material_t;
+struct pbr_pixels_t;
+
 /**
  * @brief what is the same for every pixel of a draw with SHADE_PBR
  */
 struct pbr_frame_t {
+    // pbr_shade(), or pbr_shade_some_unlit() for a mesh with unlit surfaces. so all others don't even have to ask
+    __m256i (*shade)(const pbr_frame_t &frame, const pbr_material_t &material, const pbr_pixels_t &pixels);
+    bool layers; // the colors go into layers (layers.hpp), where an A of 0 says that a surface is unlit
+
     // from a pixel towards the camera, any length: view[0] + view[1] * x + view[2] * y, x and y in pixels
     vec3f_t view[3];
     const environment_t *environment;
@@ -131,6 +139,7 @@ struct pbr_surface_t {
     vec3f_t emissive;            // linear
     const texture_t *surface_map;  // red occlusion, green roughness, blue metallic, null = none
     const texture_t *emissive_map; // null = none
+    bool unlit = false;            // see surface_t
 };
 
 /**
@@ -177,6 +186,12 @@ struct pbr_pixels_t {
  *       kind of draw, and next to its cost the call and the branches, which always go the same way in a draw, are nothing
  */
 __m256i pbr_shade(const pbr_frame_t &frame, const pbr_material_t &material, const pbr_pixels_t &pixels);
+
+/**
+ * @brief the same for a mesh with unlit surfaces (surface_t::unlit): these show their base color, without any light, exposure or
+ *        tone mapping
+ */
+__m256i pbr_shade_some_unlit(const pbr_frame_t &frame, const pbr_material_t &material, const pbr_pixels_t &pixels);
 
 /**
  * @brief what is the same for every pixel of renderer_t::render_background()
@@ -319,7 +334,7 @@ private:
         const __m256 sign = Layout::COUNT > Layout::BITANGENT_SIGN ? v[Layout::COUNT - 1] : _mm256_setzero_ps();
         alignas(32) int32_t color[8], x[8], y[8], where[8];
         const auto store = [](int32_t *out, const __m256i n) { _mm256_store_si256(reinterpret_cast<__m256i *>(out), n); };
-        store(color, pbr_shade(frame_, material_, Layout::pixels(v, v + Layout::DDX, v + Layout::DDY, v[Layout::W], v[Layout::X], v[Layout::Y], sign)));
+        store(color, frame_.shade(frame_, material_, Layout::pixels(v, v + Layout::DDX, v + Layout::DDY, v[Layout::W], v[Layout::X], v[Layout::Y], sign)));
         store(where, _mm256_castps_si256(v[Layout::WHERE]));
         if (colors_) {
             for (int i = 0; i < count; ++i) colors_[where[i]] = static_cast<uint32_t>(color[i]);
@@ -341,7 +356,7 @@ private:
 };
 
 /**
- * @brief the shader of SHADE_PBR in the pixel loops, it hands over to pbr_shade()
+ * @brief the shader of SHADE_PBR in the pixel loops, it hands over to pbr_frame_t::shade
  * @note varyings: normal xyz, tangent xyz with NormalMap, u v when Textured, rgb when VertexColor, then the shadow map
  *       coordinates when Shadow
  */
@@ -412,7 +427,7 @@ struct pbr_shader_t {
     }
 
     __always_inline __m256i shade(const __m256 *var, const __m256 *ddx, const __m256 *ddy, const __m256 w, const int32_t x, const int32_t y) const {
-        return pbr_shade(*frame, material, layout_t::pixels(var, ddx, ddy, w, pixel_middles_x(x), pixel_middles_y(y), _mm256_set1_ps(bitangent_sign)));
+        return frame->shade(*frame, material, layout_t::pixels(var, ddx, ddy, w, pixel_middles_x(x), pixel_middles_y(y), _mm256_set1_ps(bitangent_sign)));
     }
 };
 

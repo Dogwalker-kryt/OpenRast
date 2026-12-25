@@ -173,6 +173,7 @@ struct frame_t {
     float sample_reach;                     // 0, or openrast::simd::MSAA_REACH with msaa
     const mesh_t *mesh;
     bool cutouts;            // mesh->has_cutouts()
+    const light8_t *unlit;   // the light of unlit surfaces (surface_t::unlit), null when the mesh has none, see is_unlit()
     const uint32_t *indexes; // those of the mesh, or as many others
     size_t first, last;      // the triangles that get drawn are [first, last)
     const render_scratch_t *scratch;
@@ -194,6 +195,16 @@ struct frame_t {
     mat4f_t model_to_shadow; // model space -> shadow map texel x, y and NDC depth
     shadow8_t shadow;
 };
+
+/**
+ * @return whether a triangle has an unlit surface, for flat and smooth shading
+ */
+__always_inline bool is_unlit(const frame_t &frame, const size_t triangle) {
+    if (__builtin_expect(!frame.unlit, 1)) return false;
+    const mesh_t &mesh = *frame.mesh;
+    const size_t surface = mesh.triangle_surfaces.empty() ? 0 : mesh.triangle_surfaces[triangle];
+    return surface < mesh.surfaces.size() && mesh.surfaces[surface].unlit;
+}
 
 /**
  * @return whether a model matrix makes the mirror image of a mesh. its front faces go around the other way then
@@ -405,7 +416,12 @@ __always_inline void lift_shadows(const frame_t &frame, const size_t triangle, c
  * @brief the color a flat lit triangle gets, base times light plus highlight. with shadows split into the part
  *        without the shadowed light (rest) and what that light adds (add)
  */
-__always_inline void flat_light(const frame_t &frame, const vec3f_t normal, const vec3f_t base, vec3f_t *rest, vec3f_t *add) {
+__always_inline void flat_light(const frame_t &frame, const size_t triangle, const vec3f_t normal, const vec3f_t base, vec3f_t *rest, vec3f_t *add) {
+    if (is_unlit(frame, triangle)) {
+        *rest = base;
+        *add = {0.0f, 0.0f, 0.0f};
+        return;
+    }
     vec3f_t lit, shine, shadow_lit, shadow_shine;
     light_terms_scalar(frame.lights, normal, &lit, &shine, &shadow_lit, &shadow_shine);
     *rest = {base.x * lit.x + shine.x, base.y * lit.y + shine.y, base.z * lit.z + shine.z};
@@ -428,12 +444,13 @@ struct flat_policy_t {
         const vec3f_t normal = seen_normal(frame, triangle, facing);
         if constexpr (Shadow) {
             vec3f_t rest, add;
-            flat_light(frame, normal, frame.mesh->face_colors[triangle], &rest, &add);
+            flat_light(frame, triangle, normal, frame.mesh->face_colors[triangle], &rest, &add);
             return flat_shadow_shader_t{&frame.shadow, {_mm256_set1_ps(normal.x), _mm256_set1_ps(normal.y), _mm256_set1_ps(normal.z)},
                                         _mm256_set1_ps(rest.x), _mm256_set1_ps(rest.y), _mm256_set1_ps(rest.z),
                                         _mm256_set1_ps(add.x), _mm256_set1_ps(add.y), _mm256_set1_ps(add.z)};
         } else {
-            const color_t color = rgb_to_color(shade_scalar(frame.lights, normal, frame.mesh->face_colors[triangle]));
+            const vec3f_t base = frame.mesh->face_colors[triangle];
+            const color_t color = rgb_to_color(is_unlit(frame, triangle) ? base : shade_scalar(frame.lights, normal, base));
             return flat_shader_t{_mm256_set1_epi32(static_cast<int>(color))};
         }
     }
@@ -444,6 +461,7 @@ struct smooth_policy_t {
     using shader_t = phong_shader_t<VertexColor, Shadow>;
     static constexpr int N = shader_t::VARYINGS;
     shader_t phong;
+    const shader_t *unlit; // the same with the light of frame_t::unlit
 
     __always_inline void load(const frame_t &frame, const uint32_t vertex, float *out) const {
         load_normal(frame, vertex, out);
@@ -462,8 +480,19 @@ struct smooth_policy_t {
         if constexpr (Shadow) turn_shadows(frame, facing, var, shader_t::SHADOW);
     }
 
-    __always_inline const shader_t &shader(const frame_t &, size_t, float) const { return phong; }
+    __always_inline const shader_t &shader(const frame_t &frame, const size_t triangle, float) const { return is_unlit(frame, triangle) ? *unlit : phong; }
 };
+
+/**
+ * @brief calls draw(policy) with the policy above for the mesh of a frame
+ */
+template <bool VertexColor, bool Shadow, typename Draw>
+void with_smooth_policy(const frame_t &frame, const light8_t &light, const Draw &draw) {
+    using policy_t = smooth_policy_t<VertexColor, Shadow>;
+    const vec3f_t base = frame.mesh->uniform_rgb;
+    const typename policy_t::shader_t unlit(frame.unlit ? *frame.unlit : light, base, &frame.shadow);
+    draw(policy_t{{light, base, &frame.shadow}, &unlit});
+}
 
 /**
  * @brief texture times color, lit once per triangle like flat_policy_t
@@ -497,6 +526,10 @@ struct textured_flat_policy_t {
         const vec3f_t normal = seen_normal(frame, triangle, facing);
         vec3f_t lit, shine, shadow_lit, shadow_shine;
         light_terms_scalar(frame.lights, normal, &lit, &shine, Shadow ? &shadow_lit : nullptr, Shadow ? &shadow_shine : nullptr);
+        if (is_unlit(frame, triangle)) {
+            lit = {1.0f, 1.0f, 1.0f};
+            shine = shadow_lit = shadow_shine = {0.0f, 0.0f, 0.0f};
+        }
 
         shader_t s;
         s.texture = &frame.mesh->textures[frame.mesh->triangle_textures[triangle]];
@@ -606,7 +639,7 @@ struct textured_smooth_policy_t {
             s.normal_map = &frame.mesh->textures[frame.mesh->triangle_normal_maps[triangle]];
             s.bitangent_sign = _mm256_set1_ps(bitangent_sign(frame, triangle, facing));
         }
-        s.light = light;
+        s.light = is_unlit(frame, triangle) ? frame.unlit : light;
         for (int i = 0; i < 3; ++i) s.lit[i] = s.shine[i] = s.shadow_lit[i] = s.shadow_shine[i] = s.face[i] = _mm256_setzero_ps();
         s.base_r = base_r;
         s.base_g = base_g;

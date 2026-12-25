@@ -110,6 +110,7 @@ struct blended_policy_t {
 struct mixing_t {
     bool light;           // mix the light there was before the tone mapping of SHADE_PBR, not what can be seen on the screen
     bool keep_brightness; // see keep_brightness()
+    bool unlit = false;   // only with light: some of the layers can be unlit, see pbr_frame_t::layers
 };
 
 /**
@@ -156,7 +157,7 @@ void draw_tile_blended(const frame_t &frame, const blended_policy_t<Policy> &pol
  */
 template <typename Policy>
 void draw_layers(const blended_draw_t &d, const Policy &policy) {
-    const mixing_t mixing = {d.pbr != nullptr, d.keep_brightness};
+    const mixing_t mixing = {d.pbr != nullptr, d.keep_brightness, d.pbr && d.frame->unlit};
     const blended_policy_t<Policy> blended = {policy, d.filter};
     render_state_t &state = *d.state;
     const size_t chunk_count = state.bin(*d.frame, blended, *d.grid);

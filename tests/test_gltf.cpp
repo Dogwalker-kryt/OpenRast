@@ -1169,6 +1169,59 @@ void test_specular_glossiness() {
     CHECK(m[8].image != m[6].image && pixels(m[8].surface.surface_map).size() == 4 && (pixels(m[8].surface.surface_map)[1] & 0xFFu) > 0xF0u, "specular: half a mirror");
 }
 
+void test_unlit() {
+    // KHR_materials_unlit: a material is nothing but its base color then. what else it has is there for programs that don't know the
+    // extension, so its images don't even get looked for
+    doc_t d;
+    const std::vector<uint32_t> texels = {0xFF804020u, 0x80FFFFFFu, 0x00C0C0C0u, 0xFF0000FFu};
+    d.images = {"{\"bufferView\":" + text_of(d.view_of_bytes(rgba_png_of(texels, 2, 2))) + "}", "{\"uri\":\"missing.png\"}"};
+    d.textures = {"{\"source\":0}", "{\"source\":1}"};
+    const std::string unlit = "\"KHR_materials_unlit\":{}";
+    const std::string pbr = "\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,0.5,0.25,0.5],\"baseColorTexture\":{\"index\":0},\"metallicFactor\":0.25,\"roughnessFactor\":0.75,"
+                            "\"metallicRoughnessTexture\":{\"index\":1}}";
+    const std::string rest = "\"normalTexture\":{\"index\":1},\"occlusionTexture\":{\"index\":1},\"emissiveTexture\":{\"index\":1},\"emissiveFactor\":[1,1,1]";
+    const std::string glossy = "\"KHR_materials_pbrSpecularGlossiness\":{\"diffuseFactor\":[0.25,0.5,0,0.75],\"diffuseTexture\":{\"index\":0},\"specularGlossinessTexture\":{\"index\":1}}";
+    d.materials = {
+        "{" + pbr + "," + rest + ",\"extensions\":{" + unlit + ",\"KHR_materials_emissive_strength\":{\"emissiveStrength\":4}},\"alphaMode\":\"BLEND\",\"doubleSided\":true}",
+        "{" + pbr + ",\"extensions\":{" + unlit + "},\"alphaMode\":\"MASK\",\"alphaCutoff\":0.25}",
+        "{\"emissiveFactor\":[1,1,1],\"extensions\":{" + unlit + "}}",
+        // two extensions that say what the rest is. its color is the one it scatters then, with nothing taken off for what it mirrors
+        "{\"extensions\":{" + unlit + "," + glossy + "}}",
+        "{" + pbr + ",\"extensions\":{" + unlit + "," + glossy + "}}",
+        // these are lit
+        "{}",
+        "{\"extensions\":{\"KHR_materials_unlit\":true}}",
+    };
+    const std::string attributes = "{\"POSITION\":" + text_of(d.floats({0, 0, 0, 1, 0, 0, 0, 1, 0}, "VEC3")) + ",\"TEXCOORD_0\":" + text_of(d.floats({0, 0, 1, 0, 0, 1}, "VEC2")) + "}";
+    d.meshes.push_back("{\"primitives\":[{\"attributes\":" + attributes + ",\"material\":5},{\"attributes\":" + attributes + ",\"material\":1},{\"attributes\":" + attributes + "}]}");
+    loaded_t l(d.glb());
+    CHECK(l.ok && l.library.materials.size() == 7 && l.warnings.empty(), "unlit: %s, %zu warnings", l.error.c_str(), l.warnings.size());
+    if (!l.ok || l.library.materials.size() != 7) return;
+    const std::vector<material_t> &m = l.library.materials;
+    CHECK(l.library.images.size() == 1 && l.library.images[0].pixels == texels, "unlit: %zu images", l.library.images.size());
+    for (size_t i = 0; i < m.size(); ++i) {
+        const surface_t &s = m[i].surface;
+        CHECK(s.unlit == (i < 5) && m[i].normal_image == -1 && s.surface_map == -1 && s.emissive_map == -1 && s.emissive.x == 0.0f && s.emissive.y == 0.0f && s.emissive.z == 0.0f,
+              "unlit: material %zu is %s, or it has more than a color", i, s.unlit ? "unlit" : "lit");
+    }
+    CHECK(!l.library.default_surface.unlit, "unlit: what has no material");
+    // the color with its alpha and its holes, and which sides it has
+    CHECK(near(m[0].diffuse, {1.0f, 0.73535699f, 0.53709871f}) && m[0].image == 0 && m[0].blended && m[0].alpha == 0.5f && !m[0].one_sided, "unlit: see-through");
+    CHECK(near(m[1].diffuse, m[0].diffuse) && m[1].image == 0 && !m[1].blended && m[1].alpha_cutoff == 0.5f && m[1].one_sided, "unlit: with holes, a cutoff of %g", static_cast<double>(m[1].alpha_cutoff));
+    CHECK(near(m[2].diffuse, {1, 1, 1}) && m[2].image == -1, "unlit: without a color it is white");
+    CHECK(near(m[3].diffuse, {0.53709871f, 0.73535699f, 0.0f}) && m[3].image == 0, "unlit: the color of the older model");
+    CHECK(near(m[4].diffuse, m[0].diffuse) && m[4].image == 0, "unlit: the base color first");
+    // for who wants to light it after all
+    CHECK(m[0].surface.metallic == 0.25f && m[0].surface.roughness == 0.75f, "unlit: how metallic and rough it says it is");
+
+    mesh_t mesh;
+    CHECK(mesh_build(&l.model, &l.library, MESH_DEFAULT_CREASE_ANGLE, &mesh) && mesh.triangle_surfaces.size() == 3 && mesh.has_unlit(), "unlit: %zu triangles know their surface",
+          mesh.triangle_surfaces.size());
+    if (mesh.triangle_surfaces.size() != 3) return;
+    const auto of = [&mesh](const size_t triangle) { return mesh.surfaces[mesh.triangle_surfaces[triangle]].unlit; };
+    CHECK(!of(0) && of(1) && !of(2), "unlit: the wrong triangles of the mesh are unlit");
+}
+
 void test_required_extensions() {
     // what a file may require: read, left out with a warning, or failed with a reason
     doc_t d;
@@ -1182,7 +1235,8 @@ void test_required_extensions() {
         {"KHR_mesh_quantization", nullptr},
         {"KHR_texture_transform", nullptr},
         {"KHR_xmp_json_ld", nullptr},
-        {"KHR_materials_unlit", "the material extension KHR_materials_unlit is left out"},
+        {"KHR_materials_unlit", nullptr},
+        {"KHR_materials_clearcoat", "the material extension KHR_materials_clearcoat is left out"},
         {"KHR_lights_punctual", "the lights of the file (KHR_lights_punctual) are left out"},
         {"KHR_texture_basisu", "the textures in KHR_texture_basisu are left out"},
         {"KHR_draco_mesh_compression", ""},
@@ -1354,6 +1408,7 @@ void run_gltf_tests() {
     test_surfaces();
     test_double_sided();
     test_specular_glossiness();
+    test_unlit();
     test_required_extensions();
     test_warnings();
     test_alpha_modes();

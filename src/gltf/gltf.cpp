@@ -939,7 +939,9 @@ struct reader_t {
     struct description_t {
         std::string name;
         std::string label; // in warnings
+        bool unlit;        // it shows its color as it is, whatever light there is
         bool convert;      // it only has the older specular and glossiness model
+        const json_t *color_factor;
         // the textures it is drawn with, in the order they say which texture coordinates count. null values for those it
         // doesn't have and those that would change nothing
         const json_t *color;
@@ -960,8 +962,18 @@ struct reader_t {
         description_t d;
         d.name = named ? json["name"].string : "material " + number_text(index);
         d.label = named ? "material " + d.name : d.name;
-        d.convert = glossy.is_object() && pbr["baseColorFactor"].is_null() && pbr["baseColorTexture"].is_null();
-        d.color = &(d.convert ? glossy["diffuseTexture"] : pbr["baseColorTexture"]);
+        d.unlit = json["extensions"]["KHR_materials_unlit"].is_object();
+        const bool older = glossy.is_object() && pbr["baseColorFactor"].is_null() && pbr["baseColorTexture"].is_null();
+        d.convert = older && !d.unlit;
+        d.color_factor = &(older ? glossy["diffuseFactor"] : pbr["baseColorFactor"]);
+        d.color = &(older ? glossy["diffuseTexture"] : pbr["baseColorTexture"]);
+        if (d.unlit) {
+            // the rest is there for programs that don't know the extension
+            d.normal = d.shine = d.occlusion = d.emissive = &none;
+            d.occlusion_strength = 0.0f;
+            d.emitted = {0.0f, 0.0f, 0.0f};
+            return d;
+        }
         d.normal = &json["normalTexture"];
         d.shine = &(d.convert ? glossy["specularGlossinessTexture"] : pbr["metallicRoughnessTexture"]);
         d.occlusion_strength = share_of(json["occlusionTexture"]["strength"], 1.0);
@@ -1224,7 +1236,7 @@ struct reader_t {
             const json_t &pbr = json["pbrMetallicRoughness"];
             const json_t &glossy = json["extensions"]["KHR_materials_pbrSpecularGlossiness"];
             double factor[4] = {1.0, 1.0, 1.0, 1.0};
-            const bool has_factor = get_numbers(d.convert ? glossy["diffuseFactor"] : pbr["baseColorFactor"], 4, factor);
+            const bool has_factor = get_numbers(*d.color_factor, 4, factor);
             const int color = image_of(*d.color, "texture");
             if (!d.convert && has_factor) material.diffuse = {linear_to_srgb(factor[0]), linear_to_srgb(factor[1]), linear_to_srgb(factor[2])};
             if (!d.convert && color >= 0) material.image = add_plain_image(color, &jobs);
@@ -1257,6 +1269,7 @@ struct reader_t {
             if (emissive >= 0) material.surface.emissive_map = add_plain_image(emissive, &jobs);
             // a map that is missing only had some places shine, not everything
             if (emissive >= 0 || !d.emissive->is_object()) material.surface.emissive = d.emitted;
+            material.surface.unlit = d.unlit;
 
             const json_t &both_sides = json["doubleSided"];
             material.one_sided = !(both_sides.kind == json_t::BOOLEAN && both_sides.boolean);
@@ -1422,7 +1435,7 @@ bool parse(const uint8_t *data, const size_t size, const std::string &directory,
         if (!required[i].is_string()) continue; // names nothing
         const std::string &extension = required[i].string;
         if (extension == "KHR_mesh_quantization" || extension == "KHR_texture_transform" || extension == "EXT_mesh_gpu_instancing" ||
-            extension == "KHR_materials_pbrSpecularGlossiness" || extension == "KHR_materials_emissive_strength") {
+            extension == "KHR_materials_pbrSpecularGlossiness" || extension == "KHR_materials_emissive_strength" || extension == "KHR_materials_unlit") {
             continue;
         }
         if (extension.compare(0, 14, "KHR_materials_") == 0) {

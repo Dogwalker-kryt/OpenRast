@@ -359,6 +359,23 @@ __m256i pbr_shade(const pbr_frame_t &frame, const pbr_material_t &material, cons
     return develop<true>({_mm256_add_ps(light[0], emitted.r), _mm256_add_ps(light[1], emitted.g), _mm256_add_ps(light[2], emitted.b)}, frame.exposure, frame.glow);
 }
 
+__m256i pbr_shade_some_unlit(const pbr_frame_t &frame, const pbr_material_t &material, const pbr_pixels_t &p) {
+    if (!material.surface->unlit) {
+        const __m256i pixels = pbr_shade(frame, material, p);
+        // almost 16 times as bright as the screen is the most that a pixel can say. a layer leaves the last step to the unlit ones
+        return frame.layers ? _mm256_max_epu8(pixels, _mm256_set1_epi32(1 << 24)) : pixels;
+    }
+    rgb8_t color = {_mm256_set1_ps(frame.base.x), _mm256_set1_ps(frame.base.y), _mm256_set1_ps(frame.base.z)};
+    if (p.color) color = {base_color_to_linear(p.color[0]), base_color_to_linear(p.color[1]), base_color_to_linear(p.color[2])};
+    if (material.texture) {
+        const rgb8_t t = texel_to_linear(texture_sample(*material.texture, frame.filter, p.uv[0], p.uv[1], p.ddx, p.ddy));
+        color = {_mm256_mul_ps(color.r, t.r), _mm256_mul_ps(color.g, t.g), _mm256_mul_ps(color.b, t.b)};
+    }
+    // an A of 255, it is never too bright for the screen: something white doesn't glow
+    const __m256i pixels = pack_rgb(linear_to_srgb(color.r), linear_to_srgb(color.g), linear_to_srgb(color.b));
+    return frame.layers ? _mm256_and_si256(pixels, _mm256_set1_epi32(0xFFFFFF)) : pixels;
+}
+
 __m256i pbr_background(const background_frame_t &frame, const int32_t first_x, const int32_t first_y) {
     const __m256 one = _mm256_set1_ps(1.0f);
     const __m256 x = pixel_middles_x(first_x), y = pixel_middles_y(first_y);

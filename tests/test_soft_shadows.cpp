@@ -961,6 +961,25 @@ void test_square_above_ground() {
 }
 
 /**
+ * @brief an unlit square is no lamp, whatever it says about its glow, but it gives back the light it gets like a dull one
+ */
+void test_unlit_square() {
+    mesh_t scene;
+    add_glowing_square(&scene);
+    scene.face_colors.assign(scene.triangle_count(), {0.9f, 0.6f, 0.3f});
+    scene.surfaces[1].unlit = true;
+    mesh_t dull = scene;
+    dull.surfaces[1] = surface_t{};
+    const auto most = [](const std::vector<float> &numbers) { return numbers.empty() ? 0.0f : *std::max_element(numbers.begin(), numbers.end()); };
+    const soft_shadows_t dark = compute(scene, 0.0f, pbr_settings(&no_light()), 16, 2);
+    CHECK(most(dark.bounced) == 0.0f && most(dark.ground_bounced) == 0.0f, "unlit square: it gives off light, up to %.4f", static_cast<double>(most(dark.ground_bounced)));
+    const soft_shadows_t lit = compute(scene, 0.0f, pbr_settings(&even_light()), 32, 2), expected = compute(dull, 0.0f, pbr_settings(&even_light()), 32, 2);
+    CHECK(lit.bounced == expected.bounced && lit.ground_bounced == expected.ground_bounced && lit.points == expected.points && lit.ground_light == expected.ground_light,
+          "unlit square: it isn't the same as a dull one for the light around it");
+    CHECK(most(lit.ground_bounced) > 0.05f, "unlit square: it gives back at most %.4f of the light", static_cast<double>(most(lit.ground_bounced)));
+}
+
+/**
  * @brief glowing strips and tubes about as wide as a step of the grid, in a scene that is much larger: few rays from the ground meet
  *        them, but it has to get as much light as they give, and evenly
  */
@@ -1989,6 +2008,7 @@ void run_soft_shadow_tests() {
 void run_bounced_light_tests() {
     test_glowing_square();
     test_square_above_ground();
+    test_unlit_square();
     test_light_from_ground();
     for (const bool closed : {true, false}) {
         for (const bool mirrored : {true, false}) test_cells(closed, mirrored);

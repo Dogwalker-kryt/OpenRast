@@ -24,7 +24,7 @@ void draw_lit(const blended_draw_t &d) {
     } else if (frame.mesh->textured()) {
         draw_layers(d, textured_smooth_policy_t<true, Shadow>{d.filter, none, none, none, d.light8});
     } else {
-        draw_layers(d, smooth_policy_t<true, Shadow>{{frame.lights, frame.mesh->uniform_rgb, &frame.shadow}});
+        with_smooth_policy<true, Shadow>(frame, *d.light8, [&](const auto &policy) { draw_layers(d, policy); });
     }
 }
 

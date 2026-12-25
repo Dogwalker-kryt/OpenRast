@@ -175,7 +175,7 @@ def gltf_seeds(png):
     g.add("textures", {"source": g.add("images", {"bufferView": g.view(fading), "mimeType": "image/png"})})
     g.add("materials", {"pbrMetallicRoughness": {"baseColorFactor": [0.9, 0.9, 1, 0.3], "roughnessFactor": 0.1}, "alphaMode": "BLEND", "doubleSided": True})
     g.add("materials", {"alphaMode": "BLEND", "emissiveFactor": [1, 1, 1], "extensions": {"KHR_materials_emissive_strength": {"emissiveStrength": 9}}})
-    g.add("materials", {"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}, "alphaMode": "BLEND"})
+    g.add("materials", {"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}, "alphaMode": "BLEND", "extensions": {"KHR_materials_unlit": {}}})
     panes = []
     for i in range(12):
         z = i % 5 * 0.2
@@ -184,7 +184,7 @@ def gltf_seeds(png):
     g.add("meshes", {"primitives": panes})
     g.add("nodes", {"mesh": 0})
     g.add("scenes", {"nodes": [0]})
-    g.doc["extensionsUsed"] = ["KHR_materials_emissive_strength"]
+    g.doc["extensionsUsed"] = ["KHR_materials_emissive_strength", "KHR_materials_unlit"]
     files += [g.glb()]
 
     # every map a material can have, in images of different sizes: metallic and roughness, specular and glossiness, and

@@ -273,12 +273,14 @@ int steps_apart(const uint32_t a, const uint32_t b) {
     return most;
 }
 
+light_t linear_colors(const uint32_t pixel) { return {linear_of(channel_of(pixel, 16)), linear_of(channel_of(pixel, 8)), linear_of(channel_of(pixel, 0))}; }
+
 /**
  * @brief the light of a pixel, as far as it says how bright it is. when it doesn't, that is at most as bright as the screen, also for
  *        colors that no light has after the tone mapping
  */
 light_t light_of(const uint32_t pixel) {
-    const light_t shown = {linear_of(channel_of(pixel, 16)), linear_of(channel_of(pixel, 8)), linear_of(channel_of(pixel, 0))};
+    const light_t shown = linear_colors(pixel);
     const double brightest = peak_light(shown);
     if (pixel >> 24 != 255) return light_before(shown, brightness_from(pixel));
     if (brightest <= 0.76) return shown;
@@ -287,11 +289,13 @@ light_t light_of(const uint32_t pixel) {
 }
 
 /**
- * @brief mixes layers of random light in any order, and does the same with the light itself
+ * @brief mixes layers of random light in any order, and does the same with the light itself. some of them have a color instead of light
+ *        when mixing.unlit says so
  */
 template <int S>
-void check_mixing(std::mt19937 &rng, tile_layers_t *layers, const bool light, const bool bright, const bool keep, const int most_layers, difference_t *apart,
-                  int *wrong_brightness, int *touched) {
+void check_mixing(std::mt19937 &rng, tile_layers_t *layers, const mixing_t &mixing, const bool bright, const int most_layers, difference_t *apart, int *wrong_brightness,
+                  int *touched) {
+    const bool light = mixing.light, keep = mixing.keep_brightness;
     constexpr int32_t W = 90, H = 70;
     constexpr size_t PLANE = static_cast<size_t>(W) * H;
     const pixel_rect_t rect = random_tile(rng, W, H);
@@ -310,7 +314,7 @@ void check_mixing(std::mt19937 &rng, tile_layers_t *layers, const bool light, co
         if (light && !keep) {
             // the pixel doesn't say how bright it is, so the light is no more than white. its alpha can be anything then
             behind[p] = light_of(color[p] | 0xFF000000u);
-            const light_t shown = shown_light(behind[p]), c = {linear_of(channel_of(color[p], 16)), linear_of(channel_of(color[p], 8)), linear_of(channel_of(color[p], 0))};
+            const light_t shown = shown_light(behind[p]), c = linear_colors(color[p]);
             rest[p] = {c.r - shown.r, c.g - shown.g, c.b - shown.b};
         }
     }
@@ -329,8 +333,16 @@ void check_mixing(std::mt19937 &rng, tile_layers_t *layers, const bool light, co
                 layer_t add[8];
                 uint32_t some = 0;
                 for (int k = 0; k < 8; ++k) {
-                    const light_t here = random_light();
+                    light_t here = random_light();
                     add[k].color = light ? pixel_of(here) : static_cast<uint32_t>(rng());
+                    if (mixing.unlit) {
+                        if (random_int(rng, 0, 1)) {
+                            here = {0.0, 0.0, 0.0};
+                            add[k].color = static_cast<uint32_t>(rng()) & 0x00FFFFFFu;
+                        } else if (add[k].color >> 24 == 0) {
+                            add[k].color |= 1u << 24; // one that is that bright has to leave the 0 to the others
+                        }
+                    }
                     add[k].alpha = random_int(rng, 0, 7) == 0 ? 1.0f : random_float(rng, 0.0f, 1.0f);
                     bool any = false;
                     for (int s = 0; s < S; ++s) {
@@ -351,7 +363,7 @@ void check_mixing(std::mt19937 &rng, tile_layers_t *layers, const bool light, co
     frame_t frame{};
     frame.target = {color.data(), depth.data(), W, PLANE};
     frame.samples = S;
-    mix_layers(frame, {light, keep}, layers);
+    mix_layers(frame, mixing, layers);
 
     for (size_t p = 0; p < PLANE; ++p) {
         const expected_t &pixel = pixels[p];
@@ -368,15 +380,18 @@ void check_mixing(std::mt19937 &rng, tile_layers_t *layers, const bool light, co
             }
             std::stable_sort(order.begin(), order.end(), [&](const size_t a, const size_t b) { return pixel.layers[a].depth[s] > pixel.layers[b].depth[s]; });
             light_t mixed = light ? behind[at] : light_t{channel_of(color_before[at], 16), channel_of(color_before[at], 8), channel_of(color_before[at], 0)};
-            double through = 1.0;
+            light_t past = rest[at]; // what doesn't go through the tone mapping
             for (const size_t i : order) {
                 const layer_t &l = pixel.layers[i];
-                through *= 1.0 - static_cast<double>(l.alpha);
                 const light_t here = light ? pixel.lights[i] : light_t{channel_of(l.color, 16), channel_of(l.color, 8), channel_of(l.color, 0)};
                 mixed = mix_light(mixed, here, l.alpha);
+                past = mix_light(past, mixing.unlit && l.color >> 24 == 0 ? linear_colors(l.color) : light_t{0.0, 0.0, 0.0}, l.alpha);
             }
-            uint32_t expected = light ? pixel_of(mixed, {rest[at].r * through, rest[at].g * through, rest[at].b * through}) : packed(mixed.r, mixed.g, mixed.b);
-            if (light && pixel.layers[order.back()].alpha >= 1.0f) expected = pixel.layers[order.back()].color;
+            uint32_t expected = light ? pixel_of(mixed, past) : packed(mixed.r, mixed.g, mixed.b);
+            if (light && pixel.layers[order.back()].alpha >= 1.0f) {
+                expected = pixel.layers[order.back()].color;
+                if (mixing.unlit && expected >> 24 == 0) expected |= 0xFF000000u; // it is no light
+            }
             const int steps = steps_apart(color[at], expected);
             apart->most = std::max(apart->most, steps);
             apart->average += steps;
@@ -391,27 +406,30 @@ void check_mixing(std::mt19937 &rng, tile_layers_t *layers, const bool light, co
 void test_mixing() {
     std::mt19937 rng(2);
     tile_layers_t layers;
-    for (const bool light : {false, true}) {
-        for (const bool bright : {false, true}) {
-            if (bright && !light) continue;
-            for (const bool keep : {false, true}) {
-                difference_t apart; // of how many samples in colors
-                int wrong_brightness = 0, touched = 0;
-                for (int round = 0; round < 24; ++round) {
-                    const int most_layers = round % 4 == 0 ? 1 : round % 4 == 3 ? 24 : 5;
-                    if (round % 2) {
-                        check_mixing<1>(rng, &layers, light, bright, keep, most_layers, &apart, &wrong_brightness, &touched);
-                    } else {
-                        check_mixing<MSAA_SAMPLES>(rng, &layers, light, bright, keep, most_layers, &apart, &wrong_brightness, &touched);
-                    }
+    struct kind_t {
+        const char *name;
+        bool light, bright, unlit;
+    };
+    for (const kind_t &kind : {kind_t{"colors", false, false, false}, kind_t{"light", true, false, false}, kind_t{"bright light", true, true, false},
+                               kind_t{"light and colors", true, false, true}, kind_t{"bright light and colors", true, true, true}}) {
+        for (const bool keep : {false, true}) {
+            difference_t apart; // of how many samples in colors
+            int wrong_brightness = 0, touched = 0;
+            for (int round = 0; round < 24; ++round) {
+                const mixing_t mixing = {kind.light, keep, kind.unlit};
+                const int most_layers = round % 4 == 0 ? 1 : round % 4 == 3 ? 24 : 5;
+                if (round % 2) {
+                    check_mixing<1>(rng, &layers, mixing, kind.bright, most_layers, &apart, &wrong_brightness, &touched);
+                } else {
+                    check_mixing<MSAA_SAMPLES>(rng, &layers, mixing, kind.bright, most_layers, &apart, &wrong_brightness, &touched);
                 }
-                const char *what = !light ? "colors" : bright ? "bright light" : "light";
-                // the light itself was rounded to a pixel before, and what is very bright only has a few steps left for all of it
-                apart.average /= static_cast<double>(apart.colors);
-                CHECK(apart.most <= (bright ? 10 : 1) && apart.average < (bright ? 0.65 : light ? 0.5 : 0.05), "mixing %s: up to %d steps off, %.3f on average", what, apart.most, apart.average);
-                CHECK(touched == 0, "mixing %s: %d pixels without layers have changed, or their depth", what, touched);
-                CHECK(wrong_brightness == 0, "mixing %s: the brightness of %d pixels is wrong", what, wrong_brightness);
             }
+            // the light itself was rounded to a pixel before, and what is very bright only has a few steps left for all of it
+            apart.average /= static_cast<double>(apart.colors);
+            CHECK(apart.most <= (kind.bright ? 10 : 1) && apart.average < (kind.bright ? 0.65 : kind.light ? 0.5 : 0.05), "mixing %s: up to %d steps off, %.3f on average", kind.name, apart.most,
+                  apart.average);
+            CHECK(touched == 0, "mixing %s: %d pixels without layers have changed, or their depth", kind.name, touched);
+            CHECK(wrong_brightness == 0, "mixing %s: the brightness of %d pixels is wrong", kind.name, wrong_brightness);
         }
     }
 }
@@ -422,7 +440,7 @@ void test_mixing() {
 void test_mixing_brightness() {
     tile_layers_t layers;
     // what a layer makes of a pixel behind it. only 4 pixels have it, the others have to stay as they are
-    const auto mix_one = [&](const uint32_t behind, const uint32_t layer, const float alpha, const bool light, const bool keep = true) {
+    const auto mix_one = [&](const uint32_t behind, const uint32_t layer, const float alpha, const bool light, const bool keep = true, const bool unlit = false) {
         std::vector<uint32_t> color(64, behind);
         std::vector<float> depth(64, INFINITY);
         layers.begin({0, 0, 7, 7}, 1);
@@ -432,7 +450,7 @@ void test_mixing_brightness() {
         frame_t frame{};
         frame.target = {color.data(), depth.data(), 8, 64};
         frame.samples = 1;
-        mix_layers(frame, {light, keep}, &layers);
+        mix_layers(frame, {light, keep, unlit}, &layers);
         CHECK(color[0] == color[3] && std::count(color.begin(), color.end(), behind) >= 60, "mixing: pixels next to the layers have changed");
         return color[0];
     };
@@ -448,17 +466,23 @@ void test_mixing_brightness() {
     // that bright, and has to get as dark behind glass as the average of all samples behind that glass
     for (const double share : {0.25, 0.5, 0.75}) {
         for (const float alpha : {0.1f, 0.5f, 0.9f}) {
-            for (const light_t &glass : {light_t{0.0, 0.0, 0.0}, light_t{0.1, 0.4, 0.7}}) {
-                const light_t lamp = {8.0, 6.0, 4.0}, dark = {0.0, 0.0, 0.0};
-                const auto average = [&](const light_t &a, const light_t &b) {
-                    const uint32_t x = pixel_of(a), y = pixel_of(b);
-                    const auto both = [&](const int shift) { return channel_of(x, shift) * share + channel_of(y, shift) * (1.0 - share); };
-                    return (packed(both(16), both(8), both(0)) & 0x00FFFFFFu) | brightness_byte(peak_light(a) * share + peak_light(b) * (1.0 - share)) << 24;
-                };
-                const uint32_t got = mix_one(average(lamp, dark), pixel_of(glass), alpha, true), expected = average(mix_light(lamp, glass, alpha), mix_light(dark, glass, alpha));
+            const light_t lamp = {8.0, 6.0, 4.0}, dark = {0.0, 0.0, 0.0};
+            const auto average = [&](const light_t &a, const light_t &b, const light_t &more) {
+                const uint32_t x = pixel_of(a, more), y = pixel_of(b, more);
+                const auto both = [&](const int shift) { return channel_of(x, shift) * share + channel_of(y, shift) * (1.0 - share); };
+                return (packed(both(16), both(8), both(0)) & 0x00FFFFFFu) | brightness_byte(peak_light(a) * share + peak_light(b) * (1.0 - share)) << 24;
+            };
+            const auto check = [&](const char *what, const uint32_t got, const uint32_t expected) {
                 CHECK(steps_apart(got, expected) <= 2 && std::abs(static_cast<int>(got >> 24) - static_cast<int>(expected >> 24)) <= 2,
-                      "%g of a lamp behind an alpha of %g: %08x instead of %08x", share, static_cast<double>(alpha), got, expected);
+                      "%g of a lamp behind %s with an alpha of %g: %08x instead of %08x", share, what, static_cast<double>(alpha), got, expected);
+            };
+            for (const light_t &glass : {dark, light_t{0.1, 0.4, 0.7}}) {
+                check("glass", mix_one(average(lamp, dark, dark), pixel_of(glass), alpha, true), average(mix_light(lamp, glass, alpha), mix_light(dark, glass, alpha), dark));
             }
+            // something unlit gives no light but its color, and the same to all samples
+            const uint32_t label = 0x0040C0FFu;
+            check("a label", mix_one(average(lamp, dark, dark), label, alpha, true, true, true),
+                  average(mix_light(lamp, dark, alpha), dark, mix_light(dark, linear_colors(label), alpha)));
         }
     }
 
@@ -524,7 +548,7 @@ struct face_t {
     int material;
 };
 
-enum kind_t : int { COLORS = 1, TEXTURES = 2, NORMAL_MAPS = 4, SHADOWS = 8, LAMPS = 16 };
+enum kind_t : int { COLORS = 1, TEXTURES = 2, NORMAL_MAPS = 4, SHADOWS = 8, LAMPS = 16, UNLIT = 32 };
 
 // the first ones are solid
 enum materials_t : int { PLAIN, CHECKER, BUMPY, METAL, FIRST_BLENDED, GLASS = FIRST_BLENDED, THIN, DENSE, SMOKE, MIST, FADE, LAMP, HAZE, MATERIALS };
@@ -571,6 +595,9 @@ material_library_t make_library(const int kind) {
     if (kind & TEXTURES) {
         library.materials[CHECKER].image = library.materials[BUMPY].image = 0;
         library.materials[SMOKE].image = library.materials[MIST].image = 1;
+    }
+    if (kind & UNLIT) {
+        for (const materials_t m : {PLAIN, DENSE, SMOKE, FADE}) library.materials[m].surface.unlit = true;
     }
     if (kind & NORMAL_MAPS) library.materials[BUMPY].normal_image = library.materials[DENSE].normal_image = library.materials[MIST].normal_image = 2;
     return library;
@@ -686,6 +713,9 @@ const view_t VIEWS[] = {
     {"pbr, textures, inside", TEXTURES | SHADOWS, SHADE_PBR, 0.2f, 0.6f, 0.2f},
     {"pbr, normal maps", TEXTURES | NORMAL_MAPS | COLORS, SHADE_PBR, 3.0f, 1.6f, 0.2f},
     {"pbr, lamps", TEXTURES | LAMPS, SHADE_PBR, 3.0f, 0.6f, 0.2f},
+    {"smooth, unlit", TEXTURES | UNLIT, SHADE_SMOOTH, 3.0f, 0.6f, 0.2f},
+    {"pbr, unlit", TEXTURES | LAMPS | UNLIT, SHADE_PBR, 3.0f, 0.6f, 0.2f},
+    {"pbr, unlit, inside", COLORS | SHADOWS | UNLIT, SHADE_PBR, 0.2f, 0.6f, 0.2f},
 };
 
 /**
@@ -767,10 +797,12 @@ void test_against_reference() {
             float z;
             double alpha;
             uint32_t color;
+            bool unlit;
         };
         std::vector<std::vector<found_t>> pixels(PIXELS);
         for (size_t t = mesh.solid_triangles(); t < mesh.triangle_count(); ++t) {
             mesh_t color_mesh = pick(mesh, {t}), alpha_mesh = pick(gray, {t});
+            const bool unlit = mesh.has_unlit() && mesh.surfaces[mesh.triangle_surfaces[t]].unlit;
             color_mesh.blended_triangles = alpha_mesh.blended_triangles = 0;
             for (mesh_t *m : {&color_mesh, &alpha_mesh}) {
                 for (texture_t &texture : m->textures) texture.alpha_cutoff = 0.0f; // that is for shadows
@@ -779,7 +811,7 @@ void test_against_reference() {
             renderer.render_mesh(alphas.fb, alphas.db, &alpha_mesh, &scene.model, &scene.camera, &ambient, &BACKGROUND);
             for (size_t p = 0; p < PIXELS; ++p) {
                 const float z = single.db->buffer[p];
-                if (z != INFINITY && z <= solid.db->buffer[p]) pixels[p].push_back({z, channel_of(alphas.fb->buffer[p], 0), single.fb->buffer[p]});
+                if (z != INFINITY && z <= solid.db->buffer[p]) pixels[p].push_back({z, channel_of(alphas.fb->buffer[p], 0), single.fb->buffer[p], unlit});
             }
         }
 
@@ -793,9 +825,14 @@ void test_against_reference() {
             mixed_pixels += found.size() > 1;
             std::stable_sort(found.begin(), found.end(), [](const found_t &a, const found_t &b) { return a.z > b.z; });
             const auto start = [light](const uint32_t c) { return light ? light_of(c) : light_t{channel_of(c, 16), channel_of(c, 8), channel_of(c, 0)}; };
-            light_t mixed = start(solid.fb->buffer[p]);
-            for (const found_t &f : found) mixed = mix_light(mixed, start(f.color), f.alpha);
-            const uint32_t expected = light ? pixel_of(mixed) : packed(mixed.r, mixed.g, mixed.b);
+            const light_t none = {0.0, 0.0, 0.0};
+            light_t mixed = start(solid.fb->buffer[p]), colors = none; // the colors of unlit ones don't get mixed with light
+            for (const found_t &f : found) {
+                const bool apart = light && f.unlit;
+                mixed = mix_light(mixed, apart ? none : start(f.color), f.alpha);
+                colors = mix_light(colors, apart ? linear_colors(f.color) : none, f.alpha);
+            }
+            const uint32_t expected = light ? pixel_of(mixed, colors) : packed(mixed.r, mixed.g, mixed.b);
             const int steps = steps_apart(got.fb->buffer[p], expected);
             most = std::max(most, steps);
             sum += steps;
@@ -950,7 +987,9 @@ void test_one_by_one() {
                 renderer.render_mesh(one_by_one.fb, one_by_one.db, &pane, &scene.model, &scene.camera, &scene.settings, nullptr);
             }
             const difference_t d = compare(at_once, one_by_one);
-            CHECK(d.most <= 4 && d.average < 0.6 && d.depths == 0, "blended, %s, msaa %d: up to %d steps between one call and many, %.3f on average, %zu depths", view.name,
+            // the next call takes a color for light that the tone mapping has changed, also that of something unlit
+            const int allowed = view.shade == SHADE_PBR && (view.kind & UNLIT) ? 12 : 4;
+            CHECK(d.most <= allowed && d.average < 0.6 && d.depths == 0, "blended, %s, msaa %d: up to %d steps between one call and many, %.3f on average, %zu depths", view.name,
                   samples, d.most, d.average, d.depths);
         }
     }

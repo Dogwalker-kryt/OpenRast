@@ -229,6 +229,14 @@ private:
 };
 
 /**
+ * @brief the light in which a surface looks exactly like its base color: all of it comes from everywhere. for unlit surfaces
+ */
+inline const light8_t &plain_light() {
+    static const light8_t light(frame_lights_t{{1.0f, 1.0f, 1.0f}, 0, {}, -1});
+    return light;
+}
+
+/**
  * @brief rgb in [0, 1] to packed ARGB, clamps and maps nan to 0 like pack_rgb() (std::clamp would let nan through,
  *        and converting that to an integer is undefined)
  */
@@ -301,7 +309,7 @@ struct phong_shader_t {
     __m256 base_r, base_g, base_b; // used when there are no vertex colors
     const shadow8_t *shadow;       // Shadow only
 
-    phong_shader_t(const frame_lights_t &l, const vec3f_t base, const shadow8_t *s = nullptr)
+    phong_shader_t(const light8_t &l, const vec3f_t base, const shadow8_t *s = nullptr)
         : light(l), base_r(_mm256_set1_ps(base.x)), base_g(_mm256_set1_ps(base.y)), base_b(_mm256_set1_ps(base.z)), shadow(s) {}
 
     __always_inline __m256i shade(const __m256 *var, [[maybe_unused]] const __m256i drawn) const {

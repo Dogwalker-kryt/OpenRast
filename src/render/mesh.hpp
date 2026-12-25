@@ -95,6 +95,12 @@ struct mesh_t {
         }
         return false;
     }
+    bool has_unlit() const {
+        for (const surface_t &s : surfaces) {
+            if (s.unlit) return true;
+        }
+        return false;
+    }
 };
 
 /**

@@ -193,6 +193,8 @@ their own thread to the C locale while they run (`uselocale()`).
      otherwise `surface_map_build()` puts the two together. Each image is decoded once. A material that only has
      `KHR_materials_pbrSpecularGlossiness`, the model of older files, is converted by `metallic_from_specular()`, texel
      by texel when it has textures.
+   - `KHR_materials_unlit` makes a material [unlit](#shading). Then its base color is all it has. The rest is there for
+     programs that don't know the extension, so those images don't even get decoded.
    - `alphaMode` `MASK` makes a cutout. glTF compares the factor's alpha times the texture's with `alphaCutoff`; the
      shaders only look at the texture, so the factor moves into the cutoff the texture gets (`alphaCutoff / alpha`).
      A material whose factor alone is below the cutoff is see-through everywhere, and its primitives are left out.
@@ -482,6 +484,11 @@ pixel loop without virtual calls.
   without the normal map. Seen from behind, the normal, the tangent and the handedness all flip with the facing.
 - **Normals**: the view-space normal as a color, without normal maps. For a mesh with cutouts
   `normals_cutout_policy_t` carries the texture coordinates as well, to cut the same holes.
+- **Unlit surfaces** (`surface_t::unlit`) look like their base color, with every kind of shading but the normals: pictures
+  that have their light already, as those of scans, labels, painted shadows. They run through the same pixel loops as the
+  others, only their light is another one: 1 from everywhere, and no lamps (`plain_light()`). Which one it is gets decided
+  once per triangle, and only in meshes that have such surfaces (`frame_t::unlit`). In flat shading a mesh without textures
+  has one color per triangle, so an unlit one has that too.
 
 `pack_rgb()` clamps the result to [0, 1] and turns NaN into 0 before converting it to bytes, since converting NaN to
 an integer is undefined behavior.
@@ -542,6 +549,11 @@ a bit more than half the time.
 - **Tone mapping**: light has no upper end, a screen has. After the exposure `tone_map()` leaves colors up to about 0.8 as
   they are, so a base color looks like it was chosen, and squeezes everything brighter into what is left, with less and
   less color. It is the PBR neutral tone mapper of the Khronos group.
+- **Unlit surfaces** leave all of that out, also the exposure and the tone mapping: the texture times the color, in linear
+  light as glTF wants it, and straight to the screen. A texel that isn't filtered comes out as the same byte. They are never
+  brighter than the screen, so white ones don't glow, and `-metallic` and `-roughness` don't change them. A mesh that has
+  some is drawn with `pbr_shade_some_unlit()`, which asks each time and calls `pbr_shade()` for the others. All other meshes
+  go to `pbr_shade()` directly (`pbr_frame_t::shade`).
 
 A white surface in white surroundings has to vanish, whatever its roughness and whether it is a metal or not; the tests check
 that along with a second version of the shader in double precision, written from the formulas.
@@ -676,7 +688,9 @@ bounced light in `src/render/soft_bounces.cpp`:
    can face: a piece of a plane with the average of their colors, the light they give off, and the light of the lamps. The
    triangles are cut exactly at the borders of the cells (`walk_cells()`). The plane ends where the surfaces do, and where
    they only cover a part of it, that share of the rays meets it (`covered_by()`). So a tube that is thinner than a cell
-   gives as much light as a thin tube, not as much as the cells it runs through.
+   gives as much light as a thin tube, not as much as the cells it runs through. Unlit surfaces count as dull ones in their
+   base color: they give back what light they get, or everything next to them would be too dark. But they give off none,
+   though they are as bright in a dark room as in the sun, or a white label would light up the room.
 4. **Hits** (`soft_find_hits()`): 64 rays from every place, from cell to cell until they meet a side. Each is followed once,
    the bounces only need to know where it ended. The places of a cube of 3 × 3 × 3 have different rays. A point of the grid
    that sees the back of a surface mostly lies in something, so backs count a tenth of what fronts do. For a place that is
@@ -807,6 +821,9 @@ the end. The other shading modes mix the colors of the screen, as they do everyt
   end, as much of it as gets through. So a layer that can hardly be seen hardly changes a pixel, whatever color it has.
 - A pixel that has nothing see-through in front of it is never touched, and where the nearest layer turns out to be solid
   its color comes out exactly as it went in.
+- An unlit layer has a color but no light: white that hides 99 % of what is behind it has to be nearly white, and the tone
+  mapping would leave 240 of 255. Its alpha byte is 0, which no other layer of the mesh has then, and what can be seen of it
+  is added after the tone mapping, like what is left over of the pixels behind.
 
 **With MSAA** each sample has its own layers, since at an edge some of them are covered and others aren't. Away from the
 edges they are all alike, and then the pixel is mixed once for all 4.

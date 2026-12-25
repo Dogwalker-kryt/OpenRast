@@ -72,9 +72,9 @@ library and builds the example against it, and checks that OpenRast draws the sa
 `test_blended.cpp`
 
 - The layers of random pixels are compared with lists kept on the side, also when there are more than fit, and what they
-  are mixed to with the formula in double precision: as light and as colors, with and without MSAA, with pixels behind them
-  that say how bright they are. So are the average colors at the edge of a lamp, colors no light has, and lamps that can hardly
-  be seen. What is behind something solid doesn't change a single bit.
+  are mixed to with the formula in double precision: as light, as colors and both in one pixel, with and without MSAA, with
+  pixels behind them that say how bright they are. So are the average colors at the edge of a lamp, colors no light has, and
+  lamps that can hardly be seen. What is behind something solid doesn't change a single bit.
 - Random triangles that cut through each other, with every shading, textures, normal maps, shadows, glow and MSAA, look like a
   picture put together one by one: each triangle alone, drawn solid once for its color and once more for its alpha.
 - That picture is the same to the bit with any number of threads, in one call or in several. It is the same in any order of
@@ -83,6 +83,18 @@ library and builds the example against it, and checks that OpenRast draws the sa
 - Up to 300 panes behind each other look like the formula says, in light and in colors.
 - Things that hide less than half of what is behind them don't change a shadow map or soft shadows, others cast the shadow
   a solid thing does.
+
+## Unlit surfaces
+
+`test_unlit.cpp`
+
+- An image with every value in every channel fills the picture, with every shading, in bright light and with shadows on it:
+  every pixel is its texel, to the bit.
+- Random triangles with factors, vertex colors, textures, holes and layers are compared with rays followed one by one in
+  double precision.
+- Neither lamps, shadows, normal maps, the surroundings, the exposure nor the rest of a material change a bit of them, and
+  the lit triangles of the same mesh are the same to the bit as without them. For the light around them they are like dull
+  surfaces that don't glow (`test_soft_shadows.cpp`).
 
 ## Physically based shading
 

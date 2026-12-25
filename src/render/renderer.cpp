@@ -210,6 +210,7 @@ pbr_frame_t make_pbr_frame(const frame_t &frame, const camera_t *camera, const r
     const auto linear = [](const float c) { return _mm256_cvtss_f32(base_color_to_linear(_mm256_set1_ps(c))); };
 
     pbr_frame_t out{};
+    out.shade = frame.unlit ? pbr_shade_some_unlit : pbr_shade;
     pixels_to_camera(frame.fb, to_view, projection, out.view);
     out.environment = &environment_of(settings);
     out.reflectance = &reflectance_table();
@@ -233,7 +234,7 @@ void make_pbr_surfaces(const mesh_t &mesh, std::vector<pbr_surface_t> *out) {
     const auto texture = [&mesh](const int index) { return index >= 0 && static_cast<size_t>(index) < mesh.textures.size() ? &mesh.textures[index] : nullptr; };
     const auto share = [](const float v) { return v > 0.0f ? std::min(v, 1.0f) : 0.0f; }; // nan is 0
     const auto add = [&](const surface_t &s) {
-        out->push_back({share(s.metallic), share(s.roughness), s.emissive, texture(s.surface_map), texture(s.emissive_map)});
+        out->push_back({share(s.metallic), share(s.roughness), s.emissive, texture(s.surface_map), texture(s.emissive_map), s.unlit});
     };
     out->clear();
     for (const surface_t &s : mesh.surfaces) add(s);
@@ -295,19 +296,8 @@ void fill_background(const background_frame_t &frame, const openrast::simd::samp
 void draw_solid(const frame_t &frame, const render_settings_t &settings, const tile_grid_t &grid, const bool tiled, const color_t *clear_color,
                 msaa_buffers_t *samples, const light8_t &light8, render_state_t *state) {
     const auto draw = [&](const auto &policy) { state->draw(frame, policy, grid, tiled, clear_color, samples); };
-    // the same policy with and without shadows, make(std::true_type) gives the one with
-    const auto draw_lit = [&](const auto make) {
-        if (frame.shadows) {
-            draw(make(std::true_type{}));
-        } else {
-            draw(make(std::false_type{}));
-        }
-    };
-
     const mesh_t &mesh = *frame.mesh;
-    const frame_lights_t &lights = frame.lights;
     const vec3f_t uniform_rgb = mesh.uniform_rgb;
-    const shadow8_t *shadow = &frame.shadow;
 
     if (mesh.textured() && (settings.shade == SHADE_FLAT || settings.shade == SHADE_SMOOTH)) {
         // textures come out of the sampler from 0 to 255, the base color takes the / 255
@@ -325,14 +315,18 @@ void draw_solid(const frame_t &frame, const render_settings_t &settings, const t
 
     switch (settings.shade) {
         case SHADE_FLAT:
-            draw_lit([](auto s) { return flat_policy_t<decltype(s)::value>{}; });
+            if (frame.shadows) {
+                draw(flat_policy_t<true>{});
+            } else {
+                draw(flat_policy_t<false>{});
+            }
             break;
 
         case SHADE_SMOOTH:
             if (mesh.uniform_color) {
-                draw_lit([&](auto s) { return smooth_policy_t<false, decltype(s)::value>{{lights, uniform_rgb, shadow}}; });
+                frame.shadows ? with_smooth_policy<false, true>(frame, light8, draw) : with_smooth_policy<false, false>(frame, light8, draw);
             } else {
-                draw_lit([&](auto s) { return smooth_policy_t<true, decltype(s)::value>{{lights, uniform_rgb, shadow}}; });
+                frame.shadows ? with_smooth_policy<true, true>(frame, light8, draw) : with_smooth_policy<true, false>(frame, light8, draw);
             }
             break;
 
@@ -518,6 +512,7 @@ void renderer_t::render_mesh(openrast::FB2 *fb, openrast::DB *db, const mesh_t *
     frame.mirrored = is_mirrored(*model_matrix);
     frame.mesh = mesh;
     frame.cutouts = mesh->has_cutouts();
+    frame.unlit = mesh->has_unlit() ? &plain_light() : nullptr;
     frame.indexes = mesh->indexes.data();
     frame.first = 0;
     frame.last = solid;
@@ -563,6 +558,7 @@ void renderer_t::render_mesh(openrast::FB2 *fb, openrast::DB *db, const mesh_t *
         if (solid > 0) draw_pbr({state_.get(), &frame, &grid, tiled, clear_color, samples, &pbr_frame});
         // the layers get mixed as light, and that is only known when they keep how bright they are
         pbr_frame.glow = _mm256_set1_epi32(-1);
+        pbr_frame.layers = true;
         if (blended > 0) draw_see_through(nullptr, &pbr_frame);
         return;
     }

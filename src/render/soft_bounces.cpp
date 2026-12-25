@@ -139,6 +139,8 @@ struct look_t {
         const size_t number = mesh.triangle_surfaces.empty() ? 0 : mesh.triangle_surfaces[triangle];
         if (number >= mesh.surfaces.size()) return;
         const surface_t &surface = mesh.surfaces[number];
+        // an unlit one gives back light like all others, but gives off none: it is no lamp, however bright it looks
+        if (surface.unlit) return;
         emissive = surface.emissive;
         if (surface.emissive_map >= 0 && !mesh.uvs.empty()) {
             emissive_map = &mesh.textures[static_cast<size_t>(surface.emissive_map)];

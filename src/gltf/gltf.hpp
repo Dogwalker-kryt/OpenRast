@@ -21,8 +21,9 @@ namespace openrast {
  * @note what is used: triangles, triangle strips and fans; positions, normals, texture coordinates and vertex
  *       colors; all the factors and textures of the materials: base color, metallic and roughness, normal, occlusion and
  *       emissive, with KHR_texture_transform and KHR_materials_emissive_strength. materials that only have
- *       KHR_materials_pbrSpecularGlossiness are converted; images as PNG or JPEG, inside the file or next to it; the
- *       instances of EXT_mesh_gpu_instancing. primitives without normals get flat ones, as the glTF specification says.
+ *       KHR_materials_pbrSpecularGlossiness are converted, and those with KHR_materials_unlit only have a base color; images
+ *       as PNG or JPEG, inside the file or next to it; the instances of EXT_mesh_gpu_instancing. primitives without normals
+ *       get flat ones, as the glTF specification says.
  *       animations, skins and morph targets are left out: a model shows as it is without them
  * @note several images are decoded side by side, on threads that end before this returns
  * @param model gets zeroed and filled, must be freed with obj_free() even on failure

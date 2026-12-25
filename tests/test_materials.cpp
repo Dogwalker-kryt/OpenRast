@@ -552,6 +552,20 @@ void test_mesh_surfaces() {
     CHECK(mesh.surfaces.size() == 1 && mesh.triangle_surfaces.empty() && mesh.surfaces[0].roughness == 0.75f && !mesh.textured(), "mesh surfaces: %zu instead of one",
           mesh.surfaces.size());
 
+    // one that only differs in being unlit is another one. the bytes between and behind the numbers of a surface don't matter
+    for (size_t i = 0; i < 4; ++i) {
+        surface_t &s = library.materials[i].surface;
+        std::memset(static_cast<void *>(&s), static_cast<int>(0x11 * (i + 1)), sizeof(s));
+        s.metallic = 0.0f;
+        s.roughness = 0.75f;
+        s.emissive = {0.0f, 0.0f, 0.0f};
+        s.surface_map = s.emissive_map = -1;
+        s.unlit = i == 1;
+    }
+    CHECK(mesh_build(&model, &library, MESH_DEFAULT_CREASE_ANGLE, &mesh) && mesh.has_unlit(), "mesh surfaces: out of memory, or nothing is unlit");
+    CHECK(mesh.surfaces.size() == 2 && mesh.triangle_surfaces == (std::vector<uint32_t>{0, 0, 1, 0, 0, 0}) && !mesh.surfaces[0].unlit && mesh.surfaces[1].unlit, "mesh surfaces: %zu, only b is unlit",
+          mesh.surfaces.size());
+
     // no materials, no triangles: still a surface to change
     CHECK(mesh_build(&model, nullptr, MESH_DEFAULT_CREASE_ANGLE, &mesh) && mesh.surfaces.size() == 1 && mesh.surfaces[0].roughness == 0.5f && mesh.triangle_surfaces.empty(),
           "mesh surfaces: without a library");
