@@ -421,12 +421,12 @@ __m256 shadow_at_edges(const shadow8_t &shadow, const shadow_places_t &places) {
     }
 
     // where nothing is far away the 4 x 4 texels around a place decide. mostly none of them is in the way, or all are
-    if (!_mm256_testz_ps(near, near)) {
-        const auto first = [&all](const __m256 place) { return _mm256_sub_ps(_mm256_floor_ps(_mm256_sub_ps(place, all(0.5f))), all(1.0f)); };
-        const __m256 left = first(places.u), top = first(places.v);
-        const __m256 on_map = _mm256_and_ps(_mm256_cmp_ps(_mm256_min_ps(left, top), _mm256_setzero_ps(), _CMP_GE_OQ),
-                                            _mm256_cmp_ps(_mm256_max_ps(left, top), all(static_cast<float>(shadow.size - 4)), _CMP_LE_OQ));
-        const __m256 looked_up = _mm256_and_ps(near, on_map);
+    const auto first = [&all](const __m256 place) { return _mm256_sub_ps(_mm256_floor_ps(_mm256_sub_ps(place, all(0.5f))), all(1.0f)); };
+    const __m256 left = first(places.u), top = first(places.v);
+    const __m256 on_map = _mm256_and_ps(_mm256_cmp_ps(_mm256_min_ps(left, top), _mm256_setzero_ps(), _CMP_GE_OQ),
+                                        _mm256_cmp_ps(_mm256_max_ps(left, top), all(static_cast<float>(shadow.size - 4)), _CMP_LE_OQ));
+    const __m256 looked_up = _mm256_and_ps(near, on_map);
+    if (!_mm256_testz_ps(looked_up, looked_up)) { // so the map has 4 x 4 texels
         const __m256i index = _mm256_add_epi32(_mm256_mullo_epi32(_mm256_cvttps_epi32(top), _mm256_set1_epi32(shadow.size)), _mm256_cvttps_epi32(left));
         openrast::simd::indexes8_t from; // the other lanes look at the first texels of the map
         openrast::simd::store_indexes(_mm256_and_si256(index, _mm256_castps_si256(looked_up)), &from);
