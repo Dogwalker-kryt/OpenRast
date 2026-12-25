@@ -1395,10 +1395,13 @@ void test_soft_shadows() {
         numbers.insert(numbers.end(), soft.ground_bounced.begin(), soft.ground_bounced.end());
         return numbers;
     };
+    // on average. a few of the millions of numbers can be further apart: how the triangles are sorted changes the last bits of a place,
+    // these decide whether something is just in the way, and _mm256_rcp_ps() has other last bits on processors of another make
     const auto apart = [](const std::vector<float> &a, const std::vector<float> &b) {
-        float most = a.size() == b.size() && !a.empty() ? 0.0f : INFINITY;
-        for (size_t i = 0; i < std::min(a.size(), b.size()); ++i) most = std::max(most, std::fabs(a[i] - b[i]));
-        return static_cast<double>(most);
+        if (a.size() != b.size() || a.empty()) return static_cast<double>(INFINITY);
+        double sum = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) sum += std::fabs(static_cast<double>(a[i]) - static_cast<double>(b[i]));
+        return sum / static_cast<double>(a.size());
     };
     material_t solid, pane, holes, all_hole, smoke;
     solid.diffuse = pane.diffuse = holes.diffuse = smoke.diffuse = {0.9f, 0.4f, 0.3f};
@@ -1408,12 +1411,12 @@ void test_soft_shadows() {
     holes.alpha_cutoff = all_hole.alpha_cutoff = 0.5f;
     // even a pane that casts no shadow needs to know how much light it gets itself, so there are more places than without any
     const std::vector<float> with = soft_of(solid), with_holes = soft_of(holes), without = soft_of(all_hole);
-    CHECK(apart(without, with) > 0.1 && apart(with, with_holes) > 0.1 && apart(without, with_holes) > 0.1, "blended: panes don't change the soft shadows");
+    CHECK(apart(without, with) > 0.005 && apart(with, with_holes) > 0.005 && apart(without, with_holes) > 0.005, "blended: panes don't change the soft shadows");
     pane.alpha = 0.3f;
-    CHECK(apart(soft_of(pane), without) < 1e-3, "blended: thin panes change the soft shadows by %g", apart(soft_of(pane), without));
+    CHECK(apart(soft_of(pane), without) < 5e-5, "blended: thin panes change the soft shadows by %g", apart(soft_of(pane), without));
     pane.alpha = 0.7f;
-    CHECK(apart(soft_of(pane), with) < 1e-3, "blended: the soft shadows of thick panes are %g off", apart(soft_of(pane), with));
-    CHECK(apart(soft_of(smoke), with_holes) < 1e-3, "blended: the soft shadows of smoke are %g off", apart(soft_of(smoke), with_holes));
+    CHECK(apart(soft_of(pane), with) < 5e-5, "blended: the soft shadows of thick panes are %g off", apart(soft_of(pane), with));
+    CHECK(apart(soft_of(smoke), with_holes) < 5e-5, "blended: the soft shadows of smoke are %g off", apart(soft_of(smoke), with_holes));
 }
 
 } // namespace
