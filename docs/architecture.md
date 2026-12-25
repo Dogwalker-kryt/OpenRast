@@ -67,12 +67,13 @@ flowchart TD
 | `src/cpu_check.cpp` | Stops the program with a message on a CPU without AVX2 or FMA, before anything else of it runs. It is compiled for any x86-64 CPU |
 | `src/application.hpp` | Application state, `load_model()`, `rasterize_frame()`, `run_benchmark()` |
 | `src/obj_parser/` | Wavefront OBJ parser, written in C |
-| `src/gltf/` | glTF 2.0 loader: `.gltf` and `.glb`, their buffers, the node tree and materials, into what the OBJ path gives; and its JSON parser |
+| `src/gltf/` | glTF 2.0 loader: `.gltf` and `.glb`, their buffers, the node tree and materials, into what the OBJ path gives; skins, morph targets and animations (`gltf_animation.*`); and its JSON parser |
 | `src/render/material.*` | MTL parsing, finding texture files on disk, loading them |
 | `src/render/image_jobs.hpp` | Decodes and converts the images of a model side by side, for both loaders |
 | `src/image/` | Image decoders written from scratch: PNG with its own inflate, JPEG, TGA, PNM, Radiance `.hdr`; and the PNG encoder with its own deflate |
 | `src/render/texture.*`, `texture_sample.hpp` | Mipmapped textures and the AVX2 samplers |
 | `src/render/mesh.*` | Turns the parsed model into a render mesh; `mesh_load()` picks the loader by extension |
+| `src/render/animation.*`, `animation_detail.hpp` | Models that move: poses from clips, and the mesh in a pose |
 | `src/render/camera.hpp` | Orbit camera, view and projection matrices, fitting the model into view |
 | `src/render/renderer.*` | `renderer_t`: sets up a frame and picks the policy of the shade mode |
 | `src/render/renderer_detail.hpp` | The frame: vertex stage, clipping, binning, tiles, threads, the policies |
@@ -200,6 +201,8 @@ their own thread to the C locale while they run (`uselocale()`).
      A material whose factor alone is below the cutoff is see-through everywhere, and its primitives are left out.
    - `alphaMode` `BLEND` makes it [see-through](#glass-and-smoke): how much of what is behind it a place hides is the alpha of
      the factor times that of the texture and that of the vertex color. With a factor of 0 the primitives are left out.
+   - Skins, morph targets and animations make the model [move](#models-that-move). A program that doesn't ask for them gets the
+     model in the pose the file has it in.
    - The file can't make the loader take more than it may: more than `GLTF_MAX_TRIANGLES` triangles (2^25), three
      times as many vertices, or as many placements of primitives that add none, fail with a reason, since nodes and
      instances can place one mesh again and again.
@@ -267,6 +270,64 @@ their own thread to the C locale while they run (`uselocale()`).
 
 For programs that use the library, `mesh_load()` does steps 1 to 3 in one call, for either format by the file's
 extension; `mesh_load_obj()` reads OBJ whatever the name.
+
+## Models that move
+
+A glTF file can say how its model moves. Clips turn, move and scale the nodes of its tree, and everything below them goes along.
+The vertices of a **skin** follow several nodes, its bones, each vertex some of them and more or less. **Morph targets** say
+where vertices go when something bends the shape, and by how much of each target is a number that clips change too.
+
+The renderer knows nothing about all this. A mesh is always in one pose, and `renderer_t::pose_mesh()` puts it into another one:
+
+```mermaid
+flowchart LR
+    file["glTF file"] -- "mesh_load()" --> mesh["mesh_t"] & animation["animation_t"]
+    animation -- "animation_rest(),<br>animation_sample()" --> pose["pose_t"]
+    pose -- "pose_mesh()" --> mesh
+    mesh -- "render_mesh()" --> picture["frame"]
+```
+
+**Loading.** With an `animation_t` to fill, `mesh_load()` leaves every vertex where the file has it instead of moving it into the
+scene. `mesh_build()` does its work there: which triangles belong together, which way they face, normals and tangents don't depend
+on the pose. Then `animation_bind()` keeps the unbent positions, normals and tangents, and ties them to what moves them. Every
+primitive a node places is a **part** (`animation_part_t`) with a node, a skin or morph targets. A part has one material, so its
+vertices and its triangles stay next to each other in the mesh, also when see-through ones go to the end.
+- The nodes are sorted so that parents come before their children. One pass from the first to the last finds where all of them are.
+- A vertex keeps its 8 strongest bones (files can name 16), in as few numbers as the part needs: 1, 2, 3, 4 or 8 for each vertex.
+  Their weights add up to 1.
+- Of a morph target only the vertices that it moves are stored, sorted by their number. A face with 50 expressions costs little
+  that way, each of them only moves a few places.
+- Something wrong with a skin, a target or a clip only costs the movement. A warning says what is left out, and the model still
+  shows.
+- When nothing in the file can move, `animation_t` stays empty and the vertices go where they belong, as without asking for it.
+
+**A pose** (`pose_t`) has the translation, rotation and scale of every node and the weights of the morph targets.
+`animation_sample()` looks up where a clip has them at some moment. Between two keys values change at once (`STEP`), in a straight
+line (`LINEAR`; rotations at an even speed the shorter way around) or along a curve (`CUBICSPLINE`). Several clips can play at
+once when they move different things, `animation_together()` says which do. `pose_mix()` gives a pose between two others, from
+walking to running for example, and a program can also turn a head or open a door itself.
+
+**The mesh in a pose** (`posing_t`). First the matrices, in double from the top of the tree down, then the vertices and after them
+the triangles, 1024 at a time on all threads:
+- What only moves with a node gets one matrix. What has bones gets the average of their matrices, by how much the vertex follows
+  each of them, computed two columns at a time. Before that the morph targets with a weight other than 0 move its vertices.
+- Normals turn with the cofactors of the matrix, here simply the cross products of its columns. They stay at right angles to the
+  surface that way, also where bones squeeze or stretch it, and there is no matrix to invert.
+- Tangents move like directions in the surface and are made perpendicular to their normal again.
+- Face normals of what bends come from the corners where they are now. When the file has no normals the surface is flat, and
+  they are also the normals of its vertices. For that every triangle of such a part has three vertices of its own.
+- A node or bones that mirror turn a part inside out. Its triangles are wound the other way round then, so that their front is
+  still their outside. For a skin the majority of its bones decides.
+- What only moves stays as closed as it was, and its back faces can be [left out](#facing-and-culling). What bends can turn inside
+  out here and there, so its back faces count as visible, unless the material is one-sided.
+
+The same pose gives the same bits with any number of threads, and the pose at rest gives back exactly the mesh that was loaded.
+It takes 0.25 ms on one thread and 0.1 ms on four for the 34,000 vertices of a robot with 18 bones (BrainStem of the glTF
+sample models).
+
+**In the program** a model plays its animation in the window, and `-time` picks a moment of it for a picture. The camera and the
+floor fit to all of the movement: `fit_model()` looks at up to 64 moments. The shadow map is drawn again for every pose. Soft
+shadows take longer than a frame, so there are none while the model moves, and they come back when it stands still.
 
 ## A frame
 

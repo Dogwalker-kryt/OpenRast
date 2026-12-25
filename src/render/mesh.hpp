@@ -15,6 +15,8 @@
 
 namespace openrast {
 
+struct animation_t;
+
 /**
  * @brief what is known about the sides of a triangle, the bits of mesh_t::triangle_sides
  */
@@ -109,9 +111,11 @@ struct mesh_t {
  * @param library materials of the model from materials_load(), can be null. textures of all kinds come from its images
  * @param crease_angle radians, corners without a vn from the file average the normals of the faces around them
  *        that are within this angle of their own face, so a cube keeps hard edges and a sphere gets smooth
+ * @param animation what gltf_load() found out about how model moves, null or empty when it stands still. the mesh is in the pose at
+ *        rest then, renderer_t::pose_mesh() puts it into others
  * @return false when out of memory
  */
-bool mesh_build(const obj_model *model, const material_library_t *library, float crease_angle, mesh_t *mesh);
+bool mesh_build(const obj_model *model, const material_library_t *library, float crease_angle, mesh_t *mesh, animation_t *animation = nullptr);
 
 /**
  * @brief the crease angle of mesh_load_obj(), 60 degrees: a cube keeps its hard edges, a sphere gets smooth
@@ -139,7 +143,9 @@ bool is_gltf_path(const char *path);
  *        in gltf/gltf.hpp), wavefront obj for the others
  * @param warnings when not null, gets what could be worked around or was left out
  * @param error when not null, gets why it failed
+ * @param animation when not null, gets what moves in the model, see animation.hpp. empty when nothing does
  */
-bool mesh_load(const char *path, mesh_t *mesh, std::vector<std::string> *warnings = nullptr, std::string *error = nullptr);
+bool mesh_load(const char *path, mesh_t *mesh, std::vector<std::string> *warnings = nullptr, std::string *error = nullptr,
+               animation_t *animation = nullptr);
 
 } // namespace openrast

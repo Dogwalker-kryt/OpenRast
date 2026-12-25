@@ -6,6 +6,7 @@
 
 #include "mesh.hpp"
 #include "../gltf/gltf.hpp"
+#include "animation_detail.hpp"
 #include "image_jobs.hpp"
 #include <strings.h>
 #include <algorithm>
@@ -474,7 +475,7 @@ see_through_t find_see_through(const obj_model *model, const material_library_t 
 
 } // namespace
 
-bool mesh_build(const obj_model *model, const material_library_t *library, const float crease_angle, mesh_t *mesh) try {
+bool mesh_build(const obj_model *model, const material_library_t *library, const float crease_angle, mesh_t *mesh, animation_t *animation) try {
     *mesh = mesh_t{};
     const size_t position_count = model->vertex_count;
 
@@ -697,6 +698,7 @@ bool mesh_build(const obj_model *model, const material_library_t *library, const
     // merge corners with the same position, normal, uv, material and handedness, every position keeps a chain of its render vertices
     std::vector<uint32_t> chain_head(position_count, NONE);
     std::vector<uint32_t> chain_next;
+    std::vector<uint32_t> sources; // the positions of the model they have, only for animations
     std::vector<uint32_t> vertex_materials;
     std::vector<float> vertex_handedness;
 
@@ -726,6 +728,7 @@ bool mesh_build(const obj_model *model, const material_library_t *library, const
             found = static_cast<uint32_t>(mesh->positions.size());
             const vec3f_t diffuse = m ? m->diffuse : vec3f_t{1.0f, 1.0f, 1.0f};
             mesh->positions.push_back(model_position(model, c.v));
+            if (animation && !animation->empty()) sources.push_back(c.v);
             mesh->normals.push_back(n);
             mesh->colors.push_back(multiply(color_to_rgb(model->vertices[c.v].color), diffuse));
             if (textured) mesh->uvs.push_back(uv);
@@ -917,10 +920,12 @@ bool mesh_build(const obj_model *model, const material_library_t *library, const
         }
     }
 
+    if (animation && !animation->empty()) animation_bind(animation, mesh, sources);
     return true;
 
 } catch (const std::bad_alloc &) {
     *mesh = mesh_t{};
+    if (animation) *animation = animation_t{};
     return false;
 }
 
@@ -953,7 +958,8 @@ bool is_gltf_path(const char *path) {
     return ends_with(".gltf") || ends_with(".glb");
 }
 
-bool mesh_load(const char *path, mesh_t *mesh, std::vector<std::string> *warnings, std::string *error) {
+bool mesh_load(const char *path, mesh_t *mesh, std::vector<std::string> *warnings, std::string *error, animation_t *animation) {
+    if (animation) *animation = animation_t{};
     if (!is_gltf_path(path)) return mesh_load_obj(path, mesh, warnings, error);
 
     std::string unused_error;
@@ -962,11 +968,11 @@ bool mesh_load(const char *path, mesh_t *mesh, std::vector<std::string> *warning
 
     obj_model model{};
     material_library_t library;
-    if (!gltf_load(path, &model, &library, warnings ? warnings : &unused_warnings, &reason)) {
+    if (!gltf_load(path, &model, &library, warnings ? warnings : &unused_warnings, &reason, animation)) {
         obj_free(&model);
         return false;
     }
-    const bool built = mesh_build(&model, &library, MESH_DEFAULT_CREASE_ANGLE, mesh);
+    const bool built = mesh_build(&model, &library, MESH_DEFAULT_CREASE_ANGLE, mesh, animation);
     obj_free(&model);
     if (!built) reason = "out of memory while loading the model";
     return built;

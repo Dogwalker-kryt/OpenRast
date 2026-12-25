@@ -103,6 +103,7 @@ void run_shadow_filter_tests();
 void run_normal_map_tests();
 void run_obj_tests();
 void run_gltf_tests();
+void run_animation_tests();
 void run_environment_tests();
 void run_pbr_tests();
 void run_background_tests();

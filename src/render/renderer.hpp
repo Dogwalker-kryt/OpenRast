@@ -18,6 +18,9 @@
 
 namespace openrast {
 
+struct animation_t;
+struct pose_t;
+
 enum shade_mode_t : uint8_t {
     SHADE_FLAT,    // one color per triangle
     SHADE_SMOOTH,  // per pixel lighting with interpolated normals
@@ -186,6 +189,14 @@ public:
      *       shadows goes in with one call, then render_mesh() with render_settings_t::shadows set to map
      */
     void render_shadow_map(shadow_map_t *map, const mesh_t *mesh, const mat4f_t *model_matrix);
+
+    /**
+     * @brief puts a mesh that can move into a pose, before it gets drawn
+     * @param mesh the one that was built with animation. its positions, normals, tangents and face normals change, and the order of the
+     *        corners of what gets mirrored. shadow maps and soft shadows have to be made again
+     * @note the result is bit for bit the same for any number of threads
+     */
+    void pose_mesh(const animation_t &animation, const pose_t &pose, mesh_t *mesh);
 
     /**
      * @brief goes on with the soft shadows of some meshes

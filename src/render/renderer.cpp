@@ -3,6 +3,7 @@
  * @brief renderer_t: setting up a frame and picking the shade mode policy, the rest is in renderer_detail.hpp
  */
 
+#include "animation_detail.hpp"
 #include "renderer_detail.hpp"
 #include "soft_shadows_detail.hpp"
 
@@ -386,6 +387,12 @@ void renderer_t::render_shadow_map(shadow_map_t *map, const mesh_t *mesh, const 
     } else {
         state_->draw(frame, depth_policy_t{}, grid, threaded, threaded ? clear : nullptr, nullptr);
     }
+}
+
+void renderer_t::pose_mesh(const animation_t &animation, const pose_t &pose, mesh_t *mesh) {
+    const posing_t posing(animation, pose, mesh);
+    state_->pool.parallel_for(posing.vertex_chunks(), [&](const size_t chunk, unsigned) { posing.vertices(chunk); });
+    state_->pool.parallel_for(posing.triangle_chunks(), [&](const size_t chunk, unsigned) { posing.triangles(chunk); });
 }
 
 bool renderer_t::render_soft_shadows(soft_shadows_t *soft, const uint32_t most) {

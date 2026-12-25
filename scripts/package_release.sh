@@ -34,6 +34,7 @@ mkdir -p "$STAGE/models"
 for model in torus cube knot_100k textured_torus checker_plane bumpy_torus lattice_torus material_spheres room neon_knot glass_balls; do
     python3 scripts/gen_test_models.py "$STAGE/models/$model.obj" >/dev/null
 done
+python3 scripts/gen_test_models.py "$STAGE/models/jellyfish.glb" >/dev/null
 
 # the tests and a render with the program that goes into the zip
 "$BUILD/openrast_tests" >/dev/null
@@ -45,6 +46,7 @@ done
     -png "$BUILD/check.png" >/dev/null
 "$BUILD/openrast" "$STAGE/models/neon_knot.obj" -w 320 -h 240 -sun -9 -shadows -floor -png "$BUILD/check.png" >/dev/null
 "$BUILD/openrast" "$STAGE/models/glass_balls.obj" -w 320 -h 240 -sun -6 -shadows -floor -png "$BUILD/check.png" >/dev/null
+"$BUILD/openrast" "$STAGE/models/jellyfish.glb" -w 320 -h 240 -env "$STAGE/models/deep_sea.hdr" -time 1.3 -png "$BUILD/check.png" >/dev/null
 
 cp "$BUILD/openrast" "$STAGE/"
 strip "$STAGE/openrast"
@@ -65,6 +67,7 @@ Needs
     if GTK 4 is missing: sudo apt install libgtk-4-1   /   sudo dnf install gtk4   /   sudo pacman -S gtk4
 
 Try it
+  ./openrast models/jellyfish.glb -env models/deep_sea.hdr -msaa 4 -zoom 0.5       jellyfish that swim
   ./openrast models/neon_knot.obj -sun -9 -envturn 180 -shadows -floor -msaa 4     a knot that glows after sunset
   ./openrast models/glass_balls.obj -sun -6 -envturn 180 -shadows -floor -msaa 4   glass with lamps in it
   ./openrast models/lattice_torus.obj -env sky -shadows -floor -msaa 4             up and down move the sun
@@ -91,6 +94,9 @@ With 4, physically based shading, also
   left right    turn it                     up down  the sun of the sky
   + -           exposure                    o        soft shadows
   i             light that bounces off other surfaces
+With a glTF model that moves
+  k             stop it or go on            , .      a step back or forward
+  x             the next animation
 
 Your own .obj, .gltf and .glb models work too, with their materials and PNG, JPEG, TGA or PNM textures, and your own
 surroundings: -env photo.hdr -shadows -floor puts the model into a panorama (https://polyhaven.com/hdris has free ones).

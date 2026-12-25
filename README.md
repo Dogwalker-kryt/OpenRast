@@ -7,9 +7,9 @@
 [![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C.svg)](#build-requirements)
 
 <p align="center">
-  <img src="docs/media/neon.webp" width="720" alt="A knot made of a glowing tube in all colors stands on a dark plain some time after sunset. It lights the ground around it and four white spheres in the colors that are close to them, while the camera swings from side to side">
+  <img src="docs/media/sea.webp" width="800" alt="Four jellyfish swim in the deep sea. Their bells of clear glass open and close, blue canals and orange rings glow inside them, and long tentacles with glowing dots follow every stroke in slow waves">
   <br>
-  <sub>The knot is the only lamp here, next to what is left of a sunset: its light goes from surface to surface and shines onto the picture around it. Drawn by OpenRast at 79 frames per second, 1440 × 720 on 4 cores of a cloud VM.</sub>
+  <sub>A glTF file with 720 bones that move 167,000 triangles of glass and light. Drawn by OpenRast at 96 frames per second, 1200 × 600 with smooth edges on 4 cores of a cloud VM.</sub>
 </p>
 
 OpenRast turns 3D models into pictures without a graphics card. It loads Wavefront OBJ and glTF 2.0 files and shows them in a window or writes them into a PNG, with physically based materials, shadows, light that goes from surface to surface and a computed sky. It is a program and a C++ library, and everything in it is written from scratch: the rasterizer, the file formats, the image decoders, the sky. Only the window comes from GTK4.
@@ -17,9 +17,10 @@ OpenRast turns 3D models into pictures without a graphics card. It loads Wavefro
 - **Fast**: 8 pixels at a time with AVX2, on all cores. A model of 409,600 triangles runs at 128 frames per second in Full HD on 4 cores of a cloud VM, and at 40 in 1200 × 600 with physically based materials, a sky, shadows and anti-aliasing. On big models it is several times as fast as [Mesa's llvmpipe](#compared-with-mesa-llvmpipe), the CPU renderer Linux falls back to without a GPU.
 - **Exact**: no gaps between triangles, no pixel drawn twice, and the same picture to the last bit with any number of threads.
 - **Lit like the real world**: metal and plastic, polished or dull, lit from all around by a photo studio, a sky with the sun at any height or a panorama photo, with soft shadows, bounced light and glowing lamps.
+- **Moves**: plays the animations of glTF files, with bones, morph targets and parts that turn.
 - **Reads real files**: OBJ with MTL materials, glTF 2.0 as `.gltf` and `.glb`, and PNG, JPEG, TGA, PNM and `.hdr` images.
 - **Easy to build in**: one header, one static library, with CMake, `find_package` or pkg-config.
-- **Tested**: more than 10,000 checks, three fuzzers, and Clang's and GCC's sanitizers on every push.
+- **Tested**: more than 17,000 checks, three fuzzers, and Clang's and GCC's sanitizers on every push.
 
 > **Status: work in progress.** This is an experimental learning project, not a complete 3D engine or a stable library. Interfaces and features may change.
 
@@ -37,10 +38,10 @@ make            # builds build/openrast
 make models     # writes some test models into models/
 ```
 
-Open the glowing knot from the picture above in a window. Drag to turn it, scroll to get closer, up and down move the sun:
+Open the jellyfish from the picture above in a window. Drag to turn them, scroll to get closer, `k` stops them:
 
 ```sh
-build/openrast models/neon_knot.obj -sun -9 -envturn 180 -shadows -floor -msaa 4
+build/openrast models/jellyfish.glb -env models/deep_sea.hdr -glow 0.35 -msaa 4 -zoom 0.5
 ```
 
 Or write a picture, here of your own model in the evening sun:
@@ -54,6 +55,10 @@ build/openrast your_model.glb -sun 12 -shadows -floor -msaa 4 -w 1920 -h 1080 -p
 ## Gallery
 
 All of these are OpenRast's own pixels, at up to twice the size they are shown at. `make media` renders them again.
+
+**Neon** (`-sun -9 -envturn 180 -shadows -floor`). The knot is the only lamp here, next to what is left of a sunset: its light goes from surface to surface and shines onto the picture around it.
+
+<p align="center"><img src="docs/media/neon.webp" width="720" alt="A knot made of a glowing tube in all colors stands on a dark plain some time after sunset. It lights the ground around it and four white spheres in the colors that are close to them, while the camera swings from side to side"></p>
 
 **Sky** (`-sun 40` to `-sun -4`, with `-shadows -floor -exposure 0.7`). The sky is computed, not painted: how air, haze and ozone scatter the light of the sun on its way through them. The lower the sun, the longer that way and the more blue gets lost on it. The torus is closed, its holes are in the texture (`map_d` in MTL files, `alphaMode` `MASK` in glTF), and the sun shines through them.
 
@@ -128,6 +133,7 @@ All of these are OpenRast's own pixels, at up to twice the size they are shown a
 ### Files
 
 - **glTF 2.0** with a JSON parser of its own: `.gltf` files with their buffers and images next to them or inside as data URIs, and binary `.glb`. The meshes of the scene with the transforms of their nodes (mirroring ones too), triangles, strips and fans, every kind of accessor (interleaved, sparse, normalized, `KHR_mesh_quantization`), `EXT_mesh_gpu_instancing`, vertex colors, materials (base color, metallic and roughness, normal, occlusion and emissive, with their textures) with any set of texture coordinates and `KHR_texture_transform`, `KHR_materials_emissive_strength`, `KHR_materials_pbrSpecularGlossiness`, `KHR_materials_unlit`, cutouts (`alphaMode` `MASK` with its `alphaCutoff`) and see-through materials (`BLEND`). Every index, offset and count in the file is checked before it is used, so a broken file fails with the reason instead of reading past a buffer.
+- **Animations** from glTF files: nodes that turn, move and scale, skins whose vertices follow up to 8 bones each, and morph targets, with keys that jump, go straight or follow a curve. Several clips play at once when they move different things. All threads put the model into its next pose, 0.1 ms for a robot with 34,000 vertices, and normals, tangents, culling and shadows go along. The viewer plays them, and `-time` picks a moment for a picture. In a program a pose is a few numbers per bone, which it can mix or change itself.
 - **Wavefront OBJ** (`v`, `vt`, `vn`, `f` with `v`, `v/vt`, `v//vn`, `v/vt/vn` and negative indices, `mtllib`, `usemtl`), including vertex colors (`v x y z r g b`), and MTL materials with `Kd`, `d` or `Tr`, `map_Kd` and its options `-s`, `-o` and `-clamp`. Paths written on Windows (backslashes, different upper/lower case) are still found.
 - **Images**: PNG (every color type and bit depth, interlaced, own inflate), JPEG (baseline and progressive, any whole-number chroma subsampling, CMYK; pixels identical to libjpeg-turbo; AVX2 inverse DCT and color conversion), TGA (raw and RLE; true color, gray and color mapped), PNM (P2, P3, P5, P6) and Radiance `.hdr` for environments. The images of a model are loaded on all cores.
 - **Output** as PNG or PPM: the PNG encoder has its own deflate, and its files are about as small as zlib's default level makes them.
@@ -144,10 +150,10 @@ All of these are OpenRast's own pixels, at up to twice the size they are shown a
 - What is see-through fades as a whole, with what it mirrors. There is no glass that bends the light or colors it by its thickness (`KHR_materials_transmission`, `illum` 4 to 9 in MTL files). Its shadows are all or nothing: it casts one where it hides at least half of what is behind it.
 - Only one light casts shadows, the first one or the sun.
 - In pbr shading polished surfaces mirror the environment but not each other: where something else is in the way they only take on its color.
-- Soft shadows and bounced light are computed for a grid of at most 64 points along the longest side of the model. Folds smaller than its cells stay bright without an occlusion map, a little light gets around the edges of walls that have no thickness, and both are only up to date again a moment after the light has changed.
+- Soft shadows and bounced light are computed for a grid of at most 64 points along the longest side of the model. Folds smaller than its cells stay bright without an occlusion map, a little light gets around the edges of walls that have no thickness, and both are only up to date again a moment after the light has changed. A model that moves has them again when it stops.
 - Flat and smooth shading only use the color, the texture, an alpha mask for cutouts and the bump or normal map of a material: how metallic or rough it is and whether it glows shows in pbr shading.
 - A panorama is a picture without depth: on its ground (`-floor`) things that stand up close to where it was taken look flattened. Clouds are only in photos, the computed sky is clear.
-- Of glTF files, animations, skins and morph targets are left out (a model shows as it is without them), and so are points and lines and the extensions for clear coat, glass, cloth and other special materials. Draco or meshopt compressed meshes fail with a message saying so. Textures of one material that use different texture coordinates all get those of the first one.
+- Of glTF files, points and lines are left out, and so are the extensions for clear coat, glass, cloth and other special materials. Draco or meshopt compressed meshes fail with a message saying so. Textures of one material that use different texture coordinates all get those of the first one.
 - JPEG images with arithmetic coding, 12-bit samples or the lossless mode are not supported.
 - One model at a time, in the viewer with an optional floor or ground.
 - The build needs Linux and a CPU with AVX2 and FMA, the window needs GTK4.
@@ -187,7 +193,7 @@ Useful `make` targets:
 | `make gtk` | Open the real-time preview of `MODEL` with the depth buffer. |
 | `make bench` | Run the headless benchmark on `MODEL`. |
 | `make test` | Build and run the unit tests (`build/openrast_tests`), every group in a process of its own. `ARGS="raster texture"` runs only those groups. |
-| `make models` | Generate the test models (torus, cube, 100k and 400k triangle knots, a textured torus, a checkerboard plane, a torus with normal maps, one full of holes, spheres of gold, copper and plastic, a room with colored walls, a knot that glows, and glass balls with lamps in them) into `models/`. |
+| `make models` | Generate the test models (torus, cube, 100k and 400k triangle knots, a textured torus, a checkerboard plane, a torus with normal maps, one full of holes, spheres of gold, copper and plastic, a room with colored walls, a knot that glows, glass balls with lamps in them, and jellyfish that swim) into `models/`. |
 | `make asan` | Build with AddressSanitizer and UBSan into `build-asan/`; run the tests there with `build-asan/openrast_tests`. |
 | `make fuzz` | Build the libFuzzer targets with Clang into `build-fuzz/` and run one (`FUZZER=image`, `model` or `gltf`, `FUZZ_TIME` seconds). |
 | `make compare` | Render the test models with OpenRast and with Mesa's llvmpipe: check that the images match, then time both (`QUICK=1` for a short run). See [bench/RESULTS.md](bench/RESULTS.md). |
@@ -301,6 +307,9 @@ The model spins until you drag it. The window title shows the shading mode, the 
 | `o` | In pbr shading: toggle soft shadows |
 | `i` | In pbr shading: toggle bounced light |
 | `g` | In pbr shading: toggle the glow around very bright things |
+| `k` | Stop or go on with the animation |
+| `,` `.` | One step of the animation back or forward |
+| `x` | Next animation, when the file has more than one |
 | `r` | Reset the camera |
 | `p` | Save a screenshot, `openrast-<date>-<time>.png` in the working directory |
 | `q`, `Esc` | Quit |
@@ -347,8 +356,10 @@ build/openrast model.obj -w 1920 -h 1080 -threads 1 -bench 100
 | `-lights <preset>` | — | `camera` (one light that moves with the camera, the default), `sun` (one white light high up in the world) or `studio` (a warm key, a cool fill and a rim light). For pbr shading also `none`, which is its default: the sun of the environment always shines, when it has one. Next to other lights the environment is half as bright. |
 | `-shadows` | — | The first light casts shadows. In pbr shading that is the sun of the environment; when it has none and there are no lights either, this turns on `-lights sun`. |
 | `-floor` | — | A floor under the model that catches the shadows. With a background the model stands on its ground instead. |
+| `-animation <what>` | — | The name or the number (from 1) of one of the animations in a glTF file, or `off` for the model without them (default all those that move different things, together). |
+| `-time <seconds>` | — | How far the animation has got, in a picture or when the window opens (default 0). |
 | `-threads <n>` | — | Render threads, 0 = one per CPU core the program may use (default 0): with `taskset` or in a container with a CPU limit that can be fewer than the machine has. |
-| `-bench <frames>` | — | Render the given number of frames headlessly while the camera turns once, then print frame-time statistics. |
+| `-bench <frames>` | — | Render the given number of frames headlessly while the camera turns once, then print frame-time statistics. An animation goes on by 1/60 s per frame. |
 | `-yaw <degrees>` | — | Turn the camera around the model (default 34.4). |
 | `-pitch <degrees>` | — | Look from above (positive) or below (negative), up to 88.8 (default 20.1). |
 | `-zoom <factor>` | — | Multiply the camera distance the model is fitted at; below 1 moves closer (default 1). |
@@ -424,7 +435,7 @@ OpenRast is faster in 33 of the 34 configurations: by 2.2× to 6.2× on the big 
 
 ## Documentation
 
-- **[docs/architecture.md](docs/architecture.md)** follows a model from the `.obj` or glTF file to the finished image: loading, the vertex stage, clipping, exact rasterization, shading, textures, the sky, soft shadows and bounced light, the background and the threads, with the file and function for each step.
+- **[docs/architecture.md](docs/architecture.md)** follows a model from the `.obj` or glTF file to the finished image: loading, animations, the vertex stage, clipping, exact rasterization, shading, textures, the sky, soft shadows and bounced light, the background and the threads, with the file and function for each step.
 - **API reference**: `make docs` generates it from the comments in the code into `build-docs/html/index.html` (needs `doxygen` and `graphviz`). Its start page, [docs/api.md](docs/api.md), says where to begin and shows how to render a model with the classes directly. CI builds it on every push and keeps the HTML as the `api-reference` artifact of the run.
 - **[docs/testing.md](docs/testing.md)**: what the tests and fuzzers check, and what they compare it with.
 - **[bench/RESULTS.md](bench/RESULTS.md)**: OpenRast compared with Mesa's llvmpipe.
@@ -435,7 +446,7 @@ OpenRast is faster in 33 of the 34 configurations: by 2.2× to 6.2× on the big 
 make test
 ```
 
-More than 10,000 checks compare OpenRast with formulas, with simpler second versions of its code in double precision, with rays and paths followed one by one, and with the same picture made in another way: that triangles sharing an edge never leave a gap or draw a pixel twice, that every thread count gives the same picture to the last bit, that white things in white surroundings can't be seen, that a room whose walls all glow is as bright as a formula says, that JPEG images decode to exactly the pixels of libjpeg-turbo, that broken files fail with the right reason. Three fuzzers feed random input to everything that reads files. [docs/testing.md](docs/testing.md) has all of it.
+More than 17,000 checks compare OpenRast with formulas, with simpler second versions of its code in double precision, with rays and paths followed one by one, and with the same picture made in another way: that triangles sharing an edge never leave a gap or draw a pixel twice, that every thread count gives the same picture to the last bit, that white things in white surroundings can't be seen, that a room whose walls all glow is as bright as a formula says, that JPEG images decode to exactly the pixels of libjpeg-turbo, that broken files fail with the right reason. Three fuzzers feed random input to everything that reads files. [docs/testing.md](docs/testing.md) has all of it.
 
 GitHub Actions (`.github/workflows/ci.yml`) runs the tests with GCC and Clang on every push, again under AddressSanitizer and UBSan, and the fuzzers for a minute each. It also installs the library and builds the example against it, builds the API reference, checks that OpenRast draws the same images as Mesa's llvmpipe, and measures whether a change makes it faster or slower.
 
@@ -445,9 +456,9 @@ GitHub Actions (`.github/workflows/ci.yml`) runs the tests with GCC and Clang on
 src/
 ├── openrast.hpp      # The library's one header to include
 ├── rasterizer/       # Triangles into pixels with AVX2, framebuffer and depth buffer, vectors and matrices
-├── render/           # Meshes, materials, textures, lights, shadows, sky, the frame and its threads
+├── render/           # Meshes and their poses, materials, textures, lights, shadows, sky, the frame and its threads
 ├── obj_parser/       # Wavefront OBJ
-├── gltf/             # glTF 2.0 (.gltf, .glb) and its JSON parser
+├── gltf/             # glTF 2.0 (.gltf, .glb) with its animations, and a JSON parser
 ├── image/            # PNG, JPEG, TGA, PNM and .hdr decoders, PNG encoder
 ├── gtkui/            # The GTK4 window
 └── main.cpp          # The program: options, files, window

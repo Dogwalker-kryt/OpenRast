@@ -4,8 +4,8 @@
 # usage: scripts/make_readme_media.sh        (make media also draws the benchmark chart)
 #
 # Needs build/openrast (make), ffmpeg with drawtext and python3 for the test models.
-# Environment: BIN (default build/openrast), OUT (default docs/media), ONLY (some of neon, sky, room, glass, knot, panorama,
-# materials, pbr, shading, filtering, msaa, viewer, separated by spaces, to make only those; default all), PANORAMA (an .hdr
+# Environment: BIN (default build/openrast), OUT (default docs/media), ONLY (some of sea, neon, sky, room, glass, knot,
+# panorama, materials, pbr, shading, filtering, msaa, viewer, separated by spaces, to make only those; default all), PANORAMA (an .hdr
 # file for the panorama picture, which is skipped without it. The README's is san_giuseppe_bridge_2k.hdr from
 # https://polyhaven.com/a/san_giuseppe_bridge, CC0), QUALITY (of the animations, as libwebp counts it, default 80).
 #
@@ -18,7 +18,7 @@ cd "$(dirname "$0")/.."
 
 BIN=${BIN:-build/openrast}
 OUT=${OUT:-docs/media}
-ONLY=${ONLY:-neon sky room glass knot panorama materials pbr shading filtering msaa viewer}
+ONLY=${ONLY:-sea neon sky room glass knot panorama materials pbr shading filtering msaa viewer}
 PANORAMA=${PANORAMA:-}
 QUALITY=${QUALITY:-80}
 WORK=$(mktemp -d)
@@ -37,6 +37,7 @@ wanted() {
 for model in torus knot_100k knot_400k checker_plane bumpy_torus lattice_torus material_spheres room neon_knot glass_balls; do
     [ -f "models/$model.obj" ] || python3 scripts/gen_test_models.py "models/$model.obj"
 done
+[ -f models/jellyfish.glb ] || python3 scripts/gen_test_models.py models/jellyfish.glb
 mkdir -p "$OUT"
 
 FONT=$(fc-match -f '%{file}' 'Inter:semibold' 2>/dev/null || true)
@@ -102,9 +103,21 @@ animation() {
     wrote "$out"
 }
 
+if wanted sea; then
+    # jellyfish swim through the deep sea. after 5 seconds they are where they were
+    echo "rendering the title ..."
+    frames=80
+    for ((i = 0; i < frames; i++)); do
+        frame sea "$i" -model models/jellyfish.glb -time "$(calc "5 * $i / $frames")" -env models/deep_sea.hdr -glow 0.35 \
+            -yaw "$(calc "3 * sin(2 * PI * $i / $frames)")" -pitch "$(calc "-13 + 1.5 * cos(2 * PI * $i / $frames)")" -zoom 0.42 -w 1200 -h 600
+    done
+    # all the tentacles are many bytes. with a little less quality they look the same
+    QUALITY=$((QUALITY - 10)) animation sea.webp 16 sea
+fi
+
 if wanted neon; then
     # some time after sunset. the camera swings to and fro, so that the last light stays behind the knot
-    echo "rendering the title ..."
+    echo "rendering the neon knot ..."
     frames=96
     for ((i = 0; i < frames; i++)); do
         frame neon "$i" -model models/neon_knot.obj -sun -9 -envturn 180 -shadows -floor -yaw "$(calc "34 * sin(2 * PI * $i / $frames)")" \

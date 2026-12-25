@@ -1,18 +1,19 @@
 /**
  * @file
- * @brief gltf_load(): the GLB container, buffers, accessors, the node tree, primitives and materials of glTF 2.0
+ * @brief gltf_load(): the GLB container, the node tree, primitives and materials of glTF 2.0
  * @note every index, offset and count in the file is checked before it is used: a broken or hostile file fails
  *       with a reason instead of reading past the end of a buffer
  */
 
 #include "gltf.hpp"
+#include "gltf_animation.hpp"
+#include "gltf_reader.hpp"
 #include "json.hpp"
 #include "../image/image.hpp"
 #include "../render/image_jobs.hpp"
 #include "../render/normal_map.hpp"
 #include "../render/surface_map.hpp"
 #include <algorithm>
-#include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -27,73 +28,14 @@ namespace openrast {
 
 namespace {
 
-// elements of an accessor without a buffer view, which are zeros and take no room in the file
-constexpr uint64_t MAX_ZERO_ELEMENTS = uint64_t(1) << 20;
-
 constexpr uint32_t GLB_MAGIC = 0x46546C67; // "glTF"
 constexpr uint32_t GLB_CHUNK_JSON = 0x4E4F534A;
 constexpr uint32_t GLB_CHUNK_BIN = 0x004E4942;
-
-constexpr int BYTE = 5120;
-constexpr int UNSIGNED_BYTE = 5121;
-constexpr int SHORT = 5122;
-constexpr int UNSIGNED_SHORT = 5123;
-constexpr int UNSIGNED_INT = 5125;
-constexpr int FLOAT = 5126;
 
 uint32_t read_u32(const uint8_t *p) {
     uint32_t value;
     std::memcpy(&value, p, sizeof(value)); // glTF is little endian, so is x86
     return value;
-}
-
-/**
- * @brief 4 x 4, m[row][column], points are columns: a node's transform takes its points to its parent's space
- */
-struct matrix_t {
-    double m[4][4];
-};
-
-matrix_t identity() {
-    matrix_t r{};
-    for (int i = 0; i < 4; ++i) r.m[i][i] = 1.0;
-    return r;
-}
-
-matrix_t multiply(const matrix_t &a, const matrix_t &b) {
-    matrix_t r{};
-    for (int i = 0; i < 4; ++i) {
-        for (int j = 0; j < 4; ++j) {
-            for (int k = 0; k < 4; ++k) r.m[i][j] += a.m[i][k] * b.m[k][j];
-        }
-    }
-    return r;
-}
-
-/**
- * @brief translation * rotation * scale, the rotation a quaternion (x, y, z, w) that gets made unit length
- */
-matrix_t trs_matrix(const double (&t)[3], const double (&rotation)[4], const double (&s)[3]) {
-    double q[4] = {rotation[0], rotation[1], rotation[2], rotation[3]};
-    const double length = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
-    if (length > 0.0 && std::isfinite(length)) {
-        for (double &c : q) c /= length;
-    } else {
-        q[0] = q[1] = q[2] = 0.0;
-        q[3] = 1.0;
-    }
-    const double x = q[0], y = q[1], z = q[2], w = q[3];
-    const double r[3][3] = {
-        {1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)},
-        {2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)},
-        {2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)},
-    };
-    matrix_t result = identity();
-    for (int row = 0; row < 3; ++row) {
-        for (int column = 0; column < 3; ++column) result.m[row][column] = r[row][column] * s[column];
-        result.m[row][3] = t[row];
-    }
-    return result;
 }
 
 /**
@@ -123,46 +65,8 @@ struct material_use_t {
 // the texture coordinate sets a material can name, TEXCOORD_0 to TEXCOORD_7
 constexpr uint64_t MAX_TEXCOORD_SETS = 8;
 
-// different warnings listed at most, a broken file can have one per node or material
-constexpr size_t MAX_WARNINGS = 100;
-
-/**
- * @brief a JSON number that is a whole number from 0 to limit - 1
- */
-bool get_index(const json_t &value, const uint64_t limit, size_t *out) {
-    if (!value.is_number()) return false;
-    const double n = value.number;
-    if (!(n >= 0.0) || n >= static_cast<double>(limit) || n != std::floor(n)) return false;
-    *out = static_cast<size_t>(n);
-    return true;
-}
-
-/**
- * @brief an optional whole number from 0 to 2^53, fallback when it isn't there
- */
-bool get_size(const json_t &value, const uint64_t fallback, uint64_t *out) {
-    if (value.is_null()) {
-        *out = fallback;
-        return true;
-    }
-    size_t n;
-    if (!get_index(value, uint64_t(1) << 53, &n)) return false;
-    *out = n;
-    return true;
-}
-
-/**
- * @brief an array of exactly count finite numbers
- */
-bool get_numbers(const json_t &value, const size_t count, double *out) {
-    if (!value.is_array() || value.size() != count) return false;
-    for (size_t i = 0; i < count; ++i) {
-        const json_t &item = value[i];
-        if (!item.is_number() || !std::isfinite(item.number)) return false;
-        out[i] = item.number;
-    }
-    return true;
-}
+// weights of morph targets, of all nodes together
+constexpr size_t MAX_WEIGHTS = size_t(1) << 20;
 
 /**
  * @brief glTF colors are linear, the renderer works with the sRGB values images have
@@ -172,135 +76,10 @@ float linear_to_srgb(const double linear) {
     return static_cast<float>(c <= 0.0031308 ? 12.92 * c : 1.055 * std::pow(c, 1.0 / 2.4) - 0.055);
 }
 
-int base64_value(const char c) {
-    if (c >= 'A' && c <= 'Z') return c - 'A';
-    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-    if (c >= '0' && c <= '9') return c - '0' + 52;
-    if (c == '+' || c == '-') return 62; // '-' and '_' are the url safe variant
-    if (c == '/' || c == '_') return 63;
-    return -1;
-}
-
-bool base64_decode(const char *text, size_t size, std::vector<uint8_t> *out) {
-    while (size > 0 && text[size - 1] == '=') --size;
-    out->clear();
-    out->reserve(size / 4 * 3 + 3);
-    uint32_t bits = 0;
-    int count = 0;
-    for (size_t i = 0; i < size; ++i) {
-        const int value = base64_value(text[i]);
-        if (value < 0) return false;
-        bits = bits << 6 | static_cast<uint32_t>(value);
-        if (++count == 4) {
-            out->push_back(static_cast<uint8_t>(bits >> 16));
-            out->push_back(static_cast<uint8_t>(bits >> 8));
-            out->push_back(static_cast<uint8_t>(bits));
-            bits = 0;
-            count = 0;
-        }
-    }
-    if (count == 1) return false;
-    if (count == 2) out->push_back(static_cast<uint8_t>(bits >> 4));
-    if (count == 3) {
-        out->push_back(static_cast<uint8_t>(bits >> 10));
-        out->push_back(static_cast<uint8_t>(bits >> 2));
-    }
-    return true;
-}
-
-/**
- * @brief %20 and the like in a uri back to the bytes they stand for
- */
-std::string percent_decode(const std::string &uri) {
-    std::string out;
-    for (size_t i = 0; i < uri.size(); ++i) {
-        if (uri[i] == '%' && i + 2 < uri.size() && std::isxdigit(static_cast<unsigned char>(uri[i + 1])) &&
-            std::isxdigit(static_cast<unsigned char>(uri[i + 2]))) {
-            out.push_back(static_cast<char>(std::stoi(uri.substr(i + 1, 2), nullptr, 16)));
-            i += 2;
-        } else {
-            out.push_back(uri[i]);
-        }
-    }
-    return out;
-}
-
 std::string directory_of(const std::string &path) {
     const size_t slash = path.rfind('/');
     return slash == std::string::npos ? std::string() : path.substr(0, slash + 1);
 }
-
-std::string number_text(const size_t n) {
-    return std::to_string(n);
-}
-
-/**
- * @brief where the elements of an accessor are
- */
-struct accessor_t {
-    const uint8_t *data = nullptr; // null when it has no buffer view: all zeros, unless sparse
-    size_t stride = 0;
-    size_t count = 0;
-    int component_type = 0;
-    int components = 0;
-    bool normalized = false;
-    const json_t *sparse = nullptr;
-};
-
-int component_size(const int type) {
-    switch (type) {
-        case BYTE:
-        case UNSIGNED_BYTE: return 1;
-        case SHORT:
-        case UNSIGNED_SHORT: return 2;
-        case UNSIGNED_INT:
-        case FLOAT: return 4;
-        default: return 0;
-    }
-}
-
-/**
- * @brief one component as a number, normalized integers as the glTF specification maps them
- */
-double read_component(const uint8_t *p, const int type, const bool normalized) {
-    switch (type) {
-        case BYTE: {
-            int8_t v;
-            std::memcpy(&v, p, 1);
-            return normalized ? std::max(v / 127.0, -1.0) : v;
-        }
-        case UNSIGNED_BYTE: return normalized ? *p / 255.0 : *p;
-        case SHORT: {
-            int16_t v;
-            std::memcpy(&v, p, 2);
-            return normalized ? std::max(v / 32767.0, -1.0) : v;
-        }
-        case UNSIGNED_SHORT: {
-            uint16_t v;
-            std::memcpy(&v, p, 2);
-            return normalized ? v / 65535.0 : v;
-        }
-        case UNSIGNED_INT: {
-            uint32_t v;
-            std::memcpy(&v, p, 4);
-            return v;
-        }
-        default: {
-            float v;
-            std::memcpy(&v, p, 4);
-            return v;
-        }
-    }
-}
-
-struct buffer_t {
-    bool tried = false;
-    bool ok = false;
-    std::string why; // it can't be read
-    std::vector<uint8_t> owned;
-    const uint8_t *data = nullptr;
-    size_t size = 0;
-};
 
 /**
  * @brief what gets built: an obj_model in std::vectors, copied into the malloc'ed arrays obj_free() frees at the end
@@ -313,288 +92,117 @@ struct building_t {
     std::vector<uint32_t> face_materials;
 };
 
-struct reader_t {
-    const json_t &doc;
-    const std::string &directory;
-    const uint8_t *bin; // the BIN chunk of a .glb, null for a .gltf
-    size_t bin_size;
-    std::vector<std::string> *warnings;
-    std::string *error;
-    uint64_t max_triangles;
-    std::vector<buffer_t> buffers;
+/**
+ * @brief a node on the way down the tree
+ */
+struct visited_t {
+    const json_t *json;
+    size_t index;    // in the nodes of the file
+    uint32_t parent; // its number here, ANIMATION_NONE at the top
+    mat4d_t place;   // from the node to the scene
+};
+
+struct skin_t {
+    bool tried = false, ok = false;
+    uint32_t number = 0;        // in animation_t::skins
+    size_t joint_count = 0;
+    std::vector<mat4d_t> bones; // at rest, from the vertices to the scene. only when nothing moves
+    bool mirrored = false;
+};
+
+/**
+ * @brief where a mesh goes
+ */
+struct place_t {
+    uint32_t node;              // its number
+    mat4d_t transform;          // to the scene, or to the node when the model can move
+    const skin_t *skin;         // it holds the mesh then, not the transform. null = none
+    std::vector<float> weights; // of the morph targets, at rest
+};
+
+/**
+ * @brief the vertices of a primitive as the file has them, and its triangles
+ */
+struct shape_t {
+    size_t count = 0;
+    std::vector<float> positions, normals, texcoords, colors; // 3, 3, 2 and color_components numbers per vertex, or none at all
+    size_t color_components = 0;
+    std::vector<uint32_t> triangles; // 3 vertices each
+    gltf_influences_t influences;
+    std::vector<gltf_target_t> targets;
+
+    /**
+     * @brief gives every corner of a triangle a vertex of its own
+     */
+    void split_corners() {
+        const auto spread = [this](std::vector<float> &values, const size_t components) {
+            if (values.empty()) return;
+            std::vector<float> all;
+            all.reserve(triangles.size() * components);
+            for (const uint32_t v : triangles) all.insert(all.end(), values.begin() + static_cast<ptrdiff_t>(v * components), values.begin() + static_cast<ptrdiff_t>((v + 1) * components));
+            values = std::move(all);
+        };
+        spread(positions, 3);
+        spread(normals, 3);
+        spread(texcoords, 2);
+        spread(colors, color_components);
+        spread(influences.weights, influences.each);
+        std::vector<uint16_t> joints;
+        for (const uint32_t v : triangles) {
+            for (size_t k = 0; k < influences.each; ++k) joints.push_back(influences.joints[v * influences.each + k]);
+        }
+        influences.joints = std::move(joints);
+        for (gltf_target_t &target : targets) {
+            spread(target.positions, 3);
+            spread(target.normals, 3);
+        }
+        count = triangles.size();
+        for (size_t i = 0; i < count; ++i) triangles[i] = static_cast<uint32_t>(i);
+    }
+
+    /**
+     * @brief moves the vertices as far as the morph targets say
+     */
+    void bend(const std::vector<float> &weights) {
+        const auto add = [](std::vector<float> &values, const std::vector<float> &change, const float weight) {
+            for (size_t i = 0; i < std::min(values.size(), change.size()); ++i) values[i] += change[i] * weight;
+        };
+        for (size_t t = 0; t < std::min(targets.size(), weights.size()); ++t) {
+            if (weights[t] == 0.0f) continue;
+            add(positions, targets[t].positions, weights[t]);
+            add(normals, targets[t].normals, weights[t]);
+        }
+    }
+};
+
+struct reader_t : gltf_reader_t {
+    animation_t *animation; // null: nothing moves, the vertices go where they are at rest
     building_t out;
     std::vector<material_use_t> material_uses; // per material
     uint64_t empty_placements = 0; // primitives placed that added no triangles
-    std::set<std::string> warned;  // each warning is listed once
+    uint64_t target_room;          // vertices the morph targets of the file may still have, all together
+    std::vector<visited_t> visited;  // the nodes of the scene and, for skins, all others too. parents come before their children
+    std::vector<uint32_t> numbers;   // per node of the file where it is in there, or ANIMATION_NONE
+    std::vector<bool> placed;        // per node of the file whether the walk has found it already
+    std::vector<json_t> made_up;     // nodes for the meshes of a file that has none
+    std::vector<size_t> target_counts; // per mesh of the file how many morph targets it has
+    std::vector<skin_t> skins;       // of the file
 
-    bool fail(const std::string &why) {
-        if (error->empty()) *error = why;
-        return false;
-    }
-
-    void warn(const std::string &what) {
-        if (warned.size() > MAX_WARNINGS || !warned.insert(what).second) return;
-        warnings->push_back(warned.size() <= MAX_WARNINGS ? what : "more warnings are left out, these are the first " + std::to_string(MAX_WARNINGS));
-    }
-
-    /**
-     * @brief the bytes a uri names: a data uri, or a file relative to the glTF file
-     * @param file when not null and the uri names a file, gets where it was found
-     */
-    bool load_uri(const std::string &uri, std::vector<uint8_t> *bytes, std::string *why, std::string *file = nullptr) const {
-        if (uri.compare(0, 5, "data:") == 0) {
-            const size_t comma = uri.find(',');
-            if (comma == std::string::npos) {
-                *why = "a data uri without data";
-                return false;
-            }
-            const std::string header = uri.substr(5, comma - 5);
-            if (header.size() < 7 || header.compare(header.size() - 7, 7, ";base64") != 0) {
-                *why = "a data uri that isn't base64";
-                return false;
-            }
-            if (!base64_decode(uri.data() + comma + 1, uri.size() - comma - 1, bytes)) {
-                *why = "a data uri with broken base64";
-                return false;
-            }
-            return true;
-        }
-        if (uri.find("://") != std::string::npos) {
-            *why = uri + " is not a file next to the model";
-            return false;
-        }
-        const std::string name = percent_decode(uri);
-        const std::string path = name.empty() ? std::string() : find_file(name[0] == '/' ? name : directory + name);
-        if (path.empty() || !read_file(path, bytes)) {
-            *why = name + " not found";
-            return false;
-        }
-        if (file) *file = path;
-        return true;
-    }
-
-    const buffer_t *buffer(const size_t index) {
-        buffer_t &b = buffers[index];
-        if (!b.tried) {
-            b.tried = true;
-            b.ok = open_buffer(index, &b);
-            if (!b.ok) b.owned = {};
-        }
-        if (b.ok) return &b;
-        fail(b.why);
-        return nullptr;
-    }
-
-    bool open_buffer(const size_t index, buffer_t *b) const {
-        const std::string name = "buffer " + number_text(index);
-        const json_t &json = doc["buffers"][index];
-        uint64_t length;
-        if (!get_size(json["byteLength"], UINT64_MAX, &length) || length == UINT64_MAX) {
-            b->why = name + " has no byteLength";
-            return false;
-        }
-        const json_t &uri = json["uri"];
-        if (uri.is_string()) {
-            std::string why;
-            if (!load_uri(uri.string, &b->owned, &why)) {
-                b->why = name + ": " + why;
-                return false;
-            }
-            b->data = b->owned.data();
-            b->size = b->owned.size();
-        } else if (index == 0 && bin) {
-            b->data = bin;
-            b->size = bin_size;
-        } else {
-            b->why = name + " has no uri and isn't the binary chunk of a .glb";
-            return false;
-        }
-        if (b->size < length) {
-            b->why = name + " is shorter than its byteLength";
-            return false;
-        }
-        b->size = static_cast<size_t>(length);
-        return true;
-    }
+    reader_t(const json_t &json, const std::string &files, const uint8_t *chunk, const size_t chunk_size, std::vector<std::string> *all_warnings, std::string *why,
+             const uint64_t most_triangles, animation_t *moves)
+        : gltf_reader_t{json, files, chunk, chunk_size, all_warnings, why, most_triangles, {}, {}}, animation(moves), target_room(3 * most_triangles) {}
 
     /**
-     * @brief the bytes of a buffer view and its byteStride (0 when it has none)
+     * @brief read_floats() for something the vertices of a primitive have
      */
-    bool view(const json_t &index_value, const uint8_t **data, size_t *size, size_t *stride) {
-        size_t index;
-        if (!get_index(index_value, doc["bufferViews"].size(), &index)) return fail("a buffer view that doesn't exist");
-        const json_t &json = doc["bufferViews"][index];
-        const std::string name = "buffer view " + number_text(index);
-
-        size_t buffer_index;
-        if (!get_index(json["buffer"], doc["buffers"].size(), &buffer_index)) return fail(name + " names no buffer");
-        const buffer_t *b = buffer(buffer_index);
-        if (!b) return false;
-
-        uint64_t offset;
-        uint64_t length;
-        uint64_t byte_stride;
-        if (!get_size(json["byteOffset"], 0, &offset) || !get_size(json["byteLength"], UINT64_MAX, &length) ||
-            !get_size(json["byteStride"], 0, &byte_stride) || length == UINT64_MAX || byte_stride > 252) {
-            return fail(name + " has a bad byteOffset, byteLength or byteStride");
-        }
-        if (offset > b->size || length > b->size - offset) return fail(name + " goes past the end of its buffer");
-
-        *data = b->data + offset;
-        *size = static_cast<size_t>(length);
-        *stride = static_cast<size_t>(byte_stride);
-        return true;
-    }
-
-    /**
-     * @brief checks an accessor and finds its data, it has to have one of the given numbers of components and at most
-     *        max_count elements
-     */
-    bool locate(const json_t &index_value, const int min_components, const int max_components, const uint64_t max_count,
-                accessor_t *found, const char *what) {
-        size_t index;
-        if (!get_index(index_value, doc["accessors"].size(), &index)) return fail(std::string(what) + ": an accessor that doesn't exist");
-        const json_t &json = doc["accessors"][index];
-        const std::string name = std::string(what) + ", accessor " + number_text(index);
-
-        const json_t &type = json["type"];
-        const int components = !type.is_string() ? 0
-                             : type.string == "SCALAR" ? 1
-                             : type.string == "VEC2"   ? 2
-                             : type.string == "VEC3"   ? 3
-                             : type.string == "VEC4"   ? 4
-                                                       : 0;
-        if (components < min_components || components > max_components) return fail(name + " has the wrong type");
-
-        size_t component_type;
-        if (!get_index(json["componentType"], 6000, &component_type) || component_size(static_cast<int>(component_type)) == 0) {
-            return fail(name + " has an unknown componentType");
-        }
-        uint64_t count;
-        if (!get_size(json["count"], 0, &count) || count == 0) return fail(name + " has a bad count");
-        if (count > max_count || (json["bufferView"].is_null() && count > MAX_ZERO_ELEMENTS)) {
-            return fail("the model has more than " + std::to_string(max_triangles) + " triangles or three times as many vertices");
-        }
-
-        found->component_type = static_cast<int>(component_type);
-        found->components = components;
-        found->count = static_cast<size_t>(count);
-        found->normalized = json["normalized"].kind == json_t::BOOLEAN && json["normalized"].boolean;
-        found->sparse = json["sparse"].is_object() ? &json["sparse"] : nullptr;
-        found->data = nullptr;
-
-        const size_t element = static_cast<size_t>(component_size(found->component_type) * components);
-        if (!json["bufferView"].is_null()) {
-            const uint8_t *data;
-            size_t size;
-            size_t stride;
-            if (!view(json["bufferView"], &data, &size, &stride)) return false;
-            if (stride == 0) stride = element;
-            uint64_t offset;
-            if (!get_size(json["byteOffset"], 0, &offset)) return fail(name + " has a bad byteOffset");
-            if (stride < element) return fail(name + " has elements that overlap");
-            // the last element has to end inside the view, (count - 1) * stride can't overflow: both are small
-            const uint64_t needed = offset + (count - 1) * stride + element;
-            if (offset > size || needed > size) return fail(name + " goes past the end of its buffer view");
-            found->data = data + offset;
-            found->stride = stride;
-        }
-        return true;
-    }
-
-    /**
-     * @brief the elements of an accessor as floats, components after each other, with the sparse ones put in
-     */
-    bool read_floats(const json_t &index, const int min_components, const int max_components, std::vector<float> *values,
-                     accessor_t *accessor, const char *what) {
-        const uint64_t room = 3 * max_triangles - out.vertices.size();
-        if (!locate(index, min_components, max_components, room, accessor, what)) return false;
-        const size_t components = static_cast<size_t>(accessor->components);
-        const size_t size = static_cast<size_t>(component_size(accessor->component_type));
-        values->assign(accessor->count * components, 0.0f);
-        if (accessor->data) {
-            for (size_t i = 0; i < accessor->count; ++i) {
-                const uint8_t *element = accessor->data + i * accessor->stride;
-                for (size_t c = 0; c < components; ++c) {
-                    (*values)[i * components + c] = static_cast<float>(read_component(element + c * size, accessor->component_type, accessor->normalized));
-                }
-            }
-        }
-        return !accessor->sparse || apply_sparse(*accessor, values, nullptr, what);
-    }
-
-    /**
-     * @brief the elements of a SCALAR accessor of unsigned integers, for indices
-     */
-    bool read_indices(const json_t &index, std::vector<uint32_t> *values, const char *what) {
-        accessor_t accessor;
-        if (!locate(index, 1, 1, 3 * max_triangles + 2, &accessor, what)) return false;
-        if (accessor.component_type != UNSIGNED_BYTE && accessor.component_type != UNSIGNED_SHORT &&
-            accessor.component_type != UNSIGNED_INT) {
-            return fail(std::string(what) + " are not unsigned integers");
-        }
-        values->assign(accessor.count, 0);
-        if (accessor.data) {
-            for (size_t i = 0; i < accessor.count; ++i) {
-                (*values)[i] = static_cast<uint32_t>(read_component(accessor.data + i * accessor.stride, accessor.component_type, false));
-            }
-        }
-        return !accessor.sparse || apply_sparse(accessor, nullptr, values, what);
-    }
-
-    /**
-     * @brief replaces the elements a sparse accessor lists, in floats or in indices
-     */
-    bool apply_sparse(const accessor_t &accessor, std::vector<float> *floats, std::vector<uint32_t> *indices, const char *what) {
-        const json_t &sparse = *accessor.sparse;
-        const std::string name = std::string(what) + ", sparse accessor";
-        uint64_t count;
-        if (!get_size(sparse["count"], 0, &count) || count == 0 || count > accessor.count) return fail(name + " has a bad count");
-
-        size_t index_type;
-        const json_t &where = sparse["indices"];
-        if (!get_index(where["componentType"], 6000, &index_type) ||
-            (index_type != UNSIGNED_BYTE && index_type != UNSIGNED_SHORT && index_type != UNSIGNED_INT)) {
-            return fail(name + " has indices of a bad componentType");
-        }
-        const size_t index_size = static_cast<size_t>(component_size(static_cast<int>(index_type)));
-        const size_t value_size = static_cast<size_t>(component_size(accessor.component_type));
-        const size_t components = static_cast<size_t>(accessor.components);
-
-        const uint8_t *index_data;
-        const uint8_t *value_data;
-        size_t index_bytes;
-        size_t value_bytes;
-        size_t unused_stride;
-        uint64_t index_offset;
-        uint64_t value_offset;
-        if (!view(where["bufferView"], &index_data, &index_bytes, &unused_stride) ||
-            !view(sparse["values"]["bufferView"], &value_data, &value_bytes, &unused_stride)) {
-            return false;
-        }
-        if (!get_size(where["byteOffset"], 0, &index_offset) || !get_size(sparse["values"]["byteOffset"], 0, &value_offset) ||
-            index_offset > index_bytes || count * index_size > index_bytes - index_offset || value_offset > value_bytes ||
-            count * value_size * components > value_bytes - value_offset) {
-            return fail(name + " goes past the end of its buffer views");
-        }
-
-        for (size_t k = 0; k < count; ++k) {
-            const size_t target = static_cast<size_t>(read_component(index_data + index_offset + k * index_size, static_cast<int>(index_type), false));
-            if (target >= accessor.count) return fail(name + " replaces an element past its end");
-            const uint8_t *element = value_data + value_offset + k * value_size * components;
-            for (size_t c = 0; c < components; ++c) {
-                const double value = read_component(element + c * value_size, accessor.component_type, accessor.normalized);
-                if (floats) (*floats)[target * components + c] = static_cast<float>(value);
-                if (indices) (*indices)[target] = static_cast<uint32_t>(value);
-            }
-        }
-        return true;
+    bool read_attribute(const json_t &index, const int min_components, const int max_components, std::vector<float> *values, gltf_accessor_t *accessor, const std::string &what) {
+        return read_floats(index, min_components, max_components, 3 * max_triangles - out.vertices.size(), values, accessor, what.c_str());
     }
 
     /**
      * @brief the transform of a node relative to its parent: its matrix, or translation * rotation * scale
      */
-    bool node_matrix(const json_t &node, const size_t index, matrix_t *result) {
+    bool node_matrix(const json_t &node, const size_t index, mat4d_t *result) {
         const std::string name = "node " + number_text(index);
         if (!node["matrix"].is_null()) {
             double m[16];
@@ -613,7 +221,7 @@ struct reader_t {
             (!node["scale"].is_null() && !get_numbers(node["scale"], 3, s))) {
             return fail(name + " has a bad translation, rotation or scale");
         }
-        *result = trs_matrix(t, q, s);
+        *result = mat4d_from_trs(t, q, s);
         return true;
     }
 
@@ -621,7 +229,7 @@ struct reader_t {
      * @brief the transforms of the instances of EXT_mesh_gpu_instancing, relative to their node: translation,
      *        rotation and scale per instance, those an instance lacks are 0, no turn and 1
      */
-    bool instance_matrices(const json_t &attributes, const size_t node, std::vector<matrix_t> *instances) {
+    bool instance_matrices(const json_t &attributes, const size_t node, std::vector<mat4d_t> *instances) {
         const std::string name = "node " + number_text(node) + " instances";
         const char *const keys[3] = {"TRANSLATION", "ROTATION", "SCALE"};
         const int components[3] = {3, 4, 3};
@@ -629,9 +237,9 @@ struct reader_t {
         size_t count = 0;
         for (int k = 0; k < 3; ++k) {
             if (attributes[keys[k]].is_null()) continue;
-            accessor_t accessor;
-            if (!read_floats(attributes[keys[k]], components[k], components[k], &values[k], &accessor, (name + " " + keys[k]).c_str())) return false;
-            if (count != 0 && accessor.count != count) return fail(name + ": TRANSLATION, ROTATION and SCALE have different counts");
+            gltf_accessor_t accessor;
+            if (!read_attribute(attributes[keys[k]], components[k], components[k], &values[k], &accessor, name + " " + keys[k])) return false;
+            if (accessor.count != count && count != 0) return fail(name + ": TRANSLATION, ROTATION and SCALE have different counts");
             count = accessor.count;
         }
         if (count == 0) return fail(name + " have no TRANSLATION, ROTATION or SCALE");
@@ -646,35 +254,128 @@ struct reader_t {
                 if (!values[2].empty()) s[c] = values[2][i * 3 + c];
             }
             for (int c = 0; c < 4 && !values[1].empty(); ++c) q[c] = values[1][i * 4 + c];
-            (*instances)[i] = trs_matrix(t, q, s);
+            (*instances)[i] = mat4d_from_trs(t, q, s);
         }
         return true;
     }
 
     /**
-     * @brief appends the triangles of every primitive of mesh, moved by transform
+     * @brief walks the tree of nodes down from some of them
+     * @param in_scene false: a broken node is where its parent is
      */
-    bool add_mesh(const size_t mesh_index, const matrix_t &transform) {
+    bool visit_nodes(const std::vector<size_t> &roots, const bool in_scene) {
+        // glTF gives every node one place in the tree. a node listed again, also one that would close a cycle, is
+        // left out there, so the walk visits each node once at most
+        const json_t &nodes = doc["nodes"];
+        struct visit_t {
+            size_t node;
+            uint32_t parent;
+        };
+        std::vector<visit_t> stack;
+        const auto push = [&](const size_t node, const uint32_t parent) {
+            if (placed[node]) {
+                warn("node " + number_text(node) + " has more than one place in the node tree, only the first is used");
+                return;
+            }
+            placed[node] = true;
+            stack.push_back({node, parent});
+        };
+        for (size_t i = roots.size(); i-- > 0;) push(roots[i], ANIMATION_NONE);
+
+        while (!stack.empty()) {
+            const visit_t visit = stack.back();
+            stack.pop_back();
+
+            const json_t &node = nodes[visit.node];
+            mat4d_t local = mat4d_identity();
+            if (!node_matrix(node, visit.node, &local)) {
+                if (in_scene) return false;
+                error->clear();
+                local = mat4d_identity();
+            }
+            const uint32_t number = static_cast<uint32_t>(visited.size());
+            numbers[visit.node] = number;
+            visited.push_back({&node, visit.node, visit.parent, visit.parent == ANIMATION_NONE ? local : mat4d_mul(visited[visit.parent].place, local)});
+
+            // the children in reverse, so the first comes off the stack first
+            const json_t &children = node["children"];
+            for (size_t k = children.size(); k-- > 0;) {
+                size_t child;
+                if (get_index(children[k], nodes.size(), &child)) push(child, number);
+                else if (in_scene) return fail("node " + number_text(visit.node) + " has a child that doesn't exist");
+            }
+        }
+        return true;
+    }
+
+    /**
+     * @return the nodes that aren't the child of another
+     */
+    std::vector<size_t> nodes_without_parent() const {
+        const json_t &nodes = doc["nodes"];
+        std::vector<bool> child(nodes.size(), false);
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            const json_t &children = nodes[i]["children"];
+            for (size_t k = 0; k < children.size(); ++k) {
+                size_t c;
+                if (get_index(children[k], nodes.size(), &c)) child[c] = true;
+            }
+        }
+        std::vector<size_t> found;
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            if (!child[i]) found.push_back(i);
+        }
+        return found;
+    }
+
+    /**
+     * @brief a skin of the file, it gets read the first time a node asks for it
+     * @return null when it can't be read
+     */
+    const skin_t *skin_of(const json_t &index_value) {
+        size_t index;
+        if (!get_index(index_value, skins.size(), &index)) {
+            warn("a node names a skin that doesn't exist");
+            return nullptr;
+        }
+        skin_t &skin = skins[index];
+        if (skin.tried) return skin.ok ? &skin : nullptr;
+        skin.tried = true;
+        animation_skin_t read;
+        skin.ok = try_to("skin " + number_text(index), [&] { return gltf_read_skin(*this, index, numbers, &read); });
+        if (!skin.ok) return nullptr;
+
+        skin.joint_count = read.joints.size();
+        if (animation) {
+            skin.number = static_cast<uint32_t>(animation->skins.size());
+            animation->skins.push_back(std::move(read));
+            return &skin;
+        }
+        size_t mirrored = 0;
+        for (size_t j = 0; j < read.joints.size(); ++j) {
+            mat4d_t bind;
+            for (int row = 0; row < 4; ++row) {
+                for (int column = 0; column < 4; ++column) bind.m[row][column] = static_cast<double>(read.inverse_bind[j].m[row][column]);
+            }
+            skin.bones.push_back(mat4d_mul(visited[read.joints[j]].place, bind));
+            double cofactor[3][3];
+            mirrored += mat4d_cofactors(skin.bones.back(), cofactor) < 0.0;
+        }
+        skin.mirrored = mirrored * 2 > read.joints.size();
+        return &skin;
+    }
+
+    /**
+     * @brief appends the triangles of every primitive of a mesh
+     */
+    bool add_mesh(const size_t mesh_index, const place_t &place) {
         const json_t &mesh = doc["meshes"][mesh_index];
         const json_t &primitives = mesh["primitives"];
         if (!primitives.is_array()) return fail("mesh " + number_text(mesh_index) + " has no primitives");
 
-        // normals turn with the inverse transpose of the upper 3 x 3, which is its cofactor matrix divided by the
-        // determinant; a negative determinant mirrors, and the triangles have to be wound the other way round
-        const double (*m)[4] = transform.m;
-        double cofactor[3][3];
-        for (int row = 0; row < 3; ++row) {
-            for (int column = 0; column < 3; ++column) {
-                const int r1 = (row + 1) % 3, r2 = (row + 2) % 3, c1 = (column + 1) % 3, c2 = (column + 2) % 3;
-                cofactor[row][column] = m[r1][c1] * m[r2][c2] - m[r1][c2] * m[r2][c1];
-            }
-        }
-        const double determinant = m[0][0] * cofactor[0][0] + m[0][1] * cofactor[0][1] + m[0][2] * cofactor[0][2];
-        const bool mirrored = determinant < 0.0;
-
         for (size_t p = 0; p < primitives.size(); ++p) {
             const size_t corners_before = out.corners.size();
-            if (!add_primitive(primitives[p], mesh_index, p, transform, cofactor, mirrored)) return false;
+            if (!add_primitive(primitives[p], "mesh " + number_text(mesh_index) + " primitive " + number_text(p), place)) return false;
             // the triangles limit how often primitives with triangles can be placed, this those without: points and
             // lines placed by a million nodes would only keep the loader busy
             if (out.corners.size() == corners_before && ++empty_placements > max_triangles) {
@@ -684,9 +385,88 @@ struct reader_t {
         return true;
     }
 
-    bool add_primitive(const json_t &primitive, const size_t mesh_index, const size_t primitive_index, const matrix_t &transform,
-                       const double (&cofactor)[3][3], const bool mirrored) {
-        const std::string name = "mesh " + number_text(mesh_index) + " primitive " + number_text(primitive_index);
+    /**
+     * @brief reads what the vertices of a primitive have
+     * @param uv which texture coordinates its material needs
+     */
+    bool read_vertices(const json_t &primitive, const std::string &name, const texture_uv_t &uv, const place_t &place, shape_t *shape) {
+        const json_t &attributes = primitive["attributes"];
+        const std::string texcoord_name = "TEXCOORD_" + std::to_string(uv.set);
+        gltf_accessor_t accessor;
+        if (!read_attribute(attributes["POSITION"], 3, 3, &shape->positions, &accessor, name + " positions")) return false;
+        const size_t count = shape->count = accessor.count;
+        if (!attributes["NORMAL"].is_null()) {
+            if (!read_attribute(attributes["NORMAL"], 3, 3, &shape->normals, &accessor, name + " normals")) return false;
+            if (accessor.count != count) return fail(name + " has a different number of normals and positions");
+        }
+        if (!attributes[texcoord_name.c_str()].is_null()) {
+            if (!read_attribute(attributes[texcoord_name.c_str()], 2, 2, &shape->texcoords, &accessor, name + " texture coordinates")) return false;
+            if (accessor.count != count) return fail(name + " has a different number of texture coordinates and positions");
+        }
+        if (!attributes["COLOR_0"].is_null()) {
+            if (!read_attribute(attributes["COLOR_0"], 3, 4, &shape->colors, &accessor, name + " colors")) return false;
+            if (accessor.count != count) return fail(name + " has a different number of colors and positions");
+            shape->color_components = static_cast<size_t>(accessor.components);
+        }
+
+        // what bends it. it does without when there is something wrong with that
+        if (place.skin && !try_to("the skin of " + name, [&] { return gltf_read_influences(*this, attributes, count, place.skin->joint_count, name, &shape->influences); })) {
+            shape->influences = {};
+        }
+        const json_t &targets = primitive["targets"];
+        shape->targets.resize(std::min(targets.size(), place.weights.size()));
+        for (size_t t = 0; t < shape->targets.size(); ++t) {
+            if (!animation && place.weights[t] == 0.0f) continue;
+            const std::string target = name + " morph target " + number_text(t);
+            if (count > target_room) {
+                warn("the file has too many morph targets, some are left out");
+                break;
+            }
+            target_room -= count;
+            if (!try_to(target, [&] { return gltf_read_target(*this, targets[t], count, target, &shape->targets[t]); })) shape->targets[t] = {};
+        }
+        return true;
+    }
+
+    /**
+     * @brief reads which vertices the triangles of a primitive have
+     * @param mode 4: triangles, 5: a strip, 6: a fan
+     */
+    bool read_triangles(const json_t &primitive, const uint64_t mode, const std::string &name, shape_t *shape) {
+        std::vector<uint32_t> indices;
+        if (!primitive["indices"].is_null()) {
+            if (!read_indices(primitive["indices"], &indices, (name + " indices").c_str())) return false;
+        } else {
+            indices.resize(shape->count);
+            for (size_t i = 0; i < shape->count; ++i) indices[i] = static_cast<uint32_t>(i);
+        }
+        for (const uint32_t i : indices) {
+            if (i >= shape->count) return fail(name + " has an index past its vertices");
+        }
+
+        std::vector<uint32_t> &triangles = shape->triangles;
+        const size_t n = indices.size();
+        if (mode == 4) {
+            triangles.assign(indices.begin(), indices.begin() + static_cast<std::ptrdiff_t>(n / 3 * 3));
+        } else {
+            for (size_t i = 0; i + 2 < n; ++i) {
+                if (mode == 5) {
+                    // a strip: every second triangle the other way round, so all face the same side
+                    triangles.insert(triangles.end(), {indices[i], indices[i + 1 + i % 2], indices[i + 2 - i % 2]});
+                } else {
+                    triangles.insert(triangles.end(), {indices[i + 1], indices[i + 2], indices[0]});
+                }
+            }
+        }
+        if (out.corners.size() / 3 + triangles.size() / 3 > max_triangles) return fail_too_big();
+        return true;
+    }
+
+    bool fail_too_big() {
+        return fail("the model has more than " + std::to_string(max_triangles) + " triangles or three times as many vertices");
+    }
+
+    bool add_primitive(const json_t &primitive, const std::string &name, const place_t &place) {
         uint64_t mode;
         if (!get_size(primitive["mode"], 4, &mode)) return fail(name + " has a bad mode");
         if (mode > 6) {
@@ -697,8 +477,7 @@ struct reader_t {
             warn("points and lines are left out, only triangles are drawn");
             return true;
         }
-        const json_t &attributes = primitive["attributes"];
-        if (attributes["POSITION"].is_null()) {
+        if (primitive["attributes"]["POSITION"].is_null()) {
             warn(name + " has no positions and is left out");
             return true;
         }
@@ -713,105 +492,89 @@ struct reader_t {
         }
         const material_use_t use = material < material_uses.size() ? material_uses[material] : material_use_t{};
         if (use.hidden) return true;
-        const texture_uv_t &uv = use.uv;
-        const std::string texcoord_name = "TEXCOORD_" + std::to_string(uv.set);
 
-        accessor_t accessor;
-        std::vector<float> positions;
-        if (!read_floats(attributes["POSITION"], 3, 3, &positions, &accessor, (name + " positions").c_str())) return false;
-        const size_t count = accessor.count;
+        shape_t shape;
+        if (!read_vertices(primitive, name, use.uv, place, &shape) || !read_triangles(primitive, mode, name, &shape)) return false;
+        const bool bends = shape.influences.each > 0 || !shape.targets.empty();
+        // two flat triangles in a plane can share a vertex, but not any more when something bends them
+        if (animation && bends && shape.normals.empty()) shape.split_corners();
+        if (out.vertices.size() + shape.count > 3 * max_triangles) return fail_too_big();
+        if (!animation) shape.bend(place.weights);
 
-        std::vector<float> normals;
-        std::vector<float> texcoords;
-        std::vector<float> colors;
-        accessor_t colors_accessor;
-        if (!attributes["NORMAL"].is_null()) {
-            if (!read_floats(attributes["NORMAL"], 3, 3, &normals, &accessor, (name + " normals").c_str())) return false;
-            if (accessor.count != count) return fail(name + " has a different number of normals and positions");
-        }
-        if (!attributes[texcoord_name.c_str()].is_null()) {
-            if (!read_floats(attributes[texcoord_name.c_str()], 2, 2, &texcoords, &accessor, (name + " texture coordinates").c_str())) return false;
-            if (accessor.count != count) return fail(name + " has a different number of texture coordinates and positions");
-        }
-        if (!attributes["COLOR_0"].is_null()) {
-            if (!read_floats(attributes["COLOR_0"], 3, 4, &colors, &colors_accessor, (name + " colors").c_str())) return false;
-            if (colors_accessor.count != count) return fail(name + " has a different number of colors and positions");
-        }
-
-        // the corners of the triangles, as indices into this primitive's vertices
-        std::vector<uint32_t> indices;
-        if (!primitive["indices"].is_null()) {
-            if (!read_indices(primitive["indices"], &indices, (name + " indices").c_str())) return false;
-        } else {
-            indices.resize(count);
-            for (size_t i = 0; i < count; ++i) indices[i] = static_cast<uint32_t>(i);
-        }
-        for (const uint32_t i : indices) {
-            if (i >= count) return fail(name + " has an index past its vertices");
-        }
-
-        std::vector<uint32_t> triangles; // 3 indices each
-        const size_t n = indices.size();
-        if (mode == 4) {
-            triangles.assign(indices.begin(), indices.begin() + static_cast<std::ptrdiff_t>(n / 3 * 3));
-        } else {
-            for (size_t i = 0; i + 2 < n; ++i) {
-                if (mode == 5) {
-                    // a strip: every second triangle the other way round, so all face the same side
-                    triangles.insert(triangles.end(), {indices[i], indices[i + 1 + i % 2], indices[i + 2 - i % 2]});
-                } else {
-                    triangles.insert(triangles.end(), {indices[i + 1], indices[i + 2], indices[0]});
-                }
-            }
-        }
-        if (out.corners.size() / 3 + triangles.size() / 3 > max_triangles) {
-            return fail("the model has more than " + std::to_string(max_triangles) + " triangles or three times as many vertices");
-        }
-
-        // the vertices, moved into the space of the scene
         const uint32_t first_vertex = static_cast<uint32_t>(out.vertices.size());
-        const uint32_t first_normal = static_cast<uint32_t>(out.normals.size());
-        const uint32_t first_texcoord = static_cast<uint32_t>(out.texcoords.size());
-        const size_t color_components = static_cast<size_t>(colors_accessor.components);
-        for (size_t i = 0; i < count; ++i) {
-            const double x = positions[i * 3], y = positions[i * 3 + 1], z = positions[i * 3 + 2];
+        const bool mirrored = add_vertices(shape, use.uv.transform, place);
+        add_triangles(shape, first_vertex, mirrored, material);
+        if (animation && !shape.triangles.empty()) add_part(shape, first_vertex, place);
+        return true;
+    }
+
+    /**
+     * @brief the vertices, moved into the space of the scene. while the model can move they stay where the file has them
+     * @return whether that mirrors them: their triangles have to be wound the other way round then
+     */
+    bool add_vertices(const shape_t &shape, const uv_transform_t &uv, const place_t &place) {
+        // normals turn with the inverse transpose of the upper 3 x 3, which is its cofactor matrix divided by the
+        // determinant; a negative determinant mirrors
+        mat4d_t transform = animation ? mat4d_identity() : place.transform;
+        double cofactor[3][3];
+        bool mirrored = mat4d_cofactors(transform, cofactor) < 0.0;
+        const uint32_t influences = animation ? 0 : shape.influences.each;
+        if (influences > 0) mirrored = place.skin->mirrored;
+        for (size_t i = 0; i < shape.count; ++i) {
+            if (influences > 0) {
+                transform = {};
+                for (size_t k = 0; k < influences; ++k) {
+                    const mat4d_t &bone = place.skin->bones[shape.influences.joints[i * influences + k]];
+                    const double weight = shape.influences.weights[i * influences + k];
+                    for (int row = 0; row < 3; ++row) {
+                        for (int column = 0; column < 4; ++column) transform.m[row][column] += bone.m[row][column] * weight;
+                    }
+                }
+                mat4d_cofactors(transform, cofactor);
+            }
+            const double x = shape.positions[i * 3], y = shape.positions[i * 3 + 1], z = shape.positions[i * 3 + 2];
             vertex_t vertex;
             vertex.pos.x = static_cast<float>(transform.m[0][0] * x + transform.m[0][1] * y + transform.m[0][2] * z + transform.m[0][3]);
             vertex.pos.y = static_cast<float>(transform.m[1][0] * x + transform.m[1][1] * y + transform.m[1][2] * z + transform.m[1][3]);
             vertex.pos.z = static_cast<float>(transform.m[2][0] * x + transform.m[2][1] * y + transform.m[2][2] * z + transform.m[2][3]);
             vertex.pos.w = 1.0f;
             vertex.color = WHITE;
-            if (!colors.empty()) {
-                const float *c = &colors[i * color_components];
+            if (!shape.colors.empty()) {
+                const float *c = &shape.colors[i * shape.color_components];
                 const auto channel = [](const float value) { return static_cast<uint32_t>(linear_to_srgb(value) * 255.0f + 0.5f); };
                 vertex.color = COLOR(channel(c[0]), channel(c[1]), channel(c[2]));
                 // the alpha only counts for blended materials, see mesh_build()
-                if (color_components == 4) vertex.color = (vertex.color & 0x00FFFFFFu) | static_cast<uint32_t>(std::max(0.0f, std::min(c[3], 1.0f)) * 255.0f + 0.5f) << 24;
+                if (shape.color_components == 4) vertex.color = (vertex.color & 0x00FFFFFFu) | static_cast<uint32_t>(std::max(0.0f, std::min(c[3], 1.0f)) * 255.0f + 0.5f) << 24;
             }
             out.vertices.push_back(vertex);
 
-            if (!normals.empty()) {
-                const double nx = normals[i * 3], ny = normals[i * 3 + 1], nz = normals[i * 3 + 2];
+            if (!shape.normals.empty()) {
+                const double nx = shape.normals[i * 3], ny = shape.normals[i * 3 + 1], nz = shape.normals[i * 3 + 2];
                 const double sign = mirrored ? -1.0 : 1.0;
                 double turned[3];
                 for (int row = 0; row < 3; ++row) turned[row] = sign * (cofactor[row][0] * nx + cofactor[row][1] * ny + cofactor[row][2] * nz);
                 out.normals.push_back(unit(turned));
             }
-            if (!texcoords.empty()) {
+            if (!shape.texcoords.empty()) {
                 // the transform of the material's texture applied here, then glTF's v down the image becomes v up
-                const double u = texcoords[i * 2], v = texcoords[i * 2 + 1];
-                const double *t = uv.transform.m;
+                const double u = shape.texcoords[i * 2], v = shape.texcoords[i * 2 + 1];
+                const double *t = uv.m;
                 out.texcoords.push_back({static_cast<float>(t[0] * u + t[1] * v + t[2]), static_cast<float>(1.0 - (t[3] * u + t[4] * v + t[5]))});
             }
         }
+        return mirrored;
+    }
 
-        for (size_t t = 0; t + 2 < triangles.size(); t += 3) {
-            uint32_t corner[3] = {triangles[t], triangles[t + 1], triangles[t + 2]};
+    void add_triangles(const shape_t &shape, const uint32_t first_vertex, const bool mirrored, const uint32_t material) {
+        const uint32_t first_normal = static_cast<uint32_t>(out.normals.size() - shape.normals.size() / 3);
+        const uint32_t first_texcoord = static_cast<uint32_t>(out.texcoords.size() - shape.texcoords.size() / 2);
+        for (size_t t = 0; t + 2 < shape.triangles.size(); t += 3) {
+            uint32_t corner[3] = {shape.triangles[t], shape.triangles[t + 1], shape.triangles[t + 2]};
             if (mirrored) std::swap(corner[1], corner[2]);
 
             // without normals in the file a primitive is flat, as the glTF specification says
             uint32_t flat = OBJ_IDX_NONE;
-            if (normals.empty()) {
+            if (shape.normals.empty()) {
                 const vec4f_t &a = out.vertices[first_vertex + corner[0]].pos;
                 const vec4f_t &b = out.vertices[first_vertex + corner[1]].pos;
                 const vec4f_t &c = out.vertices[first_vertex + corner[2]].pos;
@@ -825,13 +588,49 @@ struct reader_t {
             for (const uint32_t k : corner) {
                 obj_list_idx idx;
                 idx.v = first_vertex + k;
-                idx.vt = texcoords.empty() ? OBJ_IDX_NONE : first_texcoord + k;
-                idx.vn = normals.empty() ? flat : first_normal + k;
+                idx.vt = shape.texcoords.empty() ? OBJ_IDX_NONE : first_texcoord + k;
+                idx.vn = shape.normals.empty() ? flat : first_normal + k;
                 out.corners.push_back(idx);
             }
             out.face_materials.push_back(material);
         }
-        return true;
+    }
+
+    /**
+     * @brief what the vertices just added move with. mesh_build() ties it to those of the mesh
+     */
+    void add_part(const shape_t &shape, const uint32_t first_vertex, const place_t &place) {
+        animation_part_t part;
+        part.node = place.node;
+        for (int row = 0; row < 4; ++row) {
+            for (int column = 0; column < 4; ++column) part.offset.m[row][column] = static_cast<float>(place.transform.m[row][column]);
+        }
+        part.flat = shape.normals.empty();
+        part.first_vertex = first_vertex;
+        part.vertex_count = static_cast<uint32_t>(shape.count);
+        part.influences = shape.influences.each;
+        if (part.influences > 0) part.skin = place.skin->number;
+        part.first_influence = animation->joints.size();
+        animation->joints.insert(animation->joints.end(), shape.influences.joints.begin(), shape.influences.joints.end());
+        animation->joint_weights.insert(animation->joint_weights.end(), shape.influences.weights.begin(), shape.influences.weights.end());
+
+        part.first_target = static_cast<uint32_t>(animation->targets.size());
+        part.target_count = static_cast<uint32_t>(shape.targets.size());
+        for (const gltf_target_t &target : shape.targets) {
+            const auto change = [](const std::vector<float> &values, const size_t v) -> vec3f_t {
+                return values.empty() ? vec3f_t{0.0f, 0.0f, 0.0f} : vec3f_t{values[v * 3], values[v * 3 + 1], values[v * 3 + 2]};
+            };
+            morph_target_t moved;
+            moved.first = animation->deltas.size();
+            for (size_t v = 0; v < shape.count; ++v) {
+                const morph_delta_t delta = {static_cast<uint32_t>(v), change(target.positions, v), change(target.normals, v)};
+                const vec3f_t &p = delta.position, &n = delta.normal;
+                if (p.x != 0.0f || p.y != 0.0f || p.z != 0.0f || n.x != 0.0f || n.y != 0.0f || n.z != 0.0f) animation->deltas.push_back(delta);
+            }
+            moved.count = animation->deltas.size() - moved.first;
+            animation->targets.push_back(moved);
+        }
+        animation->parts.push_back(part);
     }
 
     static vec3f_t unit(const double (&v)[3]) {
@@ -841,11 +640,58 @@ struct reader_t {
     }
 
     /**
+     * @brief the nodes and clips for animation. when nothing in the file can move it stays empty, and the vertices go where they belong
+     */
+    void describe_movement() {
+        for (const visited_t &v : visited) {
+            const json_t &json = *v.json;
+            animation_node_t node;
+            if (json["name"].is_string()) node.name = json["name"].string;
+            node.parent = v.parent;
+            double m[16], t[3], q[4], s[3];
+            node.has_matrix = !json["matrix"].is_null();
+            node.matrix = mat4f_identity();
+            if (node.has_matrix && get_numbers(json["matrix"], 16, m)) {
+                for (int n = 0; n < 16; ++n) node.matrix.m[n % 4][n / 4] = static_cast<float>(m[n]);
+            }
+            if (get_numbers(json["translation"], 3, t)) node.rest.translation = {static_cast<float>(t[0]), static_cast<float>(t[1]), static_cast<float>(t[2])};
+            if (get_numbers(json["rotation"], 4, q)) node.rest.rotation = {static_cast<float>(q[0]), static_cast<float>(q[1]), static_cast<float>(q[2]), static_cast<float>(q[3])};
+            if (get_numbers(json["scale"], 3, s)) node.rest.scale = {static_cast<float>(s[0]), static_cast<float>(s[1]), static_cast<float>(s[2])};
+
+            // every node with a mesh has its own, so a small file can ask for a lot of them
+            const std::vector<float> weights = weights_of(json, MAX_WEIGHTS - animation->weights.size());
+            node.first_weight = static_cast<uint32_t>(animation->weights.size());
+            node.weight_count = static_cast<uint32_t>(weights.size());
+            animation->weights.insert(animation->weights.end(), weights.begin(), weights.end());
+            animation->nodes.push_back(std::move(node));
+        }
+        gltf_read_clips(*this, numbers, animation);
+        if (animation->clips.empty() && animation->weights.empty() && skins.empty()) {
+            *animation = {};
+            animation = nullptr;
+        }
+    }
+
+    /**
+     * @return the weights of the morph targets of a node when nothing plays
+     * @param most how many it gets at most
+     */
+    std::vector<float> weights_of(const json_t &node, const size_t most) const {
+        size_t mesh;
+        if (!get_index(node["mesh"], doc["meshes"].size(), &mesh)) return {};
+        return gltf_target_weights(node, doc["meshes"][mesh], std::min(target_counts[mesh], most));
+    }
+
+    /**
      * @brief walks the node tree of the scene and adds the meshes it places
      */
     bool add_scene() {
         const json_t &nodes = doc["nodes"];
         const json_t &scenes = doc["scenes"];
+        numbers.assign(nodes.size(), ANIMATION_NONE);
+        placed.assign(nodes.size(), false);
+        skins.resize(doc["skins"].size());
+        for (size_t m = 0; m < doc["meshes"].size(); ++m) target_counts.push_back(gltf_target_count(doc["meshes"][m]));
 
         // the nodes at the top of the tree
         std::vector<size_t> roots;
@@ -860,75 +706,58 @@ struct reader_t {
             }
         } else if (nodes.size() > 0) {
             // no scene: every node that isn't the child of another
-            std::vector<bool> child(nodes.size(), false);
-            for (size_t i = 0; i < nodes.size(); ++i) {
-                const json_t &children = nodes[i]["children"];
-                for (size_t k = 0; k < children.size(); ++k) {
-                    size_t c;
-                    if (get_index(children[k], nodes.size(), &c)) child[c] = true;
-                }
-            }
-            for (size_t i = 0; i < nodes.size(); ++i) {
-                if (!child[i]) roots.push_back(i);
-            }
+            roots = nodes_without_parent();
         } else {
-            // neither scenes nor nodes, only meshes: each as it is
+            // neither scenes nor nodes, only meshes: each as it is, as if a node of its own had it
             for (size_t m = 0; m < doc["meshes"].size(); ++m) {
-                if (!add_mesh(m, identity())) return false;
+                json_t mesh, node;
+                mesh.kind = json_t::NUMBER;
+                mesh.number = static_cast<double>(m);
+                node.kind = json_t::OBJECT;
+                node.members.emplace_back("mesh", mesh);
+                made_up.push_back(node);
             }
-            return true;
+            for (size_t m = 0; m < made_up.size(); ++m) visited.push_back({&made_up[m], m, ANIMATION_NONE, mat4d_identity()});
         }
-
-        // glTF gives every node one place in the tree. a node listed again, also one that would close a cycle, is
-        // left out there, so the walk visits each node once at most
-        std::vector<bool> placed(nodes.size(), false);
-        struct visit_t {
-            size_t node;
-            matrix_t parent;
-        };
-        std::vector<visit_t> stack;
-        const auto push = [&](const size_t node, const matrix_t &parent) {
-            if (placed[node]) {
-                warn("node " + number_text(node) + " has more than one place in the node tree, only the first is used");
-                return;
+        if (!visit_nodes(roots, true)) return false;
+        const size_t in_scene = visited.size();
+        if (!skins.empty()) {
+            // bones can also be where they shouldn't be, outside of the scene. when all trees are done only circles are left
+            for (const size_t node : nodes_without_parent()) {
+                if (!placed[node]) visit_nodes({node}, false);
             }
-            placed[node] = true;
-            stack.push_back({node, parent});
-        };
-        for (size_t i = roots.size(); i-- > 0;) push(roots[i], identity());
+            for (size_t node = 0; node < nodes.size(); ++node) {
+                if (!placed[node]) visit_nodes({node}, false);
+            }
+        }
+        if (animation) describe_movement();
 
-        while (!stack.empty()) {
-            const visit_t visit = stack.back();
-            stack.pop_back();
-
-            const json_t &node = nodes[visit.node];
-            matrix_t local;
-            if (!node_matrix(node, visit.node, &local)) return false;
-            const matrix_t world = multiply(visit.parent, local);
-
-            if (!node["mesh"].is_null()) {
-                size_t mesh;
-                if (!get_index(node["mesh"], doc["meshes"].size(), &mesh)) return fail("node " + number_text(visit.node) + " names a mesh that doesn't exist");
-                const json_t &instancing = node["extensions"]["EXT_mesh_gpu_instancing"]["attributes"];
-                if (instancing.is_object()) {
-                    // the mesh once per instance, each moved by its own transform within the node
-                    std::vector<matrix_t> instances;
-                    if (!instance_matrices(instancing, visit.node, &instances)) return false;
-                    for (const matrix_t &instance : instances) {
-                        if (!add_mesh(mesh, multiply(world, instance))) return false;
-                    }
-                } else if (!add_mesh(mesh, world)) {
-                    return false;
+        for (size_t i = 0; i < in_scene; ++i) {
+            const json_t &node = *visited[i].json;
+            if (node["mesh"].is_null()) continue;
+            size_t mesh;
+            if (!get_index(node["mesh"], doc["meshes"].size(), &mesh)) return fail("node " + number_text(visited[i].index) + " names a mesh that doesn't exist");
+            place_t place = {static_cast<uint32_t>(i), animation ? mat4d_identity() : visited[i].place, nullptr, {}};
+            if (animation) {
+                const auto first = animation->weights.begin() + animation->nodes[i].first_weight;
+                place.weights.assign(first, first + animation->nodes[i].weight_count);
+            } else {
+                place.weights = weights_of(node, MAX_WEIGHTS);
+            }
+            const json_t &instancing = node["extensions"]["EXT_mesh_gpu_instancing"]["attributes"];
+            if (instancing.is_object()) {
+                // the mesh once per instance, each moved by its own transform within the node
+                std::vector<mat4d_t> instances;
+                if (!instance_matrices(instancing, visited[i].index, &instances)) return false;
+                const mat4d_t to_scene = place.transform;
+                for (const mat4d_t &instance : instances) {
+                    place.transform = mat4d_mul(to_scene, instance);
+                    if (!add_mesh(mesh, place)) return false;
                 }
+                continue;
             }
-
-            // the children in reverse, so the first comes off the stack first
-            const json_t &children = node["children"];
-            for (size_t k = children.size(); k-- > 0;) {
-                size_t child;
-                if (!get_index(children[k], nodes.size(), &child)) return fail("node " + number_text(visit.node) + " has a child that doesn't exist");
-                push(child, world);
-            }
+            if (!node["skin"].is_null()) place.skin = skin_of(node["skin"]);
+            if (!add_mesh(mesh, place)) return false;
         }
         return true;
     }
@@ -1374,7 +1203,7 @@ bool copy_out(const std::vector<T> &from, T **to) {
 }
 
 bool parse(const uint8_t *data, const size_t size, const std::string &directory, obj_model *model, material_library_t *library,
-           std::vector<std::string> *warnings, std::string *error, const size_t max_triangles) {
+           std::vector<std::string> *warnings, std::string *error, const size_t max_triangles, animation_t *animation) {
     // a .glb: a header, the JSON chunk and maybe a binary chunk
     const char *json_text = reinterpret_cast<const char *>(data);
     size_t json_size = size;
@@ -1426,7 +1255,7 @@ bool parse(const uint8_t *data, const size_t size, const std::string &directory,
         return false;
     }
 
-    reader_t reader{doc, directory, bin, bin_size, warnings, error, max_triangles, {}, {}, {}, 0, {}, {}, {}};
+    reader_t reader(doc, directory, bin, bin_size, warnings, error, max_triangles, animation);
 
     // extensions a file can't be read without: those OpenRast reads, those it can show the model without (saying
     // what is left out), and the others: compressed meshes, for example, can't be shown at all
@@ -1494,28 +1323,30 @@ bool parse(const uint8_t *data, const size_t size, const std::string &directory,
 } // namespace
 
 bool gltf_parse(const uint8_t *data, const size_t size, const std::string &directory, obj_model *model, material_library_t *library,
-                std::vector<std::string> *warnings, std::string *error, const size_t max_triangles) try {
+                std::vector<std::string> *warnings, std::string *error, const size_t max_triangles, animation_t *animation) {
     std::memset(model, 0, sizeof(*model));
     *library = material_library_t{};
+    if (animation) *animation = animation_t{};
     error->clear();
-    if (!parse(data, size, directory, model, library, warnings, error, std::min(max_triangles, GLTF_MAX_TRIANGLES))) {
-        *library = material_library_t{};
-        return false;
+    bool ok = false;
+    try {
+        ok = parse(data, size, directory, model, library, warnings, error, std::min(max_triangles, GLTF_MAX_TRIANGLES), animation);
+    } catch (const std::bad_alloc &) {
+        *error = "out of memory while reading the glTF file";
+    } catch (const std::length_error &) {
+        *error = "out of memory while reading the glTF file";
     }
-    return true;
-} catch (const std::bad_alloc &) {
-    *library = material_library_t{};
-    *error = "out of memory while reading the glTF file";
-    return false;
-} catch (const std::length_error &) {
-    *library = material_library_t{};
-    *error = "out of memory while reading the glTF file";
-    return false;
+    if (!ok) {
+        *library = material_library_t{};
+        if (animation) *animation = animation_t{};
+    }
+    return ok;
 }
 
-bool gltf_load(const char *path, obj_model *model, material_library_t *library, std::vector<std::string> *warnings, std::string *error) {
+bool gltf_load(const char *path, obj_model *model, material_library_t *library, std::vector<std::string> *warnings, std::string *error, animation_t *animation) {
     std::memset(model, 0, sizeof(*model));
     *library = material_library_t{};
+    if (animation) *animation = animation_t{};
     std::vector<uint8_t> bytes;
     try {
         if (!read_file(path, &bytes)) {
@@ -1526,7 +1357,7 @@ bool gltf_load(const char *path, obj_model *model, material_library_t *library, 
         *error = "out of memory while reading the glTF file";
         return false;
     }
-    return gltf_parse(bytes.data(), bytes.size(), directory_of(path), model, library, warnings, error);
+    return gltf_parse(bytes.data(), bytes.size(), directory_of(path), model, library, warnings, error, GLTF_MAX_TRIANGLES, animation);
 }
 
 } // namespace openrast

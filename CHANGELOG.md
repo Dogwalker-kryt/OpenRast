@@ -95,6 +95,11 @@ Each version's section is also the text of its GitHub release.
   `-cull on` leaves out all back faces, as `-cull` did and still does, `-cull off` none
 - glTF materials only show their front unless they say `doubleSided`, as the specification wants it. In the library it is
   `material_t::one_sided`
+- glTF models move: animations of their nodes, skins with any number of bones and morph targets. The window plays them, `k` stops
+  them, `,` and `.` go on step by step and `x` plays the next one. `-animation` picks one by its name or number and `-time` the
+  moment for a picture. In the library `mesh_load()` fills an `animation_t`, `animation_sample()` gives a `pose_t` for any moment,
+  and `renderer_t::pose_mesh()` puts the mesh into it on all threads, which takes 0.1 ms for a robot with 34,000 vertices.
+  Without them models used to show unbent, some in pieces; now they are at least in the pose the file has them in
 - Textures that end at their edges or get mirrored there instead of repeating, and pixel art whose texels stay squares up
   close, with smooth edges between them: the samplers of glTF files (`wrapS`, `wrapT`, and `magFilter` `NEAREST`) and
   `-clamp on` in MTL files. In the library every texture of a `material_t` has its `texture_sampler_t`

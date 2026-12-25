@@ -65,8 +65,11 @@ void print_usage() {
         "                     much of their light (default on, which is %.1f)\n"
         "  -metallic <0-1>    pbr: how metallic all materials are, instead of what they say (maps still vary it)\n"
         "  -roughness <0-1>   pbr: the same, from polished (0) to dull (1)\n"
+        "  -animation <what>  the name or the number of one of the animations in a glTF file, or off (default all those that\n"
+        "                     can play at the same time, which is the first when all of them move the same things)\n"
+        "  -time <seconds>    how far the animation has got: in a picture, or when the window opens (default 0)\n"
         "  -threads <n>       render threads, 0 = one per cpu core it may use (default 0)\n"
-        "  -bench <frames>    render frames during one camera turn and print frame times\n"
+        "  -bench <frames>    render frames during one camera turn and print frame times. an animation goes on by 1/60 s\n"
         "  -yaw <degrees>     turn the camera around the model (default 34.4)\n"
         "  -pitch <degrees>   look from above (> 0) or below (< 0), up to 88.8 (default 20.1)\n"
         "  -zoom <factor>     camera distance times factor, < 1 is closer (default 1)\n"
@@ -81,7 +84,8 @@ void print_usage() {
         "  t          next texture filter              a   msaa (smooth edges) on / off\n"
         "  l          next lights                      s   shadows on / off\n"
         "  f          floor on / off                   n   normal maps on / off\n"
-        "  p          screenshot (openrast-<date>-<time>.png)\n"
+        "  k          stop / go on with the animation  x   next animation\n"
+        "  , .        one step back / forward in it    p   screenshot (openrast-<date>-<time>.png)\n"
         "  q, esc     quit\n"
         "and for pbr:\n"
         "  e          next environment                 b   background off / sharp / blurred\n"
@@ -327,6 +331,19 @@ bool parse_args(const int argc, char **argv, application_t *state, bool *show_he
             state->bounces = static_cast<uint32_t>(bounces);
             pbr_wanted = true;
             ++i;
+        } else if (is("-animation")) {
+            if (!need_value("the name or the number of an animation, or off")) return false;
+            state->animation_name = value;
+            ++i;
+        } else if (is("-time")) {
+            float seconds = 0.0f;
+            if (!need_value("seconds")) return false;
+            if (!parse_float(value, 0.0f, 1e6f, &seconds)) {
+                log_error(ANSI_BOLD "-time" ANSI_RESET " needs seconds, " ANSI_BOLD "0" ANSI_RESET " or more, got " ANSI_BOLD "%s" ANSI_RESET, value);
+                return false;
+            }
+            state->animation_time = static_cast<double>(seconds);
+            ++i;
         } else if (is("-floor")) {
             state->show_floor = true;
         } else if (is("-threads")) {
@@ -423,7 +440,10 @@ int run(application_t *state, const int argc, char **argv) {
     }
 #endif
 
-    if (state->model_path && !load_model(state)) return -1;
+    if (state->model_path) {
+        state->renderer = std::make_unique<renderer_t>(state->threads);
+        if (!load_model(state)) return -1;
+    }
     if (state->environment_kind != ENVIRONMENT_STUDIO && !load_environment(state)) return -1;
 
     // -yaw and -pitch are already in the camera, the distance only exists now that the model is fitted
@@ -444,7 +464,6 @@ int run(application_t *state, const int argc, char **argv) {
     }
 
     if (state->has_model) {
-        state->renderer = std::make_unique<renderer_t>(state->threads);
         log_info("shading       " ANSI_BOLD "%s" ANSI_RESET ANSI_GRAY " · back face culling " ANSI_RESET "%s%s%s%s%s" ANSI_GRAY " · msaa " ANSI_RESET "%s"
                  ANSI_GRAY " · lights " ANSI_RESET "%s" ANSI_GRAY " · shadows " ANSI_RESET "%s%s%s%s%s%s%s%s",
                  shade_mode_name(state->settings.shade), culling_name(state->settings.culling),

@@ -182,6 +182,24 @@ library and builds the example against it, and checks that OpenRast draws the sa
   same render mesh.
 - Its JSON parser is tested on values, escapes, numbers beyond a double, nesting depth and the line and column of errors.
 
+## Models that move
+
+`test_animation.cpp`
+
+- 400 random models, with trees of nodes that turn, stretch and mirror, skins with up to 16 bones per vertex, morph targets,
+  instances and parts without normals, are written as `.glb` files and read back. At rest and in three random poses each, every
+  corner of every triangle has to be where a second, simple implementation in double puts it, to a few parts in ten million,
+  with its normal, its tangent, the normal of its face and the order of its corners. The same models read without the
+  animation have to look the same as at rest. Back at rest the mesh has to have the same bits as before.
+- Big models give the same bits on 1, 2, 3 and 5 threads as `mesh_pose()` on its own.
+- Clips are sampled at 24,000 moments between their keys, on them, before the first and after the last, against the formulas of the
+  glTF specification in double.
+- A small flag with a skin, a morph target and a clip gets one thing after the other broken, 31 in all, from a bone that doesn't
+  exist to keys that go back in time. Only what depends on it may stop moving, and there has to be a warning that says why.
+- What a file hides by giving it no size stays finite and has no normals, tangents point somewhere at right angles to theirs even
+  when a morph target turns those onto them, and mirrored twice is still mirrored once.
+- Closed boxes that move may leave out their back faces and ones that bend may not, in poses that mirror them too.
+
 ## Fuzzing
 
 Three [libFuzzer](https://llvm.org/docs/LibFuzzer.html) targets in `tests/fuzz/` feed random input to everything that reads
@@ -193,8 +211,8 @@ files, with AddressSanitizer and UBSan:
   MSAA, from near and far, with every lighting preset, with shadow maps of odd sizes, with soft shadows and bounced light, in
   front of a panorama with and without a ground, with glow, with bump maps read as heights and as normals, with cutouts and
   with see-through materials.
-- `gltf` reads a `.gltf` or `.glb` file, which the dictionary `tests/fuzz/gltf.dict` helps it put together, builds the mesh and
-  renders it the same ways.
+- `gltf` reads a `.gltf` or `.glb` file, which the dictionary `tests/fuzz/gltf.dict` helps it put together, builds the mesh, puts it
+  into a pose of its animations and renders it the same ways.
 
 They need Clang and its runtime libraries (`clang` and `libclang-rt-18-dev` on Ubuntu 24.04):
 

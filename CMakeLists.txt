@@ -68,6 +68,7 @@ set(OPENRAST_CORE_SOURCES
     src/rasterizer/vector/vec.c
     src/obj_parser/obj_parser.c
     src/render/mesh.cpp
+    src/render/animation.cpp
     src/render/lighting.cpp
     src/render/normal_map.cpp
     src/render/renderer.cpp
@@ -100,6 +101,8 @@ set(OPENRAST_CORE_SOURCES
     src/image/image.cpp
     src/image/hdr.cpp
     src/gltf/json.cpp
+    src/gltf/gltf_reader.cpp
+    src/gltf/gltf_animation.cpp
     src/gltf/gltf.cpp
 )
 
@@ -164,6 +167,7 @@ if(OPENRAST_BUILD_TESTS)
         tests/test_normal_map.cpp
         tests/test_obj.cpp
         tests/test_gltf.cpp
+        tests/test_animation.cpp
         tests/test_environment.cpp
         tests/test_pbr.cpp
         tests/test_background.cpp

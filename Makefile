@@ -29,7 +29,7 @@ GENERATOR  ?= $(if $(shell command -v ninja 2>/dev/null),Ninja,Unix Makefiles)
 
 BIN        := $(BUILD_DIR)/openrast
 GEN_MODELS := scripts/gen_test_models.py
-ALL_MODELS := $(addprefix $(MODELS_DIR)/,torus.obj cube.obj knot_100k.obj knot_400k.obj textured_torus.obj checker_plane.obj bumpy_torus.obj lattice_torus.obj material_spheres.obj room.obj neon_knot.obj glass_balls.obj)
+ALL_MODELS := $(addprefix $(MODELS_DIR)/,torus.obj cube.obj knot_100k.obj knot_400k.obj textured_torus.obj checker_plane.obj bumpy_torus.obj lattice_torus.obj material_spheres.obj room.obj neon_knot.obj glass_balls.obj jellyfish.glb)
 
 # the version in project() of CMakeLists.txt
 VERSION   ?= $(shell sed -n 's/^ *VERSION \([0-9.]*\)$$/\1/p' CMakeLists.txt)
@@ -65,7 +65,7 @@ rebuild: clean
 	$(MAKE) build
 
 # no prerequisite on the script on purpose, so your own models in models/ never get overwritten
-$(MODELS_DIR)/%.obj:
+$(MODELS_DIR)/%.obj $(MODELS_DIR)/%.glb:
 	python3 $(GEN_MODELS) $@
 
 models: $(ALL_MODELS)

@@ -16,6 +16,7 @@ The C++ names are in namespace `openrast`, which the tables and the text here le
 | --- | --- |
 | Draw a mesh | `renderer_t` and `renderer_t::render_mesh()` in `render/renderer.hpp`, `render_settings_t` |
 | Load a model | `mesh_load()` and `mesh_t` in `render/mesh.hpp`, for `.obj`, `.gltf` and `.glb`; step by step `obj_load()` in `obj_parser/obj_parser.h` and `materials_load()` in `render/material.hpp`, or `gltf_load()` in `gltf/gltf.hpp`, then `mesh_build()` |
+| Models that move | `animation_t`, `pose_t`, `animation_sample()` in `render/animation.hpp`, `renderer_t::pose_mesh()` |
 | Read JSON | `json_parse()` and `json_t` in `gltf/json.hpp` |
 | Place the camera | `camera_t`, `fit_model_matrix()`, `fit_camera_distance()`, `camera_orbit()` in `render/camera.hpp` |
 | Color and depth buffers | `FB2`, `DB`, `create_FB2()`, `write_ppm_FB2()` in `rasterizer/Framebuffer/Framebuffer.hpp` |
@@ -92,6 +93,40 @@ Several meshes go into one image with several `render_mesh()` calls: the first w
 `nullptr`. A call for a small mesh costs about as much as with one thread, the other threads only start when there is
 enough to draw. With MSAA the renderer keeps its samples between those calls, so the edges between the meshes are smooth too;
 draw into `fb` yourself only after the last call, because the renderer can't see such changes.
+
+## Models that move
+
+`mesh_load()` also reads what moves in a glTF file when it gets an `animation_t`: the nodes, skins and morph targets, and the
+clips the model can play. The mesh is always in one pose. `renderer_t::pose_mesh()` puts it into another one:
+
+```cpp
+openrast::mesh_t mesh;
+openrast::animation_t animation;
+if (!openrast::mesh_load("fox.glb", &mesh, &warnings, &error, &animation)) return false;
+const size_t walk = animation.find_clip("Walk"); // animation.clips.size() when there is none
+
+// for every frame
+openrast::pose_t pose = openrast::animation_rest(animation);
+if (walk < animation.clips.size()) {
+    openrast::animation_sample(animation, walk, std::fmod(seconds, animation.clips[walk].duration), &pose);
+}
+renderer.pose_mesh(animation, pose, &mesh);
+renderer.render_mesh(fb, db, &mesh, &model_matrix, &camera, &settings, &background);
+```
+
+- A `pose_t` is only numbers, so a program can change them before it uses them: `pose.nodes[animation.find_node("head")].rotation`
+  turns a head (`find_node()` gives `ANIMATION_NONE` when there is no such node), and `pose.weights` says how much of each morph
+  target there is, from `animation_node_t::first_weight` on for the node that has them.
+- `pose_mix()` goes from one pose to another, for example in half a second from walking to running: sample both clips, then
+  mix with a share that grows from 0 to 1.
+- Clips that move different things can be sampled into one pose one after the other. `animation_together()` lists the ones that
+  don't get in each other's way.
+- A model without anything that moves leaves the animation empty (`animation_t::empty()`), then `pose_mesh()` changes nothing.
+- Fit the camera once, not to every pose, or the model seems to stand still while everything else moves.
+  `fit_model_matrix()` takes the pose the mesh is in at that moment.
+- Shadow maps and soft shadows show the pose they were made with. Draw a shadow map again after `pose_mesh()`.
+- To see a model twice in different poses, pose it, draw it, and do both again: `render_mesh()` is done with the mesh when it
+  returns. A copy of the mesh works with the same `animation_t` too.
 
 ## Lights and shadows
 

@@ -213,6 +213,41 @@ void save_screenshot(const application_t *state) {
     }
 }
 
+/**
+ * @brief what the keys for the animation do without one
+ * @return whether there is one
+ */
+bool can_play(const application_t *state) {
+    if (state->plays.empty()) log_gtk("animation " ANSI_GRAY "(the model has none)" ANSI_RESET);
+    return !state->plays.empty();
+}
+
+/**
+ * @brief , and . stop the animation, and look at it step by step
+ */
+void step_animation(application_t *state, const double seconds) {
+    if (!can_play(state)) return;
+    state->playing = false;
+    state->animation_time += seconds;
+    // before its start it is at its end
+    const double length = play_length(state);
+    if (state->animation_time < 0.0) state->animation_time += length;
+    if (state->animation_time < 0.0) state->animation_time = 0.0;
+    log_gtk("animation at " ANSI_BOLD "%.2f s" ANSI_RESET ANSI_GRAY " of %.2f s" ANSI_RESET, length > 0.0 ? std::fmod(state->animation_time, length) : 0.0, length);
+}
+
+/**
+ * @brief x: the next one from its start
+ */
+void next_animation(application_t *state) {
+    if (!can_play(state)) return;
+    state->play = (state->play + 1) % state->plays.size();
+    state->animation_time = 0.0;
+    fit_model(state);
+    forget_soft_shadows(state);
+    log_gtk("animation " ANSI_BOLD "%s" ANSI_RESET ANSI_GRAY " (%.1f s)" ANSI_RESET, play_name(state).c_str(), play_length(state));
+}
+
 gboolean on_key(GtkEventControllerKey *, const guint keyval, guint, GdkModifierType, gpointer data) {
     application_t *state = app_state(data);
 
@@ -338,6 +373,24 @@ gboolean on_key(GtkEventControllerKey *, const guint keyval, guint, GdkModifierT
                     state->mesh.normal_mapped() ? "" : ANSI_GRAY " (the model has none)" ANSI_RESET);
             break;
 
+        case GDK_KEY_k:
+            if (!can_play(state)) return TRUE;
+            state->playing = !state->playing;
+            log_gtk("animation " ANSI_BOLD "%s" ANSI_RESET, state->playing ? "goes on" : "stopped");
+            break;
+
+        case GDK_KEY_comma:
+            step_animation(state, -ANIMATION_STEP);
+            break;
+
+        case GDK_KEY_period:
+            step_animation(state, ANIMATION_STEP);
+            break;
+
+        case GDK_KEY_x:
+            next_animation(state);
+            break;
+
         case GDK_KEY_f:
             state->show_floor = !state->show_floor;
             log_gtk("floor " ANSI_BOLD "%s" ANSI_RESET, state->show_floor ? "on" : "off");
@@ -375,6 +428,11 @@ gboolean realtime_tick(GtkWidget *widget, GdkFrameClock *clock, gpointer data) {
 
     if (state->has_model && state->spinning) {
         camera_orbit(&state->camera, state->camera.yaw + SPIN_SPEED * dt, state->camera.pitch);
+        state->needs_render = true;
+    }
+
+    if (model_moves(state)) {
+        state->animation_time += static_cast<double>(tick_us) / 1.0e6;
         state->needs_render = true;
     }
 
@@ -473,6 +531,7 @@ void activate(GtkApplication *, gpointer data) {
     gtk_window_set_child(GTK_WINDOW(state->window_), state->area_);
     gtk_window_present(GTK_WINDOW(state->window_));
 
+    state->playing = true;
     rasterize_frame(state);
     state->needs_render = false;
     // from now on a change of the light must not stop the picture
