@@ -128,12 +128,12 @@ Each version's section is also the text of its GitHub release.
   Xeon a frame of the torus takes 0.53 instead of 1.19 ms, the 100k triangle knot 2.1 instead of 3.1 ms, models with
   physically based shading 20 to 35 % less time. On an older Xeon with half as much cache per core, frames take 10 to 37 %
   less. The pictures stay the same to the bit
-- With physically based shading every pixel gets its color only once, however many surfaces lie behind each other there:
-  where that is the case OpenRast first finds out which triangle can be seen at every pixel, and then shades only those. A
-  frame inside of the Sponza building of the glTF sample models takes 22 instead of 50 ms on 4 cores of an Emerald Rapids
-  Xeon, other models with many layers take 10 to 35 % less time. The pictures stay the same to the bit without MSAA. With
-  it a few pixels at outlines change, nearly all by 1 of 255: the color a triangle gives a pixel doesn't depend on what is
-  in front of it any more
+- Every pixel gets its color only once, however many surfaces lie behind each other there: where that is the case OpenRast
+  first finds out which triangle can be seen at every pixel, and then shades only those. A frame inside of the Sponza
+  building of the glTF sample models takes 22 instead of 50 ms with physically based shading and 4 instead of 11 ms with
+  smooth shading on 4 cores of an Emerald Rapids Xeon, other models with many layers take 5 to 35 % less time. The pictures
+  stay the same to the bit without MSAA. With it a few pixels at outlines change with physically based shading, nearly all by
+  1 of 255: the color a triangle gives a pixel doesn't depend on what is in front of it any more
 - Big triangles are drawn faster: blocks of 8 × 8 pixels next to them are skipped at once, also without MSAA, and tiles of the
   screen they don't reach never hear of them. Frames of a box or a room take 5 to 19 % less time, with the same pictures to
   the bit

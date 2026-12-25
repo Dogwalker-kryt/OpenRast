@@ -32,7 +32,7 @@ flowchart TD
         bin --> tiles["draw_tile(): every thread its part of the picture"]
         direct --> fill["shade_and_fill(): facing, culling, bounds"]
         tiles --> fill
-        tiles -.->|pbr, many layers| visible["find_visible(): which triangle can be seen where<br/>render/visible_first.cpp"]
+        tiles -.->|many layers| visible["find_visible(): which triangle can be seen where<br/>render/visible_first.cpp"]
         visible -.-> raster
         fill --> raster["fill_triangle_shaded()<br/>rasterizer/simd/triangle_shaded_avx2.hpp"]
         raster --> shade["shaders<br/>render/shading.hpp, pbr.cpp, texture_sample.hpp"]
@@ -926,8 +926,8 @@ by another thread in the frame before, and with 4 threads frames of simple model
 
 The depth test keeps a triangle from getting colors where something nearer has been drawn before, but not where something
 nearer comes later. In the middle of a building most pixels are covered several times, and when the triangles come in any
-order a pixel changes its color about twice. With physically based shading the colors are most of the work. So
-`draw_tile_visible_first()` draws a tile in two steps:
+order a pixel changes its color about twice. The colors are most of the work, with physically based shading above all, but
+textures alone take longer than everything else too. So `draw_tile_visible_first()` draws a tile in two steps:
 
 1. **Which triangle can be seen where** (`find_visible()` in `src/render/visible_first.cpp`). It is the pixel loop from
    above with a shader that writes the number of its triangle instead of a color (`tile_owners_t`), for every sample with
@@ -952,8 +952,11 @@ triangles are big and up to 40 % longer when they are smaller than a pixel. So e
 triangles are sorted into the tiles their areas get added up (`tile_list_t::area`; a triangle that reaches several tiles
 covers those that lie inside of it completely, and as large a share of the others as of its bounding box), and when that is
 more than 1.2 times the area of the tile and a quarter of a pixel for every triangle, it is drawn in two steps. The numbers
-are from the times of single tiles in 22 scenes. Only physically based shading does this, the colors of the other modes are
-too cheap, and one thread without MSAA has no tiles.
+are from the times of single tiles in 22 scenes. They are for physically based shading and textures. Colors that are cheaper
+have to be saved more often before that pays: without textures it takes 1.6 times the area of the tile, and 2.2 times when
+every triangle has only one color and there are no shadows (`VISIBLE_FIRST` of the policies). Most of all it saves inside of
+a building where everything has textures: such a frame of Sponza takes 4 instead of 11 ms with 4 threads. One thread without
+MSAA has no tiles.
 
 A [shadow map](#shadows) needs no second step, and the nearest depth is the same in whatever order the triangles come. So its
 tiles follow the same rule, but there the triangles just get drawn from near to far (`draw_depth_near_to_far()`), and of most of

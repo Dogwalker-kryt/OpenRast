@@ -473,7 +473,7 @@ void take_triangles(const mesh_t &mesh, const size_t first, const size_t last, m
  * @brief a mesh gives the same colors and depths to the bit whether it gets drawn at once, in two parts (the second one meets
  *        the depths of the first), or with a call for every triangle, which draws them in order whatever is behind each other
  */
-void test_pictures() {
+void test_pictures(const shade_mode_t shade) {
     struct view_t {
         float distance, yaw, pitch;
     };
@@ -512,7 +512,7 @@ void test_pictures() {
         take_triangles(mesh, triangles / 3 + 1, triangles - 1, &second);
 
         render_settings_t settings;
-        settings.shade = SHADE_PBR;
+        settings.shade = shade;
         shadow_map_t map;
         for (const view_t &view : c.views) {
             camera_t camera;
@@ -557,7 +557,7 @@ void test_pictures() {
             }
         }
     }
-    CHECK(wrong == 0, "visible first: %d of %d pictures differ from those drawn triangle by triangle", wrong, pictures);
+    CHECK(wrong == 0, "visible first: %d of %d pictures with %s shading differ from those drawn triangle by triangle", wrong, pictures, shade_mode_name(shade));
 }
 
 /**
@@ -629,6 +629,6 @@ void run_visible_first_tests() {
     test_owners();
     test_order();
     test_farthest();
-    test_pictures();
+    for (const shade_mode_t shade : {SHADE_PBR, SHADE_SMOOTH, SHADE_FLAT}) test_pictures(shade);
     test_shadow_maps();
 }

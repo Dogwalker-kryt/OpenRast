@@ -431,6 +431,9 @@ __always_inline void flat_light(const frame_t &frame, const size_t triangle, con
 template <bool Shadow>
 struct flat_policy_t {
     static constexpr int N = Shadow ? 3 : 0;
+    static constexpr float VISIBLE_FIRST = Shadow ? 1.6f : 2.2f;
+    static constexpr int UV = 0;
+    texture_filter_t texture_filter() const { return FILTER_NEAREST; }
 
     __always_inline void load(const frame_t &frame, const uint32_t vertex, float *out) const {
         if constexpr (Shadow) load_shadow(frame, vertex, out);
@@ -460,6 +463,9 @@ template <bool VertexColor, bool Shadow>
 struct smooth_policy_t {
     using shader_t = phong_shader_t<VertexColor, Shadow>;
     static constexpr int N = shader_t::VARYINGS;
+    static constexpr float VISIBLE_FIRST = 1.6f;
+    static constexpr int UV = 0;
+    texture_filter_t texture_filter() const { return FILTER_NEAREST; }
     shader_t phong;
     const shader_t *unlit; // the same with the light of frame_t::unlit
 
@@ -501,7 +507,10 @@ template <bool VertexColor, bool Shadow>
 struct textured_flat_policy_t {
     using shader_t = textured_shader_t<false, VertexColor, Shadow>;
     static constexpr int N = shader_t::VARYINGS;
+    static constexpr float VISIBLE_FIRST = 1.2f;
+    static constexpr int UV = 0;
     texture_filter_t filter;
+    texture_filter_t texture_filter() const { return filter; }
     __m256 base_r, base_g, base_b; // uniform color / 255
 
     __always_inline void load(const frame_t &frame, const uint32_t vertex, float *out) const {
@@ -615,7 +624,10 @@ template <bool VertexColor, bool Shadow, bool NormalMap = false>
 struct textured_smooth_policy_t {
     using shader_t = textured_shader_t<true, VertexColor, Shadow, NormalMap>;
     static constexpr int N = shader_t::VARYINGS;
+    static constexpr float VISIBLE_FIRST = 1.2f;
+    static constexpr int UV = shader_t::UV;
     texture_filter_t filter;
+    texture_filter_t texture_filter() const { return filter; }
     __m256 base_r, base_g, base_b;
     const light8_t *light;
 
@@ -703,9 +715,10 @@ struct pbr_policy_t {
 };
 
 /**
- * @brief a policy with static constexpr float VISIBLE_FIRST has colors that take long: where the triangles of a tile cover it more
- *        than that many times, it gets drawn in two steps, see draw_tile_visible_first(). UV says where the texture coordinates
- *        are among its varyings, only used by meshes with cutouts
+ * @brief a policy with static constexpr float VISIBLE_FIRST has colors that take longer than finding out who is seen: where the
+ *        triangles of a tile cover it more than that many times, it gets drawn in two steps, see draw_tile_visible_first(). UV says
+ *        where the texture coordinates are among its varyings and texture_filter() how to read the textures, both only for meshes
+ *        with cutouts
  */
 template <typename Policy, typename = void>
 struct policy_visible_first {
