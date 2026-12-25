@@ -246,7 +246,7 @@ struct double_edges_t {
 /**
  * @brief the edge values of every sample, each one computed on its own with Base (float_edges_t or double_edges_t)
  * @note row() gives ev[s][k], edge k at sample s, and with msaa also the edges at the pixel centers when center
- *       isn't null. center_row() gives only those
+ *       isn't null. center_row() gives only those, with one sample too
  */
 template <int S, typename Base>
 struct per_sample_edges_t {
@@ -273,7 +273,11 @@ struct per_sample_edges_t {
     }
 
     __always_inline void center_row(const int32_t y, __m256 *out) const {
-        pixel_center.row(y, out);
+        if constexpr (S == 1) {
+            samples[0].row(y, out);
+        } else {
+            pixel_center.row(y, out);
+        }
     }
 };
 
@@ -378,20 +382,21 @@ struct any_size_edges_t {
 
 enum block_cover_t {
     BLOCK_OUTSIDE, // no sample of the block is inside the triangle
-    BLOCK_PARTIAL,
+    BLOCK_PARTIAL, // some may be
     BLOCK_INSIDE,  // every sample is
 };
 
 /**
- * @brief msaa: whether all samples of the pixels [x, x + 7] x [y, y + rows - 1] are inside the triangle, or none
+ * @brief whether all samples of the pixels in block are inside the triangle, or none
+ * @param reach how far the samples are from the pixel centers, 0 for one sample per pixel, MSAA_REACH for msaa
  * @note exact: the rectangle around the samples has its corners on the subpixel grid, where double holds the edge values
  *       exactly, and an edge function is linear, so its smallest and largest value in the rectangle are at the corners
  */
-__always_inline block_cover_t classify_block(const edge_setup_t &e, const int32_t x, const int32_t y, const int32_t rows) {
-    const double x0 = x + (0.5 - MSAA_REACH);
-    const double x1 = x + (7.5 + MSAA_REACH);
-    const double y0 = y + (0.5 - MSAA_REACH);
-    const double y1 = y + (rows - 0.5 + MSAA_REACH);
+__always_inline block_cover_t classify_block(const edge_setup_t &e, const pixel_rect_t &block, const float reach) {
+    const double x0 = block.min_x + (0.5 - static_cast<double>(reach));
+    const double x1 = block.max_x + (0.5 + static_cast<double>(reach));
+    const double y0 = block.min_y + (0.5 - static_cast<double>(reach));
+    const double y1 = block.max_y + (0.5 + static_cast<double>(reach));
     const __m256d cx = _mm256_setr_pd(x0, x1, x0, x1);
     const __m256d cy = _mm256_setr_pd(y0, y0, y1, y1);
 
@@ -609,7 +614,7 @@ struct shader_layers<Shader, std::void_t<decltype(Shader::LAYERS)>> {
  * @tparam S samples per pixel, 1 or MSAA_SAMPLES
  * @param left where the first block of 8 pixels starts, see fill_triangle_shaded()
  * @param whole all 8 pixels of every block may be written, those that aren't drawn with what they have
- * @param classify_blocks msaa: look for blocks that are all inside or outside first, only pays off for bigger triangles
+ * @param classify_blocks look for blocks that are all inside or outside first, only pays off for bigger triangles
  */
 template <int N, int S, typename Edges, bool Cut, typename Shader>
 inline void fill_triangle_core(const sample_target_t &target, const raster_triangle_t<N> &tri, const int i1, const int i2, const float area,
@@ -685,6 +690,8 @@ inline void fill_triangle_core(const sample_target_t &target, const raster_trian
         }
     }
 
+    // with one sample per pixel and in float the edge values take no longer than a second way without them
+    constexpr bool INSIDE_COUNTS = S > 1 || std::is_same_v<Edges, per_sample_edges_t<S, double_edges_t>>;
     const __m256i lane_index = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
     const __m256 one = _mm256_set1_ps(1.0f);
     [[maybe_unused]] const __m256 zero = _mm256_setzero_ps();
@@ -696,13 +703,13 @@ inline void fill_triangle_core(const sample_target_t &target, const raster_trian
         for (int32_t tile_x = left; tile_x <= bounds.max_x; tile_x += 8) {
             const __m256i valid = _mm256_cmpgt_epi32(_mm256_set1_epi32(bounds.max_x - tile_x + 1), lane_index);
 
-            // msaa: blocks that are all inside or all outside are known without looking at the samples, which
+            // blocks that are all inside or all outside are known without looking at the samples, which
             // saves most of the work for big triangles
             [[maybe_unused]] bool all_inside = false;
-            if (S > 1 && !OWNED && classify_blocks) {
-                const block_cover_t cover = classify_block(edges, tile_x, tile_y, rows);
+            if (!OWNED && classify_blocks) {
+                const block_cover_t cover = classify_block(edges, {tile_x, tile_y, tile_x + 7, tile_y + rows - 1}, S > 1 ? MSAA_REACH : 0.0f);
                 if (cover == BLOCK_OUTSIDE) continue;
-                all_inside = cover == BLOCK_INSIDE;
+                all_inside = INSIDE_COUNTS && cover == BLOCK_INSIDE;
             }
             edge_values.begin_tile(tile_x);
 
@@ -719,16 +726,16 @@ inline void fill_triangle_core(const sample_target_t &target, const raster_trian
                     if (_mm256_testz_si256(any_pass, any_pass)) continue;
                 }
 
-                // ev[s][0] is ev01, [1] ev12, [2] ev20 at sample s, center the same at the pixel centers (msaa only)
+                // ev[s][0] is ev01, [1] ev12, [2] ev20 at sample s, center the same at the pixel centers
                 __m256 ev[S][3];
                 [[maybe_unused]] __m256 center[3];
                 __m256i coverage[S];
-                if (S > 1 && all_inside) {
+                if (INSIDE_COUNTS && all_inside) {
                     edge_values.center_row(y, center);
                     for (int s = 0; s < S; ++s) {
                         coverage[s] = valid;
-                        // never read when all samples are inside, set anyway so the compiler can see that ev is
-                        // always initialized (with big shaders inlined, gcc can't tell)
+                        // with msaa never read when all samples are inside, set anyway so the compiler can see that ev
+                        // is always initialized (with big shaders inlined, gcc can't tell)
                         for (int k = 0; k < 3; ++k) ev[s][k] = center[k];
                     }
                 } else {
@@ -896,8 +903,8 @@ template <int S, bool Cut, int N, typename Shader>
 inline void fill_triangle_edges(const sample_target_t &target, const raster_triangle_t<N> &tri, const int i1, const int i2, const float area,
                                 const edge_setup_t &edges, const pixel_rect_t &bounds, const int32_t left, const bool whole, const float extent,
                                 const Shader &shader) {
-    // below that a triangle hardly ever has a block all inside, the test would cost more than it saves
-    const bool classify_blocks = extent >= 16.0f;
+    // below that a triangle has few blocks that are all inside or outside, the test would cost more than it saves
+    const bool classify_blocks = extent >= (S > 1 ? 16.0f : 48.0f);
     if constexpr (Cut || shader_owned<Shader>::value || shader_layers<Shader>::value) {
         fill_triangle_core<N, S, any_size_edges_t<S>, Cut>(target, tri, i1, i2, area, edges, bounds, left, whole, classify_blocks, shader);
     } else {

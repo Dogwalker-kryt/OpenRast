@@ -134,6 +134,9 @@ Each version's section is also the text of its GitHub release.
   Xeon, other models with many layers take 10 to 35 % less time. The pictures stay the same to the bit without MSAA. With
   it a few pixels at outlines change, nearly all by 1 of 255: the color a triangle gives a pixel doesn't depend on what is
   in front of it any more
+- Big triangles are drawn faster: blocks of 8 × 8 pixels next to them are skipped at once, also without MSAA, and tiles of the
+  screen they don't reach never hear of them. Frames of a box or a room take 5 to 19 % less time, with the same pictures to
+  the bit
 - Pixels get written 8 at once, those that don't change with what they had, instead of with AVX2's masked stores, which
   take 12 cycles on AMD's Zen 3 and Zen 4. On an EPYC with Zen 4 frames take 3 to 18 % less time, on Intel nothing changes
 - Models load about twice as fast with less than half the memory: the 400k triangle knot in 150 instead of 280 ms,

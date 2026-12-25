@@ -1013,15 +1013,14 @@ __always_inline void shade_and_fill(const frame_t &frame, const Policy &policy, 
 
 /**
  * @brief area, culling and pixel bounds of a screen space triangle, without drawing it
- * @param twice gets its area times 2
+ * @param area gets what triangle_area_exact() says: twice as much, and negative for one that is wound the other way round
  * @return false when it has no area, gets culled or covers no pixel center inside rect
  */
 __always_inline bool visible_bounds(const frame_t &frame, const size_t triangle, const vec4f_t s0, const vec4f_t s1, const vec4f_t s2,
-                                    const pixel_rect_t &rect, pixel_rect_t *bounds, float *twice) {
-    const double area = openrast::simd::triangle_area_exact(s0.x, s0.y, s1.x, s1.y, s2.x, s2.y);
-    *twice = static_cast<float>(std::fabs(area));
-    if (!(std::fabs(area) > 0.0)) return false;
-    if (is_hidden(frame, triangle, (area > 0.0) != frame.mirrored)) return false;
+                                    const pixel_rect_t &rect, pixel_rect_t *bounds, double *area) {
+    *area = openrast::simd::triangle_area_exact(s0.x, s0.y, s1.x, s1.y, s2.x, s2.y);
+    if (!(std::fabs(*area) > 0.0)) return false;
+    if (is_hidden(frame, triangle, (*area > 0.0) != frame.mirrored)) return false;
     return openrast::simd::triangle_pixel_bounds(s0.x, s0.y, s1.x, s1.y, s2.x, s2.y, rect, bounds, frame.sample_reach);
 }
 
@@ -1230,6 +1229,7 @@ struct tile_grid_t {
 template <typename Policy>
 struct bin_sink_t {
     static_assert(Policy::N <= MAX_VARYINGS, "raise MAX_VARYINGS");
+    static constexpr bool AREAS = policy_visible_first<Policy>::value || policy_near_to_far<Policy>::value;
 
     const frame_t &frame;
     const tile_grid_t &grid;
@@ -1239,15 +1239,15 @@ struct bin_sink_t {
     __always_inline void mesh_triangle(const size_t triangle, const uint32_t *corner) {
         const vec4f_t s0 = screen[corner[0]], s1 = screen[corner[1]], s2 = screen[corner[2]];
         pixel_rect_t bounds;
-        float twice;
-        if (!visible_bounds(frame, triangle, s0, s1, s2, grid.screen, &bounds, &twice)) return;
-        add(static_cast<uint32_t>(triangle), bounds, twice, s0, s1, s2);
+        double area;
+        if (!visible_bounds(frame, triangle, s0, s1, s2, grid.screen, &bounds, &area)) return;
+        add(static_cast<uint32_t>(triangle), bounds, area, s0, s1, s2);
     }
 
     void clipped_triangle(const size_t triangle, const vec4f_t s0, const vec4f_t s1, const vec4f_t s2, const float *const *var) {
         pixel_rect_t bounds;
-        float twice;
-        if (!visible_bounds(frame, triangle, s0, s1, s2, grid.screen, &bounds, &twice)) return;
+        double area;
+        if (!visible_bounds(frame, triangle, s0, s1, s2, grid.screen, &bounds, &area)) return;
 
         clipped_triangle_t &out = chunk.clipped.emplace_back();
         out.screen[0] = s0;
@@ -1257,36 +1257,61 @@ struct bin_sink_t {
             for (int i = 0; i < Policy::N; ++i) out.var[k][i] = var[k][i];
         }
         out.triangle = static_cast<uint32_t>(triangle);
-        add(CLIPPED_BIT | static_cast<uint32_t>(chunk.clipped.size() - 1), bounds, twice, s0, s1, s2);
+        add(CLIPPED_BIT | static_cast<uint32_t>(chunk.clipped.size() - 1), bounds, area, s0, s1, s2);
     }
 
-    __always_inline void add(const uint32_t entry, const pixel_rect_t &bounds, const float twice, const vec4f_t s0, const vec4f_t s1, const vec4f_t s2) {
+    /**
+     * @param area of the triangle, from visible_bounds()
+     */
+    __always_inline void add(const uint32_t entry, const pixel_rect_t &bounds, const double area, const vec4f_t s0, const vec4f_t s1, const vec4f_t s2) {
         // bounds are clamped to the screen, never negative
-        const int32_t tx0 = bounds.min_x >> grid.shift;
-        const int32_t tx1 = bounds.max_x >> grid.shift;
-        const int32_t ty0 = bounds.min_y >> grid.shift;
-        const int32_t ty1 = bounds.max_y >> grid.shift;
-        // a triangle in one tile covers its area there, in one of several a part of what it has in common with the box around it
-        constexpr bool AREAS = policy_visible_first<Policy>::value || policy_near_to_far<Policy>::value;
-        const bool several = tx0 != tx1 || ty0 != ty1;
-        float density = 0.0f;
-        if (AREAS && several) {
-            const float width = std::max({s0.x, s1.x, s2.x}) - std::min({s0.x, s1.x, s2.x}), height = std::max({s0.y, s1.y, s2.y}) - std::min({s0.y, s1.y, s2.y});
-            density = 0.5f * twice / (width * height);
+        const pixel_rect_t tiles = {bounds.min_x >> grid.shift, bounds.min_y >> grid.shift, bounds.max_x >> grid.shift, bounds.max_y >> grid.shift};
+        if (tiles.min_x == tiles.max_x && tiles.min_y == tiles.max_y) {
+            add_to_tile(tiles.min_x, tiles.min_y, entry, 0.5f * static_cast<float>(std::fabs(area)));
+        } else {
+            add_to_tiles(tiles, entry, bounds, area, s0, s1, s2);
         }
-        for (int32_t ty = ty0; ty <= ty1; ++ty) {
-            for (int32_t tx = tx0; tx <= tx1; ++tx) {
-                const size_t tile = static_cast<size_t>(ty) * grid.tiles_x + tx;
-                tile_list_t &list = chunk.tiles[tile];
-                if (list.entries.empty()) chunk.used.push_back(static_cast<uint32_t>(tile));
-                list.entries.push_back(entry);
-                if (AREAS && !several) list.area += 0.5f * twice;
-                if (AREAS && several) {
-                    const int32_t x0 = tx << grid.shift, y0 = ty << grid.shift, last = (1 << grid.shift) - 1;
-                    const int32_t columns = std::min(bounds.max_x, x0 + last) - std::max(bounds.min_x, x0) + 1;
-                    const int32_t rows = std::min(bounds.max_y, y0 + last) - std::max(bounds.min_y, y0) + 1;
-                    list.area += density * static_cast<float>(columns * rows);
+    }
+
+    /**
+     * @param area how many pixels of the tile the triangle covers
+     */
+    __always_inline void add_to_tile(const int32_t x, const int32_t y, const uint32_t entry, const float area) {
+        const size_t tile = static_cast<size_t>(y) * static_cast<size_t>(grid.tiles_x) + static_cast<size_t>(x);
+        tile_list_t &list = chunk.tiles[tile];
+        if (list.entries.empty()) chunk.used.push_back(static_cast<uint32_t>(tile));
+        list.entries.push_back(entry);
+        if (AREAS) list.area += area;
+    }
+
+    /**
+     * @brief a triangle with tiles.max_x - tiles.min_x + 1 tiles side by side in the box around it, and so on. it doesn't reach those in
+     *        the corners of the box, and a big one covers some completely
+     */
+    __attribute__((noinline)) void add_to_tiles(const pixel_rect_t &tiles, const uint32_t entry, const pixel_rect_t &bounds, const double area,
+                                                const vec4f_t s0, const vec4f_t s1, const vec4f_t s2) {
+        // of a tile that it covers in part, about as much as of the whole box
+        const float width = std::max({s0.x, s1.x, s2.x}) - std::min({s0.x, s1.x, s2.x}), height = std::max({s0.y, s1.y, s2.y}) - std::min({s0.y, s1.y, s2.y});
+        const float share = 0.5f * static_cast<float>(std::fabs(area)) / (width * height);
+        // it reaches every tile of a box that is only one tile wide or high
+        const bool has_corners = tiles.min_x != tiles.max_x && tiles.min_y != tiles.max_y;
+        openrast::simd::edge_setup_t edges;
+        if (has_corners) {
+            const vec4f_t &a = area < 0.0 ? s2 : s1, &b = area < 0.0 ? s1 : s2;
+            openrast::simd::setup_edges(_mm_setr_ps(s0.x, a.x, b.x, s0.x), _mm_setr_ps(s0.y, a.y, b.y, s0.y), edges);
+        }
+
+        for (int32_t y = tiles.min_y; y <= tiles.max_y; ++y) {
+            for (int32_t x = tiles.min_x; x <= tiles.max_x; ++x) {
+                const pixel_rect_t part = {std::max(bounds.min_x, x << grid.shift), std::max(bounds.min_y, y << grid.shift),
+                                           std::min(bounds.max_x, ((x + 1) << grid.shift) - 1), std::min(bounds.max_y, ((y + 1) << grid.shift) - 1)};
+                float covered = share;
+                if (has_corners) {
+                    const openrast::simd::block_cover_t cover = openrast::simd::classify_block(edges, part, frame.sample_reach);
+                    if (cover == openrast::simd::BLOCK_OUTSIDE) continue;
+                    if (cover == openrast::simd::BLOCK_INSIDE) covered = 1.0f;
                 }
+                add_to_tile(x, y, entry, covered * static_cast<float>((part.max_x - part.min_x + 1) * (part.max_y - part.min_y + 1)));
             }
         }
     }

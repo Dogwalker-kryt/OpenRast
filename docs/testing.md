@@ -24,6 +24,8 @@ library and builds the example against it, and checks that OpenRast draws the sa
 
 - Randomly jittered triangle grids and fans around a shared vertex cover every pixel exactly once, on both the float and
   the double path, and every MSAA sample too.
+- What is said about whole blocks of pixels, all inside of a triangle or all outside, is compared with every sample in them, in
+  whole numbers. A triangle gets into the list of every tile it covers a sample of, and big ones not into those next to them.
 - Tiles of every width from 1 to 40 pixels, with memory around them that crashes the test when anything touches it, get the
   same pixels whether 8 of them are written at once or only those a triangle covers.
 - Interpolation is perspective-correct, and a floor reaching behind the camera is clipped correctly.

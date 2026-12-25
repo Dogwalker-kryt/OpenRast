@@ -316,6 +316,62 @@ static void test_watertight_fan(const char *name, const float cx, const float cy
 }
 
 /**
+ * @brief blocks of all sizes in and around triangles of all sizes: what classify_block() says about them against every sample
+ *        there, one by one
+ */
+static void test_blocks(const char *name, const int samples, const uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> unit(0.0f, 1.0f);
+    const float reach = samples > 1 ? openrast::simd::MSAA_REACH : 0.0f;
+    int found[3] = {0, 0, 0}, wrong[3] = {0, 0, 0}, none = 0;
+    for (int round = 0; round < 20000; ++round) {
+        // up to 4096 pixels, every second one with corners in the middle of pixels
+        const float size = std::exp2(1.0f + 11.0f * unit(rng));
+        const float from_x = std::round(3000.0f * unit(rng)) - 1000.0f, from_y = std::round(3000.0f * unit(rng)) - 1000.0f;
+        float x[3], y[3];
+        for (int k = 0; k < 3; ++k) {
+            const float step = round % 2 == 0 ? 1.0f : 16.0f;
+            x[k] = openrast::simd::snap_to_subpixel(from_x + std::round(size * unit(rng) * step) / step + 0.5f);
+            y[k] = openrast::simd::snap_to_subpixel(from_y + std::round(size * unit(rng) * step) / step + 0.5f);
+        }
+        const double area = openrast::simd::triangle_area_exact(x[0], y[0], x[1], y[1], x[2], y[2]);
+        if (area == 0.0) continue;
+        const int second = area < 0.0 ? 2 : 1, third = 3 - second;
+        openrast::simd::edge_setup_t edges;
+        openrast::simd::setup_edges(_mm_setr_ps(x[0], x[second], x[third], x[0]), _mm_setr_ps(y[0], y[second], y[third], y[0]), edges);
+        const exact_triangle_t exact(x, y);
+
+        const int32_t block_x = static_cast<int32_t>(from_x + size * unit(rng)) - 4, block_y = static_cast<int32_t>(from_y + size * unit(rng)) - 4;
+        const int32_t longest = round % 8 == 0 ? 64 : 8;
+        const pixel_rect_t block = {block_x, block_y, block_x + static_cast<int32_t>(rng() % longest), block_y + static_cast<int32_t>(rng() % longest)};
+        int count = 0, inside = 0;
+        for (int32_t py = block.min_y; py <= block.max_y; ++py) {
+            for (int32_t px = block.min_x; px <= block.max_x; ++px) {
+                for (int s = 0; s < samples; ++s) {
+                    const int64_t to_x = samples > 1 ? std::lround(openrast::simd::MSAA_SAMPLE_X[s] * 16.0f) : 0;
+                    const int64_t to_y = samples > 1 ? std::lround(openrast::simd::MSAA_SAMPLE_Y[s] * 16.0f) : 0;
+                    inside += exact.inside(px * 16 + 8 + to_x, py * 16 + 8 + to_y);
+                    ++count;
+                }
+            }
+        }
+        const openrast::simd::block_cover_t cover = openrast::simd::classify_block(edges, block, reach);
+        ++found[cover];
+        none += inside == 0;
+        wrong[0] += cover == openrast::simd::BLOCK_OUTSIDE && inside != 0;
+        wrong[1] += cover == openrast::simd::BLOCK_INSIDE && inside != count;
+        // with one sample per pixel the corners it looks at are samples themselves
+        wrong[2] += samples == 1 && inside == count && cover != openrast::simd::BLOCK_INSIDE;
+    }
+    CHECK(wrong[0] == 0 && wrong[1] == 0 && wrong[2] == 0, "%s: %d blocks aren't all outside, %d aren't all inside, %d are but it doesn't know", name,
+          wrong[0], wrong[1], wrong[2]);
+    CHECK(found[openrast::simd::BLOCK_INSIDE] > 500 && found[openrast::simd::BLOCK_PARTIAL] > 2000, "%s: only %d blocks inside, %d at edges", name,
+          found[openrast::simd::BLOCK_INSIDE], found[openrast::simd::BLOCK_PARTIAL]);
+    // most of those that nothing of the triangle is in lie all on the outer side of one edge
+    CHECK(found[openrast::simd::BLOCK_OUTSIDE] > none * 9 / 10, "%s: found %d of %d blocks outside", name, found[openrast::simd::BLOCK_OUTSIDE], none);
+}
+
+/**
  * @brief hands the first varying through as raw float bits, so the test can read back the exact value
  */
 struct passthrough_shader_t {
@@ -1385,6 +1441,7 @@ void run_raster_tests() {
         test_watertight_grid("big grid, random", 1400, 900, 0.0f, 300 + seed);
         test_watertight_grid("big grid, half pixel corners", 1400, 900, 0.5f, 400 + seed);
         test_watertight_grid("huge grid, random", 2000, 1500, 0.0f, 500 + seed);
+        test_watertight_grid("huge grid, half pixel corners", 2000, 1500, 0.5f, 550 + seed);
     }
     test_watertight_fan("small fan around a pixel center", 20.5f, 19.5f, 30.0f);
     test_watertight_fan("small fan around a pixel corner", 20.0f, 19.0f, 30.0f);
@@ -1403,6 +1460,8 @@ void run_raster_tests() {
     test_watertight_fan("small fan around a sample", 20.5f - 0.125f, 19.5f - 0.375f, 30.0f, 4);
     test_watertight_fan("huge fan around a pixel center", 20.5f, 19.5f, 1000.0f, 4);
     test_watertight_fan("huge fan around a sample", 20.5f + 0.375f, 19.5f - 0.125f, 1000.0f, 4);
+    test_blocks("blocks", 1, 1101);
+    test_blocks("blocks with msaa", 4, 1102);
     test_tiles_of_every_width<1, flat_shader_t>("triangles", 1001);
     test_tiles_of_every_width<1, depth_probe_t>("depth maps", 1002);
     test_tiles_of_every_width<openrast::simd::MSAA_SAMPLES, flat_shader_t>("triangles with msaa", 1003);

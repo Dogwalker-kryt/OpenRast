@@ -4,6 +4,7 @@
  * shadow maps, which have no colors but get drawn from near to far too.
  */
 
+#include "../src/render/renderer_detail.hpp"
 #include "../src/render/visible_first.hpp"
 #include "../src/render/camera.hpp"
 #include "../src/render/material.hpp"
@@ -44,6 +45,109 @@ pixel_rect_t random_tile(std::mt19937 &rng, const int32_t width, const int32_t h
 }
 
 // ---- the parts ----
+
+/**
+ * @brief the smallest policy that wants to know how much of a tile its triangles cover
+ */
+struct depth_only_policy_t {
+    static constexpr int N = 0;
+    static constexpr float NEAR_TO_FAR = 1.0f;
+};
+
+/**
+ * @brief a triangle gets into the list of every tile it covers a sample of, once. when the box around it is several tiles wide and
+ *        high, it doesn't get into those that lie on the outer side of one of its edges
+ */
+void test_tiles() {
+    std::mt19937 rng(19);
+    int missing = 0, needless = 0, more_than_once = 0, listed = 0, in_boxes = 0;
+    int full = 0, wrong_full = 0, single = 0, wrong_single = 0, wrong = 0;
+    double pixels_covered = 0.0, pixels_expected = 0.0;
+    for (int round = 0; round < 400; ++round) {
+        const bool msaa = round % 2 == 1;
+        const pixel_rect_t screen = {0, 0, random_int(rng, 40, 260), random_int(rng, 40, 200)};
+        const tile_grid_t grid = tile_grid_t::make(screen);
+        frame_t frame{};
+        frame.sample_reach = msaa ? openrast::simd::MSAA_REACH : 0.0f;
+
+        // from a few pixels to several times the screen
+        const float size = std::exp2(static_cast<float>(random_int(rng, 2, 10)));
+        std::uniform_real_distribution<float> around(-size, size);
+        const float middle_x = static_cast<float>(random_int(rng, 0, screen.max_x)), middle_y = static_cast<float>(random_int(rng, 0, screen.max_y));
+        vec4f_t corners[3];
+        float x[3], y[3];
+        for (int k = 0; k < 3; ++k) {
+            x[k] = openrast::simd::snap_to_subpixel(middle_x + around(rng));
+            y[k] = openrast::simd::snap_to_subpixel(middle_y + around(rng));
+            corners[k] = {x[k], y[k], 0.0f, 1.0f};
+        }
+        bin_chunk_t chunk;
+        chunk.reset(grid.count());
+        const uint32_t indexes[3] = {0, 1, 2};
+        bin_sink_t<depth_only_policy_t>{frame, grid, chunk, corners}.mesh_triangle(0, indexes);
+
+        const exact_triangle_t exact(x, y);
+        pixel_rect_t box = {1, 1, 0, 0};
+        openrast::simd::triangle_pixel_bounds(x[0], y[0], x[1], y[1], x[2], y[2], screen, &box, frame.sample_reach);
+        const bool corners_of_box = box.min_x >> grid.shift != box.max_x >> grid.shift && box.min_y >> grid.shift != box.max_y >> grid.shift;
+        for (size_t tile = 0; tile < grid.count(); ++tile) {
+            const pixel_rect_t rect = grid.tile_rect(tile);
+            int covered = 0;
+            bool outer[3] = {true, true, true}; // of which edge all samples of the tile are on the outer side
+            for (int32_t py = rect.min_y; py <= rect.max_y; ++py) {
+                for (int32_t px = rect.min_x; px <= rect.max_x; ++px) {
+                    for (int s = 0; s < (msaa ? MSAA_SAMPLES : 1); ++s) {
+                        const int64_t at_x = px * 16 + 8 + (msaa ? std::lround(openrast::simd::MSAA_SAMPLE_X[s] * 16.0f) : 0);
+                        const int64_t at_y = py * 16 + 8 + (msaa ? std::lround(openrast::simd::MSAA_SAMPLE_Y[s] * 16.0f) : 0);
+                        covered += exact.inside(at_x, at_y);
+                        for (int k = 0; k < 3; ++k) outer[k] = outer[k] && !exact.inside_of(k, at_x, at_y);
+                    }
+                }
+            }
+            const size_t entries = chunk.tiles[tile].entries.size();
+            missing += covered > 0 && entries == 0;
+            more_than_once += entries > 1;
+            // with msaa the box around the samples of a tile is a bit larger than they are, so an edge may just touch it
+            needless += entries > 0 && !msaa && corners_of_box && (outer[0] || outer[1] || outer[2]);
+            listed += entries > 0;
+            if (!msaa && entries > 0) {
+                const float area = chunk.tiles[tile].area, pixels = static_cast<float>((rect.max_x - rect.min_x + 1) * (rect.max_y - rect.min_y + 1));
+                const bool all = static_cast<float>(covered) == pixels && corners_of_box;
+                full += all;
+                wrong_full += all && area != pixels;
+                // one that lies in a single tile, not a part of it
+                const bool alone = rect.min_x * 16 <= std::min({exact.x[0], exact.x[1], exact.x[2]}) && rect.max_x * 16 + 16 >= std::max({exact.x[0], exact.x[1], exact.x[2]}) &&
+                                   rect.min_y * 16 <= std::min({exact.y[0], exact.y[1], exact.y[2]}) && rect.max_y * 16 + 16 >= std::max({exact.y[0], exact.y[1], exact.y[2]});
+                const int64_t twice = (exact.x[1] - exact.x[0]) * (exact.y[2] - exact.y[0]) - (exact.y[1] - exact.y[0]) * (exact.x[2] - exact.x[0]);
+                single += alone;
+                wrong_single += alone && area != static_cast<float>(twice) / 512.0f;
+                wrong += !(area > 0.0f && area <= pixels);
+                pixels_covered += covered;
+                pixels_expected += area;
+            }
+            in_boxes += box.min_x <= box.max_x && rect.max_x >= box.min_x && rect.min_x <= box.max_x && rect.max_y >= box.min_y && rect.min_y <= box.max_y;
+        }
+    }
+    CHECK(missing == 0 && more_than_once == 0, "tiles: %d with a triangle that isn't in their list, %d that have one twice", missing, more_than_once);
+    CHECK(needless == 0, "tiles: %d have a triangle that lies on the other side of an edge", needless);
+    CHECK(listed > 1000 && listed < in_boxes * 3 / 4, "tiles: %d lists for %d tiles in boxes around triangles", listed, in_boxes);
+    CHECK(full > 100 && wrong_full == 0, "tiles: %d of %d that are covered completely count as something else", wrong_full, full);
+    CHECK(single > 20 && wrong_single == 0, "tiles: %d of %d triangles in a single tile have another area", wrong_single, single);
+    CHECK(wrong == 0 && std::fabs(pixels_expected / pixels_covered - 1.0) < 0.2, "tiles: %.0f pixels covered and %.0f expected, %d areas can't be",
+          pixels_covered, pixels_expected, wrong);
+
+    // half of a square: of the tiles along its diagonal it covers half as well
+    const tile_grid_t grid = tile_grid_t::make({0, 0, 255, 255});
+    const frame_t frame{};
+    bin_chunk_t chunk;
+    chunk.reset(grid.count());
+    const vec4f_t corners[3] = {{0.0f, 0.0f, 0.0f, 1.0f}, {256.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 256.0f, 0.0f, 1.0f}};
+    const uint32_t indexes[3] = {0, 1, 2};
+    bin_sink_t<depth_only_policy_t>{frame, grid, chunk, corners}.mesh_triangle(0, indexes);
+    float area = 0.0f;
+    for (const tile_list_t &list : chunk.tiles) area += list.area;
+    CHECK(area == 32768.0f, "tiles: half of a square covers %g pixels", static_cast<double>(area));
+}
 
 /**
  * @brief the rectangle around everything that was marked
@@ -520,6 +624,7 @@ void test_shadow_maps() {
  * @brief first what can be seen, then the colors
  */
 void run_visible_first_tests() {
+    test_tiles();
     test_marks();
     test_owners();
     test_order();

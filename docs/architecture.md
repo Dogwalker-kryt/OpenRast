@@ -355,6 +355,13 @@ checks it on jittered grids and fans around shared vertices.
 edge values; then z is interpolated (NDC z is linear in screen space) and compared with the depth buffer. Only pixels
 that pass the depth test are shaded.
 
+**Whole blocks.** About half of the box around a big triangle is empty, and most of the rest is far away from its edges. So
+for triangles from 48 px, or 16 px with MSAA, `classify_block()` first looks at the four corners of a block of 8 × 8 pixels.
+An edge function is linear, so that says on which side of an edge the whole block is, and in double it is exact. A block on
+the outer side of an edge is skipped at once. One on the inner side of all three doesn't need the test for every row, which
+saves something where edge values are computed in double or for every sample. Frames of boxes, walls and floors take 5 to 19 %
+less time that way, together with the tiles such triangles are [left out of](#threads).
+
 **Writing 8 pixels.** Few triangles cover all 8 pixels of a row, the others must stay as they are. AVX2 has stores with
 a mask for that, but AMD's CPUs take 12 cycles for one (Zen 3 and Zen 4), Intel's a single one. So `store_lanes()` in
 `src/rasterizer/simd/stores.hpp` loads the 8 pixels, exchanges those that passed and writes all of them. That only works
@@ -402,12 +409,11 @@ center (see the comment on `EXACT_FLOAT_EXTENT`).
 
 **Cheaper edge values.** Up to `OFFSET_EDGES_EXTENT` (160 px) every edge value fits a float exactly, so
 `center_offset_edges_t` evaluates the edges once at the pixel center and adds the exact change to each sample; bigger
-triangles evaluate each sample on its own (`per_sample_edges_t`). And for triangles from 16 px, `classify_block()` first
-tests the corners of the rectangle around all samples of an 8 × 8 block, exactly in double: a block entirely outside
-is skipped, a block entirely inside needs no per-sample edge values at all. Depth is interpolated at the pixel center
-plus a constant per sample, so a sample's depth doesn't depend on which of these ways was taken. The center can be outside of
-a triangle, and when that is as thin as a hair the depth there is a huge number of which rounding leaves little; so a sample
-is never taken to be nearer than the nearest corner.
+triangles evaluate each sample on its own (`per_sample_edges_t`). And `classify_block()` takes the corners of the rectangle
+around all samples of an 8 × 8 block, so one that is entirely inside needs no per-sample edge values at all. Depth is
+interpolated at the pixel center plus a constant per sample, so a sample's depth doesn't depend on which of these ways was
+taken. The center can be outside of a triangle, and when that is as thin as a hair the depth there is a huge number of which
+rounding leaves little; so a sample is never taken to be nearer than the nearest corner.
 
 **Shaded once per pixel.** Like MSAA on a GPU, the shader runs once for the 8 pixels and its color is stored in every
 sample that passed the depth test. It runs at the pixel center when the triangle covers it, so the inside of a triangle
@@ -879,7 +885,8 @@ threads, or with MSAA:
 1. **Vertex stage** in blocks of 4096 vertices on all threads.
 2. **Binning**: the triangles are split into consecutive ranges, at least 1024 triangles and at most 4 per thread.
    Each range is walked by one thread, which rejects, clips, leaves out hidden sides and computes bounds as above and then appends the
-   triangle's index to the list of every tile its bounds touch (`bin_sink_t`). Clipped triangles are stored with
+   triangle's index to the list of every tile it reaches (`bin_sink_t`): those its bounds touch, without the ones in the
+   corners of a big box, which `classify_block()` finds on the outer side of an edge. Clipped triangles are stored with
    their corners and varyings. Tiles are 64 × 64 pixels, or 32 × 32 when the screen would get fewer than 256 tiles.
 3. **Sharing**: every thread gets a part of the tiles, see [below](#tiles-stay-with-their-thread). Each range remembers
    which tiles it used, so a small mesh costs nothing for the empty ones.
@@ -942,11 +949,11 @@ The picture is the same to the bit as when the triangles are drawn in mesh order
 
 Looking at triangles twice costs something too. A tile that is covered by a single layer takes 1 to 5 % longer that way when its
 triangles are big and up to 40 % longer when they are smaller than a pixel. So every tile decides for itself: while the
-triangles are sorted into the tiles their areas get added up (`tile_list_t::area`; a triangle that touches several tiles
-gives each of them the part that its bounding box has in common with it), and when that is more than 1.2 times the area of
-the tile and a quarter of a pixel for every triangle, it is drawn in two steps. The numbers are from the times of single tiles
-in 22 scenes. Only physically based shading does this, the colors of the other modes are too cheap, and one thread without
-MSAA has no tiles.
+triangles are sorted into the tiles their areas get added up (`tile_list_t::area`; a triangle that reaches several tiles
+covers those that lie inside of it completely, and as large a share of the others as of its bounding box), and when that is
+more than 1.2 times the area of the tile and a quarter of a pixel for every triangle, it is drawn in two steps. The numbers
+are from the times of single tiles in 22 scenes. Only physically based shading does this, the colors of the other modes are
+too cheap, and one thread without MSAA has no tiles.
 
 A [shadow map](#shadows) needs no second step, and the nearest depth is the same in whatever order the triangles come. So its
 tiles follow the same rule, but there the triangles just get drawn from near to far (`draw_depth_near_to_far()`), and of most of

@@ -13,7 +13,6 @@ namespace openrast {
 namespace {
 
 constexpr int COPIES = shadow_search_t::COPIES;
-constexpr int TABLES = shadow_search_t::TABLES;
 // a surface isn't looked at as steeper than this seen from the light, texels of depth per texel
 constexpr float STEEPEST = 1000.0f;
 // and what is steeper than this between the texels in the middle of a cell isn't a surface but the edge of one
