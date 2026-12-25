@@ -15,6 +15,7 @@
 #include "test_common.hpp"
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -66,7 +67,7 @@ void test_tiles() {
     for (int round = 0; round < 400; ++round) {
         const bool msaa = round % 2 == 1;
         const pixel_rect_t screen = {0, 0, random_int(rng, 40, 260), random_int(rng, 40, 200)};
-        const tile_grid_t grid = tile_grid_t::make(screen);
+        const tile_grid_t grid = tile_grid_t::make(screen, 2);
         frame_t frame{};
         frame.sample_reach = msaa ? openrast::simd::MSAA_REACH : 0.0f;
 
@@ -137,7 +138,7 @@ void test_tiles() {
           pixels_covered, pixels_expected, wrong);
 
     // half of a square: of the tiles along its diagonal it covers half as well
-    const tile_grid_t grid = tile_grid_t::make({0, 0, 255, 255});
+    const tile_grid_t grid = tile_grid_t::make({0, 0, 255, 255}, 2);
     const frame_t frame{};
     bin_chunk_t chunk;
     chunk.reset(grid.count());
@@ -359,6 +360,291 @@ void test_farthest() {
     CHECK(wrong_farthest == 0, "visible first: the farthest pixel of a tile is wrong %d times", wrong_farthest);
 }
 
+// ---- one thread: into tiles first, or drawn right away ----
+
+/**
+ * @brief count triangles anywhere, every one with vertices of its own
+ * @param smallest, largest of their sizes, as powers of two
+ */
+mesh_t make_cloud(std::mt19937 &rng, const size_t count, const float smallest = -9.0f, const float largest = -1.0f) {
+    std::uniform_real_distribution<float> place(-1.0f, 1.0f), size(smallest, largest);
+    mesh_t mesh;
+    for (size_t t = 0; t < count; ++t) {
+        const vec3f_t middle = {place(rng), place(rng), place(rng)};
+        const float s = std::exp2(size(rng));
+        for (int k = 0; k < 3; ++k) {
+            mesh.indexes.push_back(static_cast<uint32_t>(mesh.positions.size()));
+            mesh.positions.push_back({middle.x + s * place(rng), middle.y + s * place(rng), middle.z + s * place(rng)});
+        }
+    }
+    return mesh;
+}
+
+double area_of(const mesh_t &mesh, const size_t t) {
+    const vec3f_t &a = mesh.positions[mesh.indexes[3 * t]], &b = mesh.positions[mesh.indexes[3 * t + 1]], &c = mesh.positions[mesh.indexes[3 * t + 2]];
+    const double ux = double{b.x} - a.x, uy = double{b.y} - a.y, uz = double{b.z} - a.z, vx = double{c.x} - a.x, vy = double{c.y} - a.y, vz = double{c.z} - a.z;
+    return 0.5 * std::hypot(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx);
+}
+
+/**
+ * @brief the samples of a mesh together stand for as many triangles as it has, and for the same area. big ones only stand for themselves
+ */
+void test_samples() {
+    std::mt19937 rng(31);
+    for (const size_t count : {size_t{1}, size_t{7}, size_t{64}, size_t{65}, size_t{500}, size_t{8000}, size_t{100000}}) {
+        mesh_t mesh = make_cloud(rng, count);
+        // as large as all others together, once at the end and twice in between, and each along two other axes
+        const size_t big[] = {count - 1, count / 3, count / 5};
+        double total = 0.0;
+        for (size_t t = 0; t < count; ++t) total += area_of(mesh, t);
+        const float side = static_cast<float>(std::sqrt(2.0 * total));
+        const vec3f_t axes[] = {{side, 0, 0}, {0, side, 0}, {0, 0, side}};
+        for (size_t i = 0; i < 3; ++i) {
+            mesh.positions[3 * big[i]] = {0, 0, 0};
+            mesh.positions[3 * big[i] + 1] = axes[i];
+            mesh.positions[3 * big[i] + 2] = axes[(i + 1) % 3];
+        }
+        total = 0.0;
+        for (size_t t = 0; t < count; ++t) total += area_of(mesh, t);
+
+        mesh_sample(&mesh);
+        double triangles = 0.0, area = 0.0;
+        bool in_order = true, big_ones = true;
+        for (size_t i = 0; i < mesh.samples.size(); ++i) {
+            const mesh_sample_t &s = mesh.samples[i];
+            in_order = in_order && s.triangle < count && (i == 0 || s.triangle > mesh.samples[i - 1].triangle) && s.stands_for >= 1.0f;
+            triangles += static_cast<double>(s.stands_for);
+            area += static_cast<double>(s.stands_for) * area_of(mesh, s.triangle);
+        }
+        for (const size_t t : big) {
+            const auto found = std::find_if(mesh.samples.begin(), mesh.samples.end(), [t](const mesh_sample_t &s) { return s.triangle == t; });
+            big_ones = big_ones && found != mesh.samples.end() && found->stands_for == 1.0f;
+        }
+        const double off = count <= 64 ? 1e-6 : count < 1000 ? 0.25 : 0.1;
+        CHECK(in_order && big_ones, "samples: of %zu triangles, in order %d, the big ones %d", count, in_order, big_ones);
+        CHECK(std::fabs(triangles / static_cast<double>(count) - 1.0) <= off && std::fabs(area / total - 1.0) <= off,
+              "samples: %zu of %zu triangles stand for %.1f, and for %.3f times the area", mesh.samples.size(), count, triangles, area / total);
+        // a loop over them has to be quick
+        CHECK(mesh.samples.size() <= 256 && mesh.samples.size() >= std::min<size_t>(count, 32), "samples: %zu of %zu triangles", mesh.samples.size(), count);
+    }
+
+    // some triangles that are nearly a sample each get two of them, and others none
+    const auto all_the_same = [&](const size_t count) {
+        mesh_t mesh = make_cloud(rng, count);
+        for (size_t i = 3; i < mesh.positions.size(); ++i) mesh.positions[i] = mesh.positions[i % 3];
+        mesh_sample(&mesh);
+        return mesh;
+    };
+    for (const size_t count : {size_t{66}, size_t{75}, size_t{90}}) {
+        const mesh_t mesh = all_the_same(count);
+        double triangles = 0.0;
+        for (const mesh_sample_t &s : mesh.samples) triangles += static_cast<double>(s.stands_for);
+        CHECK(std::fabs(triangles / static_cast<double>(count) - 1.0) < 0.03 && mesh.samples.size() < 64, "samples: %zu of %zu equal triangles stand for %.1f",
+              mesh.samples.size(), count, triangles);
+    }
+
+    // where every 16th triangle is a sample they don't come from the same place of every ring of 16
+    mesh_t mesh = all_the_same(4096);
+    size_t in_place[16] = {};
+    for (const mesh_sample_t &s : mesh.samples) ++in_place[s.triangle % 16];
+    const auto [fewest, most] = std::minmax_element(in_place, in_place + 16);
+    CHECK(mesh.samples.size() == 256 && *fewest >= 12 && *most <= 20, "samples: %zu, from %zu to %zu of each place", mesh.samples.size(), *fewest, *most);
+
+    // see-through triangles don't count, they are always drawn in tiles
+    mesh = make_cloud(rng, 3000);
+    mesh.blended_triangles = 2900;
+    mesh_sample(&mesh);
+    CHECK(!mesh.samples.empty() && mesh.samples.back().triangle < 100, "samples: one of them is see-through");
+    mesh.blended_triangles = 3000;
+    mesh_sample(&mesh);
+    CHECK(mesh.samples.empty(), "samples: %zu where all triangles are see-through", mesh.samples.size());
+
+    // broken places don't spoil it for the others, and neither do triangles without an area
+    mesh = make_cloud(rng, 3000);
+    const float broken[] = {std::numeric_limits<float>::quiet_NaN(), INFINITY, -INFINITY, 3e38f, 0.0f};
+    for (size_t t = 0; t < 2500; ++t) {
+        const float x = broken[t % 5];
+        for (size_t k = 0; k < 3; ++k) mesh.positions[3 * t + k] = k == 0 || x == 0.0f ? vec3f_t{x, x, x} : mesh.positions[3 * t + k];
+    }
+    const auto all_of = [](mesh_t *some) {
+        mesh_sample(some);
+        double triangles = 0.0;
+        for (const mesh_sample_t &s : some->samples) triangles += static_cast<double>(s.stands_for);
+        return triangles;
+    };
+    double triangles = all_of(&mesh);
+    CHECK(std::fabs(triangles / 3000.0 - 1.0) < 0.25, "samples: %zu stand for %.1f of 3000 triangles, most of them broken", mesh.samples.size(), triangles);
+    mesh = make_cloud(rng, 3000);
+    mesh.positions[3000] = {0, 0, 0};
+    mesh.positions[3001] = {INFINITY, 0, 0};
+    mesh.positions[3002] = {0, 1, 1};
+    triangles = all_of(&mesh);
+    CHECK(!std::isfinite(area_of(mesh, 1000)) && std::fabs(triangles / 3000.0 - 1.0) < 0.1, "samples: %zu stand for %.1f of 3000 triangles, one of them infinite", mesh.samples.size(), triangles);
+    mesh.positions.assign(mesh.positions.size(), vec3f_t{1.0f, 2.0f, 3.0f});
+    triangles = all_of(&mesh);
+    CHECK(std::fabs(triangles / 3000.0 - 1.0) < 0.01, "samples: %zu stand for %.1f of 3000 triangles without an area", mesh.samples.size(), triangles);
+}
+
+/**
+ * @brief so many sheets of n x n squares behind each other, they reach from -1 to 1
+ */
+mesh_t make_stack(const uint32_t sheets, const uint32_t n) {
+    mesh_t mesh;
+    for (uint32_t s = 0; s < sheets; ++s) {
+        const uint32_t first = static_cast<uint32_t>(mesh.positions.size());
+        for (uint32_t i = 0; i < (n + 1) * (n + 1); ++i) {
+            const float x = static_cast<float>(i % (n + 1)) / static_cast<float>(n), y = static_cast<float>(i / (n + 1)) / static_cast<float>(n);
+            mesh.positions.push_back({2.0f * x - 1.0f, 2.0f * y - 1.0f, 0.5f - 0.05f * static_cast<float>(s)});
+        }
+        for (uint32_t i = 0; i < n * n; ++i) {
+            const uint32_t a = first + i / n * (n + 1) + i % n, c = a + n + 1;
+            for (const uint32_t corner : {a, a + 1, c + 1, a, c + 1, c}) mesh.indexes.push_back(corner);
+        }
+    }
+    mesh_sample(&mesh);
+    return mesh;
+}
+
+/**
+ * @brief one thread sorts a mesh into tiles where its triangles lie several layers deep, and draws it right away where they don't
+ */
+void test_guess() {
+    constexpr uint32_t SIZE = 512;
+    std::vector<float> depth(size_t{SIZE} * SIZE);
+    render_state_t state(1);
+    const tile_grid_t grid = tile_grid_t::make({0, 0, SIZE - 1, SIZE - 1}, 1);
+    CHECK(grid.shift == TILE_SHIFT_BIG, "guess: the tiles are %d pixels wide", 1 << grid.shift);
+    const auto frame_of = [&](const mesh_t &mesh, const mat4f_t &matrix) {
+        const frame_t frame = make_depth_frame(mesh, matrix, mat4f_identity(), depth.data(), SIZE, &state.scratch);
+        state.transform(frame, false, 0, mesh.vertex_count());
+        return frame;
+    };
+    const auto pays = [&](const mesh_t &mesh, const mat4f_t &matrix) { return state.tiles_pay_off(frame_of(mesh, matrix), depth_policy_t{}, grid); };
+
+    const mat4f_t whole = mat4f_identity();
+    for (const uint32_t n : {1u, 5u, 40u}) {
+        CHECK(!pays(make_stack(1, n), whole), "guess: tiles for a single sheet of %u x %u squares", n, n);
+        CHECK(pays(make_stack(8, n), whole), "guess: no tiles for 8 sheets of %u x %u squares", n, n);
+    }
+    // next to the screen, and so small that there are more triangles than pixels
+    const mesh_t stack = make_stack(8, 40);
+    CHECK(!pays(stack, mat4f_translate(3.0f, 0.0f, 0.0f)), "guess: tiles for something that can't be seen");
+    mat4f_t tiny = mat4f_identity();
+    tiny.m[0][0] = tiny.m[1][1] = 0.03f;
+    CHECK(!pays(stack, tiny), "guess: tiles for something tiny");
+    // without samples nothing is known, and those of triangles that are gone don't count
+    mesh_t other = stack;
+    other.samples.clear();
+    CHECK(!pays(other, whole), "guess: tiles without samples");
+    other = stack;
+    other.indexes.resize(3);
+    CHECK(!pays(other, whole), "guess: tiles for a single triangle that is left");
+    CHECK(!state.tiles_pay_off(frame_of(stack, whole), normals_policy_t{}, grid), "guess: tiles for colors that cost next to nothing");
+
+    // that is how it gets drawn. a color is worth more than a depth, so fewer pixels have to be saved for it
+    const auto draws_tiles = [&](const mesh_t &mesh, render_state_t &with) {
+        with.tile_entries = 0;
+        const frame_t frame = make_depth_frame(mesh, whole, mat4f_identity(), depth.data(), SIZE, &with.scratch);
+        with.transform(frame, false, 0, mesh.vertex_count());
+        with.draw(frame, depth_policy_t{}, grid, nullptr, nullptr);
+        return with.tile_entries > 0;
+    };
+    render_state_t two(2);
+    const mesh_t sheet = make_stack(1, 40);
+    CHECK(draws_tiles(stack, state) && !draws_tiles(sheet, state) && draws_tiles(sheet, two), "guess: draw() doesn't listen to it");
+    const tile_guess_t some = {5000.0f, 300.0f};
+    tile_gain_t map, picture;
+    map.add<depth_policy_t>(some, 4096.0f);
+    picture.add<flat_policy_t<false>>(some, 4096.0f);
+    CHECK(map.cost > 2.0f * picture.cost, "guess: the tiles of a picture cost %.0f, those of a shadow map %.0f", static_cast<double>(picture.cost), static_cast<double>(map.cost));
+
+    const auto gain_of = [&](const frame_t &frame) {
+        CHECK(state.bin(frame, depth_policy_t{}, grid) == 1, "guess: one thread has several lists of triangles");
+        tile_gain_t gain;
+        for (size_t tile = 0; tile < grid.count(); ++tile) {
+            const tile_list_t &list = state.chunks[0].tiles[tile];
+            if (list.entries.empty()) continue;
+            const float pixels = pixels_of(grid.tile_rect(tile)), count = static_cast<float>(list.entries.size());
+            gain.saved += std::max(list.area - depth_policy_t::NEAR_TO_FAR * pixels - 0.25f * count, 0.0f);
+            gain.cost += 0.1f * pixels + 8.0f * count;
+        }
+        return gain;
+    };
+
+    // when every triangle is a sample they say what the lists of the tiles do
+    std::mt19937 rng(37);
+    int wrong = 0, with_layers = 0;
+    for (int round = 0; round < 200; ++round) {
+        mesh_t mesh = make_cloud(rng, static_cast<size_t>(random_int(rng, 1, 64)), -7.0f, 1.0f);
+        for (vec3f_t &p : mesh.positions) p.z *= 0.3f;
+        mesh_sample(&mesh);
+        const frame_t frame = frame_of(mesh, whole);
+        const tile_gain_t gain = state.guess_gain(frame, depth_policy_t{}, grid), real = gain_of(frame);
+        with_layers += real.saved > 0.0f;
+        // the lists may have the areas of small triangles from the look at 8 at once, whose last bits can be others
+        wrong += std::fabs(gain.saved - real.saved) > 0.1f || std::fabs(gain.cost - real.cost) > 0.1f;
+    }
+    CHECK(wrong == 0 && with_layers > 40, "guess: %d of 200 differ from what is in the tiles, %d with several layers", wrong, with_layers);
+
+    // and when they stand for many they come close to it
+    for (const size_t count : {size_t{3000}, size_t{30000}}) {
+        mesh_t mesh = make_cloud(rng, count, -6.0f, count < 10000 ? -2.0f : -3.5f);
+        mesh_sample(&mesh);
+        const frame_t frame = frame_of(mesh, whole);
+        const tile_gain_t gain = state.guess_gain(frame, depth_policy_t{}, grid), real = gain_of(frame);
+        CHECK(real.saved > 100000.0f && std::fabs(gain.saved / real.saved - 1.0f) < 0.15f && std::fabs(gain.cost / real.cost - 1.0f) < 0.4f,
+              "guess: %.0f pixels saved for %.0f, in the tiles are %.0f for %.0f", static_cast<double>(gain.saved), static_cast<double>(gain.cost),
+              static_cast<double>(real.saved), static_cast<double>(real.cost));
+    }
+    // one layer looks like one all over the place, there aren't several in some tiles and none in others
+    const tile_gain_t one_layer = state.guess_gain(frame_of(make_stack(1, 100), whole), depth_policy_t{}, grid);
+    CHECK(one_layer.saved < 0.16f * SIZE * SIZE, "guess: %.0f pixels saved for a single sheet of small squares", static_cast<double>(one_layer.saved));
+    CHECK(std::all_of(state.guesses.begin(), state.guesses.end(), [](const tile_guess_t &g) { return g.area == 0.0f && g.triangles == 0.0f; }), "guess: something is left in a tile");
+}
+
+/**
+ * @brief a triangle that stands for others spreads all of them over the places around it that are on the screen
+ */
+void test_spread() {
+    std::mt19937 rng(41);
+    const pixel_rect_t screen = {0, 0, 700, 500};
+    const tile_grid_t grid = tile_grid_t::make(screen, 1);
+    int wrong = 0, too_far = 0, left_out = 0, several = 0;
+    for (int round = 0; round < 500; ++round) {
+        const float width = static_cast<float>(random_int(rng, 4, 90)), height = static_cast<float>(random_int(rng, 4, 90));
+        const float x = static_cast<float>(random_int(rng, 0, 600)), y = static_cast<float>(random_int(rng, 0, 400));
+        const float stands_for = static_cast<float>(random_int(rng, 2, 200));
+        const mesh_t mesh;
+        std::vector<tile_guess_t> guesses(grid.count());
+        frame_t frame{};
+        frame.mesh = &mesh;
+        guess_sink_t sink{frame, grid, guesses.data(), nullptr};
+        sink.stands_for = stands_for;
+        sink.add(0, {x, y, 0, 1}, {x + width, y, 0, 1}, {x, y + height, 0, 1});
+        const float all = stands_for * 0.5f * width * height, reach = std::sqrt(all) + 1.0f;
+        float area = 0.0f, triangles = 0.0f;
+        int places = 0;
+        for (size_t tile = 0; tile < grid.count(); ++tile) {
+            area += guesses[tile].area;
+            triangles += guesses[tile].triangles;
+            if (guesses[tile].triangles == 0.0f) continue;
+            ++places;
+            const pixel_rect_t rect = grid.tile_rect(tile), &reached = sink.reached;
+            left_out += rect.min_x >> grid.shift < reached.min_x || rect.min_x >> grid.shift > reached.max_x || rect.min_y >> grid.shift < reached.min_y ||
+                        rect.min_y >> grid.shift > reached.max_y;
+            const float mx = x + 0.5f * width, my = y + 0.5f * height;
+            too_far += static_cast<float>(rect.min_x) > mx + reach || static_cast<float>(rect.max_x) < mx - reach - 1.0f ||
+                       static_cast<float>(rect.min_y) > my + reach || static_cast<float>(rect.max_y) < my - reach - 1.0f;
+        }
+        several += places > 4;
+        // all of it, but for what is off by a pixel at the sides of the box around the triangle
+        wrong += std::fabs(triangles / stands_for - 1.0f) > 1e-4f || std::fabs(area / all - 1.0f) > 1e-4f;
+    }
+    CHECK(wrong == 0 && too_far == 0 && several > 200, "guess: %d of 500 triangles stand for something else, %d places are too far away, %d have more than 4",
+          wrong, too_far, several);
+    CHECK(left_out == 0, "guess: %d places will never be looked at", left_out);
+}
+
 // ---- pictures ----
 
 enum : int { TEXTURES = 1, HOLES = 2, NORMAL_MAPS = 4, COLORS = 8, SHADOWS = 16 };
@@ -467,6 +753,7 @@ void take_triangles(const mesh_t &mesh, const size_t first, const size_t last, m
     take(mesh.triangle_normal_maps, &part->triangle_normal_maps, 1);
     take(mesh.triangle_surfaces, &part->triangle_surfaces, 1);
     take(mesh.triangle_sides, &part->triangle_sides, 1);
+    mesh_sample(part);
 }
 
 /**
@@ -507,7 +794,8 @@ void test_pictures(const shade_mode_t shade) {
     for (const case_t &c : cases) {
         const mesh_t mesh = make_layers(c.kind, 11);
         const size_t triangles = mesh.triangle_count();
-        mesh_t first = mesh, second = mesh, single = mesh;
+        mesh_t first = mesh, second = mesh, single = mesh, without_samples = mesh;
+        without_samples.samples.clear();
         take_triangles(mesh, 0, triangles / 3, &first);
         take_triangles(mesh, triangles / 3 + 1, triangles - 1, &second);
 
@@ -532,12 +820,12 @@ void test_pictures(const shade_mode_t shade) {
                     one.render_mesh(expected.fb, expected.db, &single, &model, &camera, &settings, t == 0 ? &background : nullptr);
                 }
                 const size_t pixels = static_cast<size_t>(c.width) * c.height;
-                const auto compare = [&](const char *how, renderer_t &renderer, const bool parts) {
+                const auto compare = [&](const char *how, renderer_t &renderer, const bool parts, const mesh_t &all_of_it) {
                     buffers_t got(c.width, c.height);
                     // garbage first, the clear has to reach every pixel
                     std::fill_n(got.fb->buffer, pixels, 0xDEADBEEFu);
                     std::fill_n(got.db->buffer, pixels, -1.0f);
-                    renderer.render_mesh(got.fb, got.db, parts ? &first : &mesh, &model, &camera, &settings, &background);
+                    renderer.render_mesh(got.fb, got.db, parts ? &first : &all_of_it, &model, &camera, &settings, &background);
                     if (parts) renderer.render_mesh(got.fb, got.db, &second, &model, &camera, &settings, nullptr);
                     ++pictures;
                     if (std::memcmp(got.fb->buffer, expected.fb->buffer, pixels * sizeof(uint32_t)) == 0 &&
@@ -551,9 +839,11 @@ void test_pictures(const shade_mode_t shade) {
                     }
                     if (++wrong <= 8) printf("    differs: %s, %s, msaa %d, distance %.1f: %zu colors, %zu depths\n", c.name, how, samples, view.distance, colors, depths);
                 };
-                compare("1 thread", one, false);
-                compare("3 threads", three, false);
-                compare("all threads in two parts", all, true);
+                compare("1 thread", one, false, mesh);
+                compare("1 thread, right away", one, false, without_samples);
+                compare("1 thread in two parts", one, true, mesh);
+                compare("3 threads", three, false, mesh);
+                compare("all threads in two parts", all, true, mesh);
             }
         }
     }
@@ -575,7 +865,8 @@ void test_shadow_maps() {
     for (const int kind : {0, TEXTURES | HOLES}) {
         const mesh_t mesh = make_layers(kind, 12);
         const size_t triangles = mesh.triangle_count();
-        mesh_t first = mesh, second = mesh, single = mesh;
+        mesh_t first = mesh, second = mesh, single = mesh, without_samples = mesh;
+        without_samples.samples.clear();
         take_triangles(mesh, 0, triangles / 3, &first);
         take_triangles(mesh, triangles / 3 + 1, triangles - 1, &second);
         // tiles that are cut off at the borders, and a map that is big enough for large ones
@@ -595,10 +886,10 @@ void test_shadow_maps() {
                     }
                 });
                 covered += static_cast<size_t>(std::count_if(expected.depth.begin(), expected.depth.end(), [](const float z) { return z != INFINITY; })) * 100 / expected.depth.size();
-                const auto compare = [&](const char *how, renderer_t &renderer, const bool parts) {
+                const auto compare = [&](const char *how, renderer_t &renderer, const bool parts, const mesh_t &all_of_it) {
                     shadow_map_t got;
                     draw(&got, [&](shadow_map_t *map) {
-                        renderer.render_shadow_map(map, parts ? &first : &mesh, &model);
+                        renderer.render_shadow_map(map, parts ? &first : &all_of_it, &model);
                         if (parts) renderer.render_shadow_map(map, &second, &model);
                     });
                     ++maps;
@@ -608,9 +899,11 @@ void test_shadow_maps() {
                     ++wrong;
                     printf("    differs: %s, kind %d, size %u, radius %.1f: %zu texels\n", how, kind, size, radius, texels);
                 };
-                compare("1 thread", one, false);
-                compare("3 threads", three, false);
-                compare("all threads in two parts", all, true);
+                compare("1 thread", one, false, mesh);
+                compare("1 thread, right away", one, false, without_samples);
+                compare("1 thread in two parts", one, true, mesh);
+                compare("3 threads", three, false, mesh);
+                compare("all threads in two parts", all, true, mesh);
             }
         }
     }
@@ -629,6 +922,9 @@ void run_visible_first_tests() {
     test_owners();
     test_order();
     test_farthest();
+    test_samples();
+    test_guess();
+    test_spread();
     for (const shade_mode_t shade : {SHADE_PBR, SHADE_SMOOTH, SHADE_FLAT}) test_pictures(shade);
     test_shadow_maps();
 }

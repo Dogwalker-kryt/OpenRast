@@ -434,7 +434,7 @@ void test_triangles() {
         one_by_one += got.one_by_one;
         clipped += got.clipped;
 
-        const tile_grid_t grid = tile_grid_t::make(screen);
+        const tile_grid_t grid = tile_grid_t::make(screen, round % 2 + 1);
         bin_chunk_t chunk, expected_chunk;
         chunk.reset(grid.count());
         expected_chunk.reset(grid.count());

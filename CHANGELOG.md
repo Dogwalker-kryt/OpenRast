@@ -139,6 +139,10 @@ Each version's section is also the text of its GitHub release.
   smooth shading on 4 cores of an Emerald Rapids Xeon, other models with many layers take 5 to 35 % less time. The pictures
   stay the same to the bit without MSAA. With it a few pixels at outlines change with physically based shading, nearly all by
   1 of 255: the color a triangle gives a pixel doesn't depend on what is in front of it any more
+- One thread does that too now. It guesses from up to 256 triangles of a mesh whether sorting all of them into tiles first takes
+  less time than drawing them right away. Inside of the Sponza building frames take 59 to 65 % less time on one thread, those of
+  models with parts behind each other 9 to 23 % less, and one with a single layer takes as long as before. The pictures stay the
+  same to the bit
 - Big triangles are drawn faster: blocks of 8 × 8 pixels next to them are skipped at once, also without MSAA, and tiles of the
   screen they don't reach never hear of them. Frames of a box or a room take 5 to 19 % less time, with the same pictures to
   the bit

@@ -756,16 +756,17 @@ static mesh_t build_textured_soup(const std::string &text, const bool normal_map
 }
 
 /**
- * @brief every thread count has to give the bit for bit same color and depth as one thread: renders mesh with every
- *        settings in a few sizes and views, single threaded and with several thread counts
- * @return how many threaded renders differ from the single threaded one
+ * @brief every thread count has to give the bit for bit same color and depth as one thread that draws the triangles one after the other:
+ *        renders mesh with every settings in a few sizes and views, and with several thread counts. one of them is a single thread that
+ *        may sort the triangles into tiles too
+ * @return how many renders differ from those with the triangles one after the other
  */
 static int compare_threads(const mesh_t &mesh, const char *name, const std::vector<render_settings_t> &settings_list, int *cases) {
     const mat4f_t model = mat4f_identity();
     const color_t background = 0xFF203040;
     // 1100 x 1000 is big enough for 64 px tiles, the others get 32 px ones
     const uint32_t sizes[][2] = {{333, 217}, {64, 64}, {1, 1}, {130, 7}, {1100, 1000}};
-    const unsigned thread_counts[] = {3, 8, 0};
+    const unsigned thread_counts[] = {1, 3, 8, 0};
 
     struct view_t {
         float distance, yaw, pitch;
@@ -773,6 +774,8 @@ static int compare_threads(const mesh_t &mesh, const char *name, const std::vect
     // outside, close up, and inside the soup with the floor behind the camera
     const view_t views[] = {{4.0f, 0.4f, 0.3f}, {1.6f, 2.0f, -0.2f}, {0.0f, 1.0f, 0.15f}};
 
+    mesh_t without_samples = mesh;
+    without_samples.samples.clear();
     renderer_t single(1);
     std::vector<std::unique_ptr<renderer_t>> threaded;
     for (const unsigned n : thread_counts) threaded.push_back(std::make_unique<renderer_t>(n));
@@ -790,7 +793,7 @@ static int compare_threads(const mesh_t &mesh, const char *name, const std::vect
             camera.pitch = view.pitch;
 
             for (const render_settings_t &settings : settings_list) {
-                single.render_mesh(expected.fb, expected.db, &mesh, &model, &camera, &settings, &background);
+                single.render_mesh(expected.fb, expected.db, &without_samples, &model, &camera, &settings, &background);
 
                 for (const auto &renderer : threaded) {
                     // garbage first, the clear has to reach every pixel

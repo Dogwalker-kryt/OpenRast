@@ -844,6 +844,28 @@ struct policy_near_to_far<Policy, std::void_t<decltype(Policy::NEAR_TO_FAR)>> {
     static constexpr bool value = true;
 };
 
+/**
+ * @brief how many times the triangles of a tile have to cover it before it pays to look which of them are the nearest, 0 = never
+ */
+template <typename Policy>
+constexpr float layers_from() {
+    if constexpr (policy_visible_first<Policy>::value) return Policy::VISIBLE_FIRST;
+    if constexpr (policy_near_to_far<Policy>::value) return Policy::NEAR_TO_FAR;
+    return 0.0f;
+}
+
+/**
+ * @param area how much the triangles of a tile cover together, in pixels
+ * @param pixels of the tile
+ * @param count of the triangles
+ * @return above 0 when it pays to look which of them are the nearest. another order than that of the mesh costs something for every
+ *         pixel, and for every triangle about what a quarter of a pixel does
+ */
+template <typename Policy>
+__always_inline float saved_pixels(const float area, const float pixels, const float count) {
+    return area - layers_from<Policy>() * pixels - 0.25f * count;
+}
+
 template <typename Policy, typename = void>
 struct policy_collects {
     static constexpr bool value = false;
@@ -1067,6 +1089,13 @@ __always_inline void grow_rect(pixel_rect_t &rect, const pixel_rect_t &add) {
 }
 
 constexpr pixel_rect_t EMPTY_RECT = {INT32_MAX, INT32_MAX, INT32_MIN, INT32_MIN};
+
+/**
+ * @return how many there are in a rect that isn't empty
+ */
+__always_inline float pixels_of(const pixel_rect_t &rect) {
+    return static_cast<float>((rect.max_x - rect.min_x + 1) * (rect.max_y - rect.min_y + 1));
+}
 
 /**
  * @brief fills a screen space triangle
@@ -1393,6 +1422,9 @@ constexpr int32_t TILE_SHIFT_BIG = 6;
 static_assert(1 << TILE_SHIFT_BIG == LARGEST_TILE, "the size of the buffers for drawing in two steps");
 constexpr size_t MIN_BIG_TILES = 256;
 
+// one thread guesses how many layers of triangles there are in at most this many parts of the picture, see tiles_pay_off()
+constexpr size_t MAX_GUESSES = 256;
+
 // most varyings a policy can have, clipped triangles store them in the bins
 constexpr int MAX_VARYINGS = 15;
 
@@ -1455,10 +1487,13 @@ struct tile_grid_t {
     int32_t tiles_y;
     pixel_rect_t screen;
 
-    static tile_grid_t make(const pixel_rect_t &screen) {
+    /**
+     * @param threads that draw the tiles. a single one always gets big ones
+     */
+    static tile_grid_t make(const pixel_rect_t &screen, const unsigned threads) {
         tile_grid_t grid{TILE_SHIFT_BIG, 0, 0, screen};
         grid.resize();
-        if (grid.count() < MIN_BIG_TILES) {
+        if (threads > 1 && grid.count() < MIN_BIG_TILES) {
             grid.shift = TILE_SHIFT_BIG - 1;
             grid.resize();
         }
@@ -1472,8 +1507,10 @@ struct tile_grid_t {
 
     size_t count() const { return static_cast<size_t>(tiles_x) * static_cast<size_t>(tiles_y); }
 
+    size_t tile_at(const int32_t x, const int32_t y) const { return static_cast<size_t>(y) * static_cast<size_t>(tiles_x) + static_cast<size_t>(x); }
+
     /**
-     * @param count of tiles side by side
+     * @return the pixels of count tiles side by side
      */
     pixel_rect_t tile_rect(const size_t tile, const uint32_t count = 1) const {
         const int32_t size = 1 << shift;
@@ -1483,10 +1520,53 @@ struct tile_grid_t {
     }
 };
 
+/**
+ * @brief calls add(tile, covered) for a triangle that reaches several tiles, where covered is about how many pixels of the tile it covers
+ * @param tiles in x and y, from the first one in the box around the triangle to the last one. it doesn't reach those in the corners of the
+ *        box, and a big one covers some completely
+ * @param bounds, area from visible_bounds()
+ */
+template <typename Add>
+__always_inline void add_to_tiles(const tile_grid_t &grid, const pixel_rect_t &tiles, const pixel_rect_t &bounds, const double area, const float sample_reach,
+                                  const vec4f_t s0, const vec4f_t s1, const vec4f_t s2, const Add &add) {
+    // of a tile that it covers in part, about as much as of the whole box
+    const float width = std::max({s0.x, s1.x, s2.x}) - std::min({s0.x, s1.x, s2.x}), height = std::max({s0.y, s1.y, s2.y}) - std::min({s0.y, s1.y, s2.y});
+    const float share = 0.5f * static_cast<float>(std::fabs(area)) / (width * height);
+    // it reaches every tile of a box that is only one tile wide or high
+    const bool has_corners = tiles.min_x != tiles.max_x && tiles.min_y != tiles.max_y;
+    openrast::simd::edge_setup_t edges;
+    if (has_corners) {
+        const vec4f_t &a = area < 0.0 ? s2 : s1, &b = area < 0.0 ? s1 : s2;
+        openrast::simd::setup_edges(_mm_setr_ps(s0.x, a.x, b.x, s0.x), _mm_setr_ps(s0.y, a.y, b.y, s0.y), edges);
+    }
+
+    for (int32_t y = tiles.min_y; y <= tiles.max_y; ++y) {
+        for (int32_t x = tiles.min_x; x <= tiles.max_x; ++x) {
+            const pixel_rect_t part = {std::max(bounds.min_x, x << grid.shift), std::max(bounds.min_y, y << grid.shift),
+                                       std::min(bounds.max_x, ((x + 1) << grid.shift) - 1), std::min(bounds.max_y, ((y + 1) << grid.shift) - 1)};
+            float covered = share;
+            if (has_corners) {
+                const openrast::simd::block_cover_t cover = openrast::simd::classify_block(edges, part, sample_reach);
+                if (cover == openrast::simd::BLOCK_OUTSIDE) continue;
+                if (cover == openrast::simd::BLOCK_INSIDE) covered = 1.0f;
+            }
+            add(grid.tile_at(x, y), covered * pixels_of(part));
+        }
+    }
+}
+
+/**
+ * @brief the tiles in the box around a triangle, in x and y
+ * @param bounds clamped to the screen, never negative
+ */
+__always_inline pixel_rect_t tiles_around(const tile_grid_t &grid, const pixel_rect_t &bounds) {
+    return {bounds.min_x >> grid.shift, bounds.min_y >> grid.shift, bounds.max_x >> grid.shift, bounds.max_y >> grid.shift};
+}
+
 template <typename Policy>
 struct bin_sink_t {
     static_assert(Policy::N <= MAX_VARYINGS, "raise MAX_VARYINGS");
-    static constexpr bool AREAS = policy_visible_first<Policy>::value || policy_near_to_far<Policy>::value;
+    static constexpr bool AREAS = layers_from<Policy>() > 0.0f;
 
     const frame_t &frame;
     const tile_grid_t &grid;
@@ -1544,16 +1624,13 @@ struct bin_sink_t {
      * @param area of the triangle, from visible_bounds()
      */
     __always_inline void add(const uint32_t entry, const pixel_rect_t &bounds, const double area, const vec4f_t s0, const vec4f_t s1, const vec4f_t s2) {
-        // bounds are clamped to the screen, never negative
-        const pixel_rect_t tiles = {bounds.min_x >> grid.shift, bounds.min_y >> grid.shift, bounds.max_x >> grid.shift, bounds.max_y >> grid.shift};
+        const pixel_rect_t tiles = tiles_around(grid, bounds);
         if (tiles.min_x == tiles.max_x && tiles.min_y == tiles.max_y) {
-            add_to_tile(tile_at(tiles.min_x, tiles.min_y), entry, 0.5f * static_cast<float>(std::fabs(area)));
+            add_to_tile(grid.tile_at(tiles.min_x, tiles.min_y), entry, 0.5f * static_cast<float>(std::fabs(area)));
         } else {
-            add_to_tiles(tiles, entry, bounds, area, s0, s1, s2);
+            add_to_several(tiles, entry, bounds, area, s0, s1, s2);
         }
     }
-
-    size_t tile_at(const int32_t x, const int32_t y) const { return static_cast<size_t>(y) * static_cast<size_t>(grid.tiles_x) + static_cast<size_t>(x); }
 
     /**
      * @param area how many pixels of the tile the triangle covers
@@ -1565,36 +1642,97 @@ struct bin_sink_t {
         if (AREAS) list.area += area;
     }
 
-    /**
-     * @brief a triangle with tiles.max_x - tiles.min_x + 1 tiles side by side in the box around it, and so on. it doesn't reach those in
-     *        the corners of the box, and a big one covers some completely
-     */
-    __attribute__((noinline)) void add_to_tiles(const pixel_rect_t &tiles, const uint32_t entry, const pixel_rect_t &bounds, const double area,
-                                                const vec4f_t s0, const vec4f_t s1, const vec4f_t s2) {
-        // of a tile that it covers in part, about as much as of the whole box
-        const float width = std::max({s0.x, s1.x, s2.x}) - std::min({s0.x, s1.x, s2.x}), height = std::max({s0.y, s1.y, s2.y}) - std::min({s0.y, s1.y, s2.y});
-        const float share = 0.5f * static_cast<float>(std::fabs(area)) / (width * height);
-        // it reaches every tile of a box that is only one tile wide or high
-        const bool has_corners = tiles.min_x != tiles.max_x && tiles.min_y != tiles.max_y;
-        openrast::simd::edge_setup_t edges;
-        if (has_corners) {
-            const vec4f_t &a = area < 0.0 ? s2 : s1, &b = area < 0.0 ? s1 : s2;
-            openrast::simd::setup_edges(_mm_setr_ps(s0.x, a.x, b.x, s0.x), _mm_setr_ps(s0.y, a.y, b.y, s0.y), edges);
-        }
+    __attribute__((noinline)) void add_to_several(const pixel_rect_t &tiles, const uint32_t entry, const pixel_rect_t &bounds, const double area,
+                                                  const vec4f_t s0, const vec4f_t s1, const vec4f_t s2) {
+        add_to_tiles(grid, tiles, bounds, area, frame.sample_reach, s0, s1, s2, [&](const size_t tile, const float covered) { add_to_tile(tile, entry, covered); });
+    }
+};
 
-        for (int32_t y = tiles.min_y; y <= tiles.max_y; ++y) {
-            for (int32_t x = tiles.min_x; x <= tiles.max_x; ++x) {
-                const pixel_rect_t part = {std::max(bounds.min_x, x << grid.shift), std::max(bounds.min_y, y << grid.shift),
-                                           std::min(bounds.max_x, ((x + 1) << grid.shift) - 1), std::min(bounds.max_y, ((y + 1) << grid.shift) - 1)};
-                float covered = share;
-                if (has_corners) {
-                    const openrast::simd::block_cover_t cover = openrast::simd::classify_block(edges, part, frame.sample_reach);
-                    if (cover == openrast::simd::BLOCK_OUTSIDE) continue;
-                    if (cover == openrast::simd::BLOCK_INSIDE) covered = 1.0f;
-                }
-                add_to_tile(tile_at(x, y), entry, covered * static_cast<float>((part.max_x - part.min_x + 1) * (part.max_y - part.min_y + 1)));
+/**
+ * @brief what some of the triangles of a mesh say about how much of a tile all of them cover, see mesh_sample()
+ */
+struct tile_guess_t {
+    float area = 0.0f;      // pixels
+    float triangles = 0.0f;
+};
+
+/**
+ * @brief adds up what a picture will have in its tiles, every triangle of mesh_t::samples for all those it stands for
+ */
+struct guess_sink_t {
+    const frame_t &frame;
+    const tile_grid_t &grid;
+    tile_guess_t *guesses;
+    const vec4f_t *screen;
+    float stands_for = 1.0f;
+    pixel_rect_t reached = EMPTY_RECT; // the tiles with a triangle are in there, in x and y
+
+    void mesh_triangle(const size_t triangle, const uint32_t *corner) { add(triangle, screen[corner[0]], screen[corner[1]], screen[corner[2]]); }
+
+    void clipped_triangle(const size_t triangle, const vec4f_t s0, const vec4f_t s1, const vec4f_t s2, const float *const *) { add(triangle, s0, s1, s2); }
+
+    __always_inline void add(const size_t triangle, const vec4f_t s0, const vec4f_t s1, const vec4f_t s2) {
+        pixel_rect_t bounds;
+        double area;
+        if (!visible_bounds(frame, triangle, s0, s1, s2, grid.screen, &bounds, &area)) return;
+        if (stands_for > 1.0f) {
+            // about as much of the part of it on the screen as of the box around it
+            const float width = std::max({s0.x, s1.x, s2.x}) - std::min({s0.x, s1.x, s2.x}), height = std::max({s0.y, s1.y, s2.y}) - std::min({s0.y, s1.y, s2.y});
+            spread(bounds, stands_for * 0.5f * static_cast<float>(std::fabs(area)) / (width * height) * pixels_of(bounds));
+            return;
+        }
+        const pixel_rect_t tiles = tiles_around(grid, bounds);
+        grow_rect(reached, tiles);
+        const auto add_to_tile = [&](const size_t tile, const float covered) {
+            guesses[tile].area += covered;
+            guesses[tile].triangles += 1.0f;
+        };
+        if (tiles.min_x == tiles.max_x && tiles.min_y == tiles.max_y) {
+            add_to_tile(grid.tile_at(tiles.min_x, tiles.min_y), 0.5f * static_cast<float>(std::fabs(area)));
+        } else {
+            add_to_tiles(grid, tiles, bounds, area, frame.sample_reach, s0, s1, s2, add_to_tile);
+        }
+    }
+
+    /**
+     * @brief the triangles a sample stands for are around it, nobody knows where. so it spreads them over a square with four times
+     *        their area, which overlaps with those of its neighbours. without that a few tiles would get all and others nothing
+     * @param area of all of them together, pixels
+     */
+    __always_inline void spread(const pixel_rect_t &bounds, const float area) {
+        const int32_t half = static_cast<int32_t>(std::sqrt(std::min(area, 1e9f)));
+        const int32_t x = (bounds.min_x + bounds.max_x) / 2, y = (bounds.min_y + bounds.max_y) / 2;
+        const pixel_rect_t square = {std::max(x - half, 0), std::max(y - half, 0), std::min(x + half, grid.screen.max_x), std::min(y + half, grid.screen.max_y)};
+        const pixel_rect_t tiles = tiles_around(grid, square);
+        grow_rect(reached, tiles);
+        const float each = 1.0f / pixels_of(square);
+        for (int32_t ty = tiles.min_y; ty <= tiles.max_y; ++ty) {
+            for (int32_t tx = tiles.min_x; tx <= tiles.max_x; ++tx) {
+                const pixel_rect_t part = {std::max(square.min_x, tx << grid.shift), std::max(square.min_y, ty << grid.shift),
+                                           std::min(square.max_x, ((tx + 1) << grid.shift) - 1), std::min(square.max_y, ((ty + 1) << grid.shift) - 1)};
+                const float share = pixels_of(part) * each;
+                guesses[grid.tile_at(tx, ty)].area += share * area;
+                guesses[grid.tile_at(tx, ty)].triangles += share * stands_for;
             }
         }
+    }
+};
+
+/**
+ * @brief what one thread pays for drawing tile by tile and what it gets for that
+ */
+struct tile_gain_t {
+    float saved = 0.0f; // pixels that it doesn't have to draw
+    float cost = 0.0f;  // the time for the tiles, as so many pixels
+
+    /**
+     * @brief adds a tile with triangles. sorting a triangle into the tiles takes as long as shading a pixel, or as long as 8 pixels of
+     *        a shadow map, which has nothing but the depth
+     */
+    template <typename Policy>
+    void add(const tile_guess_t &guess, const float pixels) {
+        saved += std::max(saved_pixels<Policy>(guess.area, pixels, guess.triangles), 0.0f);
+        cost += 0.1f * pixels + (policy_near_to_far<Policy>::value ? 8.0f : 1.2f) * guess.triangles;
     }
 };
 
@@ -1615,6 +1753,18 @@ inline void clear_rect(const frame_t &frame, const pixel_rect_t &rect, const col
         const size_t row = static_cast<size_t>(y) * stride + static_cast<size_t>(rect.min_x);
         std::fill_n(frame.fb->buffer + row, count, color);
         std::fill_n(frame.db->buffer + row, count, INFINITY);
+    }
+}
+
+/**
+ * @brief clear_rect() for the whole picture or shadow map
+ */
+inline void clear_all(const frame_t &frame, const color_t color) {
+    if (frame.fb) {
+        openrast::clear_buf_FB2(frame.fb, color);
+        openrast::clear_DB(frame.db, INFINITY);
+    } else {
+        std::fill_n(frame.target.depth, frame.target.plane, INFINITY);
     }
 }
 
@@ -1894,21 +2044,13 @@ void draw_tile(const frame_t &frame, const Policy &policy, const std::vector<bin
     // msaa resolves only the pixels the triangles reached: everywhere else fb already shows the samples
     pixel_rect_t drawn = EMPTY_RECT;
     const tile_view_t view = {&chunks, chunk_count, tile, rect, count, cleared};
-    // another order than that of the mesh costs something for every pixel, and for every triangle about what a quarter of a pixel does
-    [[maybe_unused]] const auto covered = [&](const float times) {
-        const float pixels = static_cast<float>((rect.max_x - rect.min_x + 1) * (rect.max_y - rect.min_y + 1));
-        return area > times * pixels + 0.25f * static_cast<float>(count);
-    };
-    bool in_order = true;
-    if constexpr (policy_visible_first<Policy>::value) {
-        in_order = !covered(Policy::VISIBLE_FIRST);
-        if (!in_order) drawn = draw_tile_visible_first(frame, policy, view, scratch);
+    if (layers_from<Policy>() == 0.0f || !(saved_pixels<Policy>(area, pixels_of(rect), static_cast<float>(count)) > 0.0f)) {
+        draw_tile_in_order(frame, policy, view, msaa ? &drawn : nullptr);
+    } else if constexpr (policy_visible_first<Policy>::value) {
+        drawn = draw_tile_visible_first(frame, policy, view, scratch);
+    } else if constexpr (policy_near_to_far<Policy>::value) {
+        draw_depth_near_to_far(frame, view, scratch);
     }
-    if constexpr (policy_near_to_far<Policy>::value) {
-        in_order = !covered(Policy::NEAR_TO_FAR);
-        if (!in_order) draw_depth_near_to_far(frame, view, scratch);
-    }
-    if (in_order) draw_tile_in_order(frame, policy, view, msaa ? &drawn : nullptr);
 
     if (msaa) {
         // with a clear the rest of the tile still has to show it, fb wasn't cleared
@@ -1935,6 +2077,7 @@ struct render_state_t {
     shadow_search_t shadow_search;        // for the last shadow map
     std::vector<tile_scratch_t> tile_scratch; // one per thread
     std::vector<pbr_surface_t> surfaces; // those of the mesh, for SHADE_PBR
+    std::vector<tile_guess_t> guesses;   // per tile, zero between two calls
     msaa_buffers_t msaa;
     glow_buffers_t glow;
 
@@ -1969,14 +2112,15 @@ struct render_state_t {
 
     /**
      * @brief draws the triangles [frame.first, frame.last) of frame.mesh, their vertices transformed already
-     * @param tiled bin the triangles into the tiles of grid and draw tile by tile, else draw them right away
-     * @param clear_color clears the tiles first when set
+     * @param clear_color clears all of the picture first when set
      * @param samples the msaa planes, null without msaa
      */
     template <typename Policy>
-    void draw(const frame_t &frame, const Policy &policy, const tile_grid_t &grid, const bool tiled, const color_t *clear_color,
-              msaa_buffers_t *samples) {
-        if (!tiled) {
+    void draw(const frame_t &frame, const Policy &policy, const tile_grid_t &grid, const color_t *clear_color, msaa_buffers_t *samples) {
+        // msaa always draws tile by tile, even on one thread: it keeps track of its samples per tile, and a tile's samples stay in
+        // the cache from the first triangle to the resolve
+        if (pool.size() == 1 && !samples && !tiles_pay_off(frame, policy, grid)) {
+            if (clear_color) clear_all(frame, *clear_color);
             with_collector(frame, policy, [&](const Policy &p) {
                 direct_sink_t<Policy> sink{frame, p, grid.screen, scratch.screen.data()};
                 walk_triangles(frame, p, frame.first, frame.last, sink);
@@ -1993,6 +2137,47 @@ struct render_state_t {
         } else {
             draw_used_tiles(frame, grid, draw_one);
         }
+    }
+
+    /**
+     * @brief looks at the samples of the mesh to find out whether one thread is quicker when it sorts the triangles into tiles first,
+     *        instead of drawing them right away: then it shades only what can be seen where they lie several layers deep
+     */
+    template <typename Policy>
+    bool tiles_pay_off(const frame_t &frame, const Policy &policy, tile_grid_t grid) {
+        if (layers_from<Policy>() == 0.0f || frame.mesh->samples.empty()) return false;
+        // there aren't many samples, and only several of them together know how much of a place is covered
+        while (grid.count() > MAX_GUESSES) {
+            ++grid.shift;
+            grid.resize();
+        }
+        const tile_gain_t gain = guess_gain(frame, policy, grid);
+        return gain.saved > gain.cost;
+    }
+
+    /**
+     * @return what the samples of the mesh say about drawing it in the tiles of grid
+     */
+    template <typename Policy>
+    tile_gain_t guess_gain(const frame_t &frame, const Policy &policy, const tile_grid_t &grid) {
+        if (guesses.size() < grid.count()) guesses.resize(grid.count());
+        guess_sink_t sink{frame, grid, guesses.data(), scratch.screen.data()};
+        for (const mesh_sample_t &s : frame.mesh->samples) {
+            if (s.triangle >= frame.last) continue; // somebody has taken triangles away since
+            sink.stands_for = s.stands_for;
+            walk_one_by_one(frame, policy, s.triangle, s.triangle + size_t{1}, sink);
+        }
+
+        tile_gain_t gain;
+        for (int32_t y = sink.reached.min_y; y <= sink.reached.max_y; ++y) {
+            for (int32_t x = sink.reached.min_x; x <= sink.reached.max_x; ++x) {
+                tile_guess_t &guess = guesses[grid.tile_at(x, y)];
+                if (guess.triangles == 0.0f) continue;
+                gain.add<Policy>(guess, pixels_of(grid.tile_rect(grid.tile_at(x, y))));
+                guess = {};
+            }
+        }
+        return gain;
     }
 
     /**
@@ -2092,7 +2277,6 @@ struct textured_draw_t {
     render_state_t *state;
     const frame_t *frame;
     const tile_grid_t *grid;
-    bool tiled;               // see render_state_t::draw()
     const color_t *clear_color;
     msaa_buffers_t *samples;
     bool smooth;              // per pixel lighting, else per triangle
@@ -2110,7 +2294,7 @@ struct textured_draw_t {
  */
 template <bool Shadow>
 void draw_textured(const textured_draw_t &d) {
-    const auto draw = [&](const auto &policy) { d.state->draw(*d.frame, policy, *d.grid, d.tiled, d.clear_color, d.samples); };
+    const auto draw = [&](const auto &policy) { d.state->draw(*d.frame, policy, *d.grid, d.clear_color, d.samples); };
     if (!d.smooth) {
         if (d.vertex_color) {
             draw(textured_flat_policy_t<true, Shadow>{d.filter, d.base_r, d.base_g, d.base_b});
@@ -2140,7 +2324,6 @@ struct pbr_draw_t {
     render_state_t *state;
     const frame_t *frame;
     const tile_grid_t *grid;
-    bool tiled;               // see render_state_t::draw()
     const color_t *clear_color;
     msaa_buffers_t *samples;
     const pbr_frame_t *pbr;   // its surfaces are in state->surfaces

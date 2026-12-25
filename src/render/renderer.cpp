@@ -292,17 +292,17 @@ void fill_background(const background_frame_t &frame, const openrast::simd::samp
 
 /**
  * @brief draws the solid triangles of a mesh with every kind of shading but SHADE_PBR
- * @param tiled, clear_color, samples see render_state_t::draw()
+ * @param clear_color, samples see render_state_t::draw()
  */
-void draw_solid(const frame_t &frame, const render_settings_t &settings, const tile_grid_t &grid, const bool tiled, const color_t *clear_color,
+void draw_solid(const frame_t &frame, const render_settings_t &settings, const tile_grid_t &grid, const color_t *clear_color,
                 msaa_buffers_t *samples, const light8_t &light8, render_state_t *state) {
-    const auto draw = [&](const auto &policy) { state->draw(frame, policy, grid, tiled, clear_color, samples); };
+    const auto draw = [&](const auto &policy) { state->draw(frame, policy, grid, clear_color, samples); };
     const mesh_t &mesh = *frame.mesh;
     const vec3f_t uniform_rgb = mesh.uniform_rgb;
 
     if (mesh.textured() && (settings.shade == SHADE_FLAT || settings.shade == SHADE_SMOOTH)) {
         // textures come out of the sampler from 0 to 255, the base color takes the / 255
-        const textured_draw_t textured = {state, &frame, &grid, tiled, clear_color, samples,
+        const textured_draw_t textured = {state, &frame, &grid, clear_color, samples,
                                           settings.shade == SHADE_SMOOTH, frame.tangents, !mesh.uniform_color, settings.filter,
                                           _mm256_set1_ps(uniform_rgb.x / 255.0f), _mm256_set1_ps(uniform_rgb.y / 255.0f),
                                           _mm256_set1_ps(uniform_rgb.z / 255.0f), &light8};
@@ -362,7 +362,7 @@ void renderer_t::render_shadow_map(shadow_map_t *map, const mesh_t *mesh, const 
 
     const int32_t last = static_cast<int32_t>(map->size) - 1;
     const pixel_rect_t screen = {0, 0, last, last};
-    const tile_grid_t grid = tile_grid_t::make(screen);
+    const tile_grid_t grid = tile_grid_t::make(screen, state_->pool.size());
 
     frame_t frame = make_depth_frame(*mesh, map->view_projection, *model_matrix, map->depth.data(), map->size, &state_->scratch);
 
@@ -380,12 +380,10 @@ void renderer_t::render_shadow_map(shadow_map_t *map, const mesh_t *mesh, const 
 
     // what reaches out of the map towards the light is cut off, its back throws the shadow then
     if (state_->transform(frame, false, 0, mesh->vertex_count())) frame.hidden[1] = SIDE_NO_SHADOW;
-    const bool threaded = state_->pool.size() > 1;
-    if (!threaded && clear) std::fill(map->depth.begin(), map->depth.end(), INFINITY);
     if (frame.cutouts) {
-        state_->draw(frame, depth_cutout_policy_t{}, grid, threaded, threaded ? clear : nullptr, nullptr);
+        state_->draw(frame, depth_cutout_policy_t{}, grid, clear, nullptr);
     } else {
-        state_->draw(frame, depth_policy_t{}, grid, threaded, threaded ? clear : nullptr, nullptr);
+        state_->draw(frame, depth_policy_t{}, grid, clear, nullptr);
     }
 }
 
@@ -421,7 +419,7 @@ void renderer_t::render_background(openrast::FB2 *fb, const openrast::DB *db, co
         add_ground(*ground, camera, *settings, state_.get(), &frame);
     }
 
-    const tile_grid_t grid = tile_grid_t::make({0, 0, static_cast<int32_t>(fb->width) - 1, static_cast<int32_t>(fb->height) - 1});
+    const tile_grid_t grid = tile_grid_t::make({0, 0, static_cast<int32_t>(fb->width) - 1, static_cast<int32_t>(fb->height) - 1}, state_->pool.size());
     const size_t pixels = static_cast<size_t>(fb->width) * fb->height;
     msaa_buffers_t &msaa = state_->msaa;
     const bool samples = msaa.hold(fb, db);
@@ -447,10 +445,9 @@ void renderer_t::render_mesh(openrast::FB2 *fb, openrast::DB *db, const mesh_t *
 
     thread_pool_t &pool = state_->pool;
     msaa_buffers_t &msaa = state_->msaa;
-    const bool threaded = pool.size() > 1;
 
     const pixel_rect_t screen = {0, 0, static_cast<int32_t>(fb->width) - 1, static_cast<int32_t>(fb->height) - 1};
-    const tile_grid_t grid = tile_grid_t::make(screen);
+    const tile_grid_t grid = tile_grid_t::make(screen, pool.size());
 
     const size_t solid = settings->parts == PARTS_BLENDED ? 0 : mesh->solid_triangles();
     const size_t blended = settings->parts == PARTS_SOLID ? 0 : mesh->blended_triangles;
@@ -498,17 +495,8 @@ void renderer_t::render_mesh(openrast::FB2 *fb, openrast::DB *db, const mesh_t *
         msaa.fb = nullptr;
     }
 
-    // msaa always draws tile by tile, even on one thread: it keeps track of its samples per tile, and a tile's
-    // samples stay in the cache from the first triangle to the resolve
-    const bool tiled = threaded || use_msaa;
-
-    if (!tiled && clear_color) {
-        openrast::clear_buf_FB2(fb, *clear_color);
-        openrast::clear_DB(db, INFINITY);
-    }
-
     if (solid == 0) {
-        if (tiled && clear_color) state_->clear(frame, grid, *clear_color);
+        if (clear_color) state_->clear(frame, grid, *clear_color);
         if (blended == 0) return;
     }
 
@@ -562,7 +550,7 @@ void renderer_t::render_mesh(openrast::FB2 *fb, openrast::DB *db, const mesh_t *
     if (pbr) {
         pbr_frame_t pbr_frame = make_pbr_frame(frame, camera, *settings, environment_to_view(camera, *settings), projection);
         make_pbr_surfaces(*mesh, &state_->surfaces);
-        if (solid > 0) draw_pbr({state_.get(), &frame, &grid, tiled, clear_color, samples, &pbr_frame});
+        if (solid > 0) draw_pbr({state_.get(), &frame, &grid, clear_color, samples, &pbr_frame});
         // the layers get mixed as light, and that is only known when they keep how bright they are
         pbr_frame.glow = _mm256_set1_epi32(-1);
         pbr_frame.layers = true;
@@ -571,7 +559,7 @@ void renderer_t::render_mesh(openrast::FB2 *fb, openrast::DB *db, const mesh_t *
     }
 
     const light8_t light8(frame.lights);
-    if (solid > 0) draw_solid(frame, *settings, grid, tiled, clear_color, samples, light8, state_.get());
+    if (solid > 0) draw_solid(frame, *settings, grid, clear_color, samples, light8, state_.get());
     if (blended > 0) draw_see_through(&light8, nullptr);
 }
 

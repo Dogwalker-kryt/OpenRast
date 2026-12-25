@@ -11,6 +11,7 @@
 #include <strings.h>
 #include <algorithm>
 #include <array>
+#include <cfloat>
 #include <cmath>
 #include <cstring>
 #include <map>
@@ -23,6 +24,11 @@ namespace openrast {
 namespace {
 
 constexpr uint32_t NONE = UINT32_MAX;
+
+// see mesh_sample(): one of so many triangles, but at least and at most this many of them
+constexpr size_t TRIANGLES_PER_SAMPLE = 4;
+constexpr size_t MIN_SAMPLES = 64;
+constexpr size_t MAX_SAMPLES = 256;
 
 struct corner_t {
     uint32_t v;
@@ -920,6 +926,7 @@ bool mesh_build(const obj_model *model, const material_library_t *library, const
         }
     }
 
+    mesh_sample(mesh);
     if (animation && !animation->empty()) animation_bind(animation, mesh, sources);
     return true;
 
@@ -927,6 +934,50 @@ bool mesh_build(const obj_model *model, const material_library_t *library, const
     *mesh = mesh_t{};
     if (animation) *animation = animation_t{};
     return false;
+}
+
+void mesh_sample(mesh_t *mesh) {
+    mesh->samples.clear();
+    const size_t count = mesh->solid_triangles();
+    const size_t wanted = std::clamp(count / TRIANGLES_PER_SAMPLE, MIN_SAMPLES, MAX_SAMPLES);
+    if (count <= wanted) {
+        for (size_t t = 0; t < count; ++t) mesh->samples.push_back({static_cast<uint32_t>(t), 1.0f});
+        return;
+    }
+
+    // twice the area, 0 for broken triangles
+    const auto area_of = [&](const size_t t) {
+        const vec3f_t &a = mesh->positions[mesh->indexes[t * 3]], &b = mesh->positions[mesh->indexes[t * 3 + 1]], &c = mesh->positions[mesh->indexes[t * 3 + 2]];
+        const double ux = static_cast<double>(b.x) - a.x, uy = static_cast<double>(b.y) - a.y, uz = static_cast<double>(b.z) - a.z;
+        const double vx = static_cast<double>(c.x) - a.x, vy = static_cast<double>(c.y) - a.y, vz = static_cast<double>(c.z) - a.z;
+        const double x = uy * vz - uz * vy, y = uz * vx - ux * vz, z = ux * vy - uy * vx;
+        const double area = std::sqrt(x * x + y * y + z * z);
+        return area < DBL_MAX ? area : 0.0;
+    };
+    double total = 0.0;
+    for (size_t t = 0; t < count; ++t) total += area_of(t);
+
+    // half of them go by the area and half by the number, so there are enough big triangles and also enough small ones. a triangle
+    // with more than one sample's share speaks for itself alone. the others share one for every step, and which of them gets it
+    // changes from step to step: every 16th triangle of a ball would always be at the same place of its rings
+    const double step = 2.0 / static_cast<double>(wanted);
+    double sum = 0.0, place = 0.5, next = 0.5 * step;
+    for (size_t t = 0; t < count; ++t) {
+        const double share = (total > 0.0 ? area_of(t) / total : 0.0) + 1.0 / static_cast<double>(count);
+        if (share >= step) {
+            mesh->samples.push_back({static_cast<uint32_t>(t), 1.0f});
+            continue;
+        }
+        sum += share;
+        double taken = 0.0;
+        for (; sum >= next; ++taken) {
+            const double before = place;
+            place += 0.6180339887498949; // the golden ratio spreads them best
+            place -= std::floor(place);
+            next += (1.0 + place - before) * step;
+        }
+        if (taken > 0.0) mesh->samples.push_back({static_cast<uint32_t>(t), static_cast<float>(taken * step / share)});
+    }
 }
 
 bool mesh_load_obj(const char *path, mesh_t *mesh, std::vector<std::string> *warnings, std::string *error) {

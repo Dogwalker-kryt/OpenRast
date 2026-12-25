@@ -46,6 +46,10 @@ library and builds the example against it, and checks that OpenRast draws the sa
   single triangle, one after the other: for triangles all over the place, many of them exactly as far away as others, with
   holes, normal maps, shadows and MSAA, from outside, inside and in tiles of every shape. No pixel is nearer than the nearest
   corner of its triangle by more than the code reckons with, also in triangles as thin as a hair.
+- The samples of a mesh stand for as many triangles as it has and for the same area, whatever sizes they are and however regular it
+  is, and also when some of them are broken. What one thread guesses from them about its tiles is what is in the tiles when
+  every triangle is a sample, and close to it when they stand for many. It takes tiles for several layers and none for a single one,
+  and the picture is the same to the bit either way.
 - Leaving out hidden back faces doesn't change what a picture shows: closed models cover the same pixels with and without
   them, from every side and with every shading, and the picture is the same to the bit from inside, where the near plane
   cuts a model open, and through the holes of cutouts. Models with closed and open parts only lose the backs of the closed

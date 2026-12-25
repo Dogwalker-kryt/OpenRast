@@ -415,6 +415,8 @@ or not.
 
 A mesh you put together without `mesh_build()` counts as open and is drawn with both sides, until you set `mesh_t::closed`.
 Whoever cuts a hole into a mesh after `mesh_build()` should set `closed` to false and clear `triangle_sides`.
+When many of its triangles lie behind each other, `mesh_sample()` lets a renderer with one thread know, which can halve the time of
+a frame. `mesh_build()` calls it itself.
 
 The matrix of a mesh may mirror it, by a negative scale for example. Its fronts stay fronts, in the light, with normal maps
 and in shadows too.

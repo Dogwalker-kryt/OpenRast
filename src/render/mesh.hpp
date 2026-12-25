@@ -34,6 +34,14 @@ enum triangle_side_t : uint8_t {
  * @note triangles are wound counter clockwise seen from their front, the side the vertex normals point to. neighbours stay
  *       wound alike where a normal from the file bends away from a small fold, so back face culling works for any closed model
  */
+/**
+ * @brief a triangle of a mesh that also speaks for some of the others
+ */
+struct mesh_sample_t {
+    uint32_t triangle;
+    float stands_for; // that many triangles, itself included
+};
+
 struct mesh_t {
     std::vector<vec3f_t> positions;     // per vertex, model space
     std::vector<vec3f_t> normals;       // per vertex, unit length, model space
@@ -81,6 +89,9 @@ struct mesh_t {
     // pieces are closed. empty: closed holds for all triangles
     std::vector<uint8_t> triangle_sides;
 
+    // some of the solid triangles, for a quick guess at how many of them lie behind each other in a picture, see mesh_sample()
+    std::vector<mesh_sample_t> samples;
+
     size_t file_normal_corners = 0;     // corners that use a vn from the file
     size_t computed_normal_corners = 0; // corners whose normal got computed from the faces around them
     size_t reoriented_triangles = 0;    // triangles that got flipped to agree with their neighbours
@@ -116,6 +127,14 @@ struct mesh_t {
  * @return false when out of memory
  */
 bool mesh_build(const obj_model *model, const material_library_t *library, float crease_angle, mesh_t *mesh, animation_t *animation = nullptr);
+
+/**
+ * @brief picks mesh->samples. a renderer with one thread looks at them before it draws the mesh: where the triangles lie several layers
+ *        deep it is quicker to sort them into tiles first and to shade only what can be seen in the end. the picture is the same
+ *        either way, and without samples the triangles just get drawn one after the other
+ * @note mesh_build() calls it. call it after making a mesh by hand, it needs positions and indexes
+ */
+void mesh_sample(mesh_t *mesh);
 
 /**
  * @brief the crease angle of mesh_load_obj(), 60 degrees: a cube keeps its hard edges, a sphere gets smooth

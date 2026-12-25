@@ -27,8 +27,8 @@ flowchart TD
         smap["render_shadow_map(): depth seen from the light<br/>same pipeline, depth only"] -.->|shadows| setup
         setup["frame setup<br/>MVP, normal matrix, lights"] --> vtx["vertex stage, 8 at a time<br/>transform_vertices()"]
         vtx --> walk["triangle walk, 8 at a time<br/>walk_triangles(): facing, culling, bounds, clip_triangle()"]
-        walk -->|1 thread| direct["direct_sink_t: draw right away"]
-        walk -->|n threads or msaa| bin["bin_sink_t: sort into 32 / 64 px tiles"]
+        walk -->|1 thread, few layers| direct["direct_sink_t: draw right away"]
+        walk -->|n threads, msaa or many layers| bin["bin_sink_t: sort into 32 / 64 px tiles"]
         bin --> tiles["draw_tile(): every thread its part of the picture"]
         direct --> fill["shade_and_fill(): varyings, shader"]
         tiles --> fill
@@ -955,8 +955,8 @@ its control groups allow (`docker --cpus`, `CPUQuota=` of systemd). That last on
 for 2 CPUs and a thread on each of 4, the time is used up after half of every tenth of a second, and then all threads
 stand still for the other half. A limit of 2.5 counts as 2 for the same reason.
 
-With one thread and without MSAA, `direct_sink_t` draws every triangle as soon as the walk reaches it. With more
-threads, or with MSAA:
+With one thread and without MSAA, `direct_sink_t` draws every triangle as soon as the walk reaches it, unless
+[many of them lie behind each other](#one-thread-with-or-without-tiles). With more threads, or with MSAA:
 
 1. **Vertex stage** in blocks of 4096 vertices on all threads.
 2. **Binning**: the triangles are split into consecutive ranges, at least 1024 triangles and at most 4 per thread.
@@ -964,7 +964,7 @@ threads, or with MSAA:
    triangle's index to the list of every tile it reaches (`bin_sink_t`). For small triangles that is a single one, and its number
    comes from the bounds of 8 triangles at once. Others get into those their bounds touch, without the ones in the corners of a
    big box, which `classify_block()` finds on the outer side of an edge. Clipped triangles are stored with their corners and
-   varyings. Tiles are 64 × 64 pixels, or 32 × 32 when the screen would get fewer than 256 tiles.
+   varyings. Tiles are 64 × 64 pixels, or 32 × 32 when several threads would get fewer than 256 of them.
 3. **Sharing**: every thread gets a part of the tiles, see [below](#tiles-stay-with-their-thread). Each range remembers
    which tiles it used, so a small mesh costs nothing for the empty ones.
 4. **Drawing**: each thread goes through its tiles, clears each one when the call clears, and draws its triangles range by
@@ -1033,14 +1033,40 @@ more than 1.2 times the area of the tile and a quarter of a pixel for every tria
 are from the times of single tiles in 22 scenes. They are for physically based shading and textures. Colors that are cheaper
 have to be saved more often before that pays: without textures it takes 1.6 times the area of the tile, and 2.2 times when
 every triangle has only one color and there are no shadows (`VISIBLE_FIRST` of the policies). Most of all it saves inside of
-a building where everything has textures: such a frame of Sponza takes 4 instead of 11 ms with 4 threads. One thread without
-MSAA has no tiles.
+a building where everything has textures: such a frame of Sponza takes 4 instead of 11 ms with 4 threads.
 
 A [shadow map](#shadows) needs no second step, and the nearest depth is the same in whatever order the triangles come. So its
 tiles follow the same rule, but there the triangles just get drawn from near to far (`draw_depth_near_to_far()`), and of most of
 those that are hidden not a single pixel gets looked at. That saves the most with cutouts, whose textures have to be read at
 every pixel to know whether there is a hole: the shadow map of a building with plants and curtains takes 40 % less time with
 4 threads.
+
+### One thread, with or without tiles
+
+Several threads need tiles to share the work. One thread doesn't, and where every pixel is covered once they only cost time: a
+knot of many small triangles takes 10 to 20 % longer with them, and its shadow map 30 %. But without tiles there is no telling
+what can be seen before all triangles have been drawn, and inside of Sponza a frame takes 2.5 times as long that way. So one thread
+guesses which way is quicker before it draws a mesh, for the picture and for every shadow map (`tiles_pay_off()`).
+
+For that a mesh has up to 256 of its triangles as samples, each with the number of triangles it stands for (`mesh_sample()`, part
+of `mesh_build()`). Half of them are chosen by area and half by number: only by number they would miss the few large walls and
+floors of a building, only by area the thousands of small triangles, which take most of the time in the tiles. A triangle with
+more than a sample's share is a sample that only stands for itself. The others take turns in the order of the mesh, at irregular
+distances. A model made by a program repeats itself every so many triangles, and every 16th might always lie at the same place of
+its rings.
+
+For a frame the samples go the same way as all triangles, with vertices that have been transformed already, and get added to
+places of 64 × 64 pixels or more (`guess_sink_t`). One that stands for others doesn't know where they are, only that they are
+nearby, so it spreads over a square of 4 times their area. Then the rule from above says for every place how many pixels wouldn't
+be shaded in tiles, and that is compared with what the tiles cost: as long as 0.1 pixels for every pixel of a tile, and as long as
+1.2 pixels for every triangle, or as 8 in a shadow map, whose pixels are nothing but a depth. These numbers come from the times of
+147 pictures and shadow maps of 15 models. The rule gets 98 % of what there is to win in them, and where it takes tiles for nothing
+they are at most 4 % slower. The guess takes 2 to 35 µs, and up to 100 µs for Sponza, at most 1.5 % of the time that drawing takes.
+
+Inside of Sponza a frame with smooth shading takes 40 instead of 117 ms at 1920 × 1080, and one with physically based shading and
+shadows 53 instead of 129 ms at 1280 × 720. For single models it is 9 to 23 % less where parts of them lie behind others, and
+nothing where they don't. Meshes put together without `mesh_build()` have no samples and are drawn right away, until somebody calls
+`mesh_sample()` for them.
 
 ## Showing the result
 
