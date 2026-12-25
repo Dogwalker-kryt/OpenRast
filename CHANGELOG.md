@@ -29,14 +29,14 @@ Each version's section is also the text of its GitHub release.
   pole, soft at its top. `directional_light_t::disc` says how big a light looks in the sky, and `shadow_map_t::disc` can change
   that for the shadows alone. A frame with shadows takes 7 % longer on average than with the hard edges before, at most 19 %
 - Soft shadows in the light from all around, with every pbr picture: it gets darker in folds, between the parts of a model,
-  under it and on the ground it stands on. The model is looked at from 256 directions, more of them where more light comes
+  under it and on the ground it stands on. The model is looked at from 128 directions, more of them where more light comes
   from, and what is known about a grid of points holds for every camera until the light or the model changes.
   `-softshadows on|off|<directions>`, `o` in the viewer, `soft_shadows_aim()` and `renderer_t::render_soft_shadows()` in the
   library
 - Bounced light: what is in the way of the light from all around gives light of its own color instead, 4 times from surface
   to surface. A red wall in the sun makes a white one next to it reddish, and glowing surfaces are lamps. The ground gets
   that light too, also the one in a photo, and gives some of it back. `-bounces <n>`, `i` in the viewer. Both together take
-  0.1 to 0.5 seconds on 4 cores for the test models, and the viewer spreads that over several frames
+  0.1 to 0.4 seconds on 4 cores for the test models, and the viewer spreads that over several frames
 - Glow: what is brighter than white in a pbr picture, a lamp, the sun or a highlight, shines onto the picture around it in its
   own color, as in a camera. `-glow on|off|<0-1>` and `g` in the viewer, where it is on by default;
   `render_settings_t::glow` and `renderer_t::render_glow()` in the library. It adds about 1 ms to a frame of 1280 × 720 on 4

@@ -138,9 +138,14 @@ library and builds the example against it, and checks that OpenRast draws the sa
 `test_soft_shadows.cpp`
 
 - They are compared with formulas where there are some, and with rays followed one by one where there are none: the shadow
-  of a sphere on the ground, what a glowing square or a narrow lamp gives a floor and the ground, up close and far away
-  (Lambert's formula), sunlight that a colored floor throws onto the plate above it, folds, plates with holes, the inside
-  of things that are open, thin slabs with light on one side.
+  of a sphere or a square on the ground, from a hair above it to high up, boxes that stand on the ground, hang over it or go
+  through it, what a glowing square or a narrow lamp gives a floor and the ground, up close and far away (Lambert's formula),
+  sunlight that a colored floor throws onto the plate above it, folds, plates with holes, the inside of things that are open,
+  thin slabs with light on one side.
+- The directions from which the scene is looked at stand for all of the light: whichever way a surface faces, they give it
+  what the environment does. Each of them alone throws a shadow of the right size at the right place, whose edges are as soft
+  as the light from around that direction makes them, and a second, simple version of the shadows on the ground, one number at
+  a time, gets the same ones.
 - In a closed room whose walls all glow, every place on them is as bright as a formula says, and looks like a room without
   walls in light of that brightness.
 - Nothing changes where nothing is in the way. A floor looks the same whether it is a mesh of its own, a part of the model

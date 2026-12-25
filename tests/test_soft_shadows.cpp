@@ -1,7 +1,7 @@
 /**
- * Tests for soft shadows and the light that surfaces give each other: the lookups against ones written in double, shadows and
- * light that can be computed on paper (a sphere above the ground, a glowing square, a closed room that glows), a small scene
- * against rays sent out in double, whole pictures, and that threads and calls don't change a bit.
+ * Tests for soft shadows and the light that surfaces give each other: the lookups against ones written in double, where the light
+ * comes from, shadows and light that can be computed on paper (a sphere or a square above the ground, a glowing square, a closed
+ * room that glows), small scenes against rays sent out in double, whole pictures, and that threads and calls don't change a bit.
  */
 
 #include "../src/render/environment.hpp"
@@ -331,6 +331,120 @@ void test_lookup() {
     CHECK(_mm256_movemask_ps(_mm256_cmp_ps(sum, _mm256_set1_ps(4.0f), _CMP_LT_OQ)) == 0xFF, "soft lookup: broken places on the ground find something broken");
 }
 
+// ---- directions ----
+
+/**
+ * @brief the directions of an environment stand for all of its light and for the whole sphere, also for the part of it that is dark
+ * @param radiance of the environment, the same for red, green and blue
+ */
+void test_directions(const char *name, const std::function<double(vec3d_t)> &radiance) {
+    const environment_t environment = environment_build([&](const vec3f_t d) -> vec3f_t {
+        const auto l = static_cast<float>(radiance(to_double(d)));
+        return {l, l, l};
+    }, 64);
+    std::mt19937 rng(17);
+    std::vector<vec3d_t> normals = {{1.0, 0.0, 0.0}, {-1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, -1.0, 0.0}, {0.0, 0.0, 1.0}, {0.0, 0.0, -1.0}};
+    for (int i = 0; i < 20; ++i) normals.push_back(random_direction(rng));
+
+    vec3d_t all_light = {0.0, 0.0, 0.0};
+    for (const size_t count : {4096, 1000, 128, 17, 16}) {
+        for (const double turn : {0.0, 2.2}) {
+            const std::vector<render_detail::soft_direction_t> directions = render_detail::soft_pick_directions(environment, static_cast<float>(turn), count);
+            double size = 0.0, worst_length = 0.0;
+            vec3d_t light = {0.0, 0.0, 0.0};
+            bool fine = directions.size() == count;
+            for (const render_detail::soft_direction_t &d : directions) {
+                const vec3d_t direction = to_double(d.direction);
+                fine = fine && d.size > 0.0f && d.light >= 0.0f && d.radius > 0.0f && d.radius < 1.0f;
+                worst_length = std::max(worst_length, std::fabs(dot(direction, direction) - 1.0));
+                size += static_cast<double>(d.size);
+                light = light + direction * static_cast<double>(d.light);
+            }
+            CHECK(fine && worst_length < 1e-5 && std::fabs(size - 1.0) < 1e-5, "directions of %s: %zu instead of %zu, together %.6f of the sphere, lengths up to %.6f off", name, directions.size(),
+                  count, size, worst_length);
+            // however few there are, they pull to the same side with the same strength
+            light = turned(light, -turn);
+            if (count == 4096 && turn == 0.0) all_light = light;
+            CHECK(difference(light, all_light) < 1e-5 && std::isfinite(dot(light, light)), "directions of %s: %zu of them pull to another side, %.6f off", name, count, difference(light, all_light));
+
+            double worst = 0.0, worst_evenly = 0.0, brightest = 0.0;
+            for (const vec3d_t n : normals) {
+                double gets = 0.0, evenly = 0.0;
+                for (const render_detail::soft_direction_t &d : directions) {
+                    const double along = 4.0 * std::max(dot(to_double(d.direction), n), 0.0);
+                    gets += static_cast<double>(d.light) * along;
+                    evenly += static_cast<double>(d.size) * along;
+                }
+                const vec3f_t f = to_float(turned(n, -turn));
+                const double expected = lane(environment_irradiance(environment, _mm256_set1_ps(f.x), _mm256_set1_ps(f.y), _mm256_set1_ps(f.z)), 0).x;
+                worst = std::max(worst, std::fabs(gets - expected));
+                worst_evenly = std::max(worst_evenly, std::fabs(evenly - 1.0));
+                brightest = std::max(brightest, expected);
+            }
+            CHECK(worst < (count < 100 ? 0.3 : 0.03) * brightest && worst_evenly < (count < 100 ? 0.6 : count < 1000 ? 0.15 : 0.03),
+                  "directions of %s: with %zu of them a surface gets up to %.4f more or less light than it should, at most %.4f, and sees up to %.4f more or less of the sphere", name, count, worst,
+                  brightest, worst_evenly);
+        }
+    }
+}
+
+/**
+ * @brief light from everywhere comes from directions that are as far apart everywhere, light from a window mostly from there
+ */
+void test_where_directions_are() {
+    constexpr size_t COUNT = 128;
+    const std::vector<render_detail::soft_direction_t> even = render_detail::soft_pick_directions(even_light(), 0.0f, COUNT);
+    double least = 1.0, most = 0.0, closest = 2.0, narrow = 1.0, wide = 0.0;
+    for (const render_detail::soft_direction_t &d : even) {
+        least = std::min(least, static_cast<double>(d.size) * COUNT);
+        most = std::max(most, static_cast<double>(d.size) * COUNT);
+        // the radius of a circle that is this big, which is what a direction would have if there were nothing better
+        const double radius = static_cast<double>(d.radius) / std::sqrt(4.0 * static_cast<double>(d.size));
+        narrow = std::min(narrow, radius);
+        wide = std::max(wide, radius);
+        CHECK(std::fabs(static_cast<double>(d.light / d.size) / 0.6 - 1.0) < 0.02, "even light: a direction has %.4f of the light it should have", static_cast<double>(d.light / d.size) / 0.6);
+        for (const render_detail::soft_direction_t &other : even) {
+            if (&other != &d) closest = std::min(closest, std::sqrt(dot(to_double(d.direction) - to_double(other.direction), to_double(d.direction) - to_double(other.direction))));
+        }
+    }
+    // the middles of 128 squares of the same size on a sphere are 0.31 apart
+    CHECK(least > 0.45 && most < 1.3 && closest > 0.15, "even light: the parts of the sphere are %.2f to %.2f times as big as on average, and the closest directions %.3f apart", least, most, closest);
+    CHECK(narrow > 0.6 && wide < 0.75, "even light: the cones are %.3f to %.3f times as wide as circles as big as the parts", narrow, wide);
+
+    // a cell isn't a point either, so even where a part has only one or two of them there is a cone
+    double thin = 1.0;
+    for (const render_detail::soft_direction_t &d : render_detail::soft_pick_directions(even_light(), 0.0f, SOFT_SHADOWS_MAX_DIRECTIONS)) {
+        thin = std::min(thin, static_cast<double>(d.radius) / std::sqrt(4.0 * static_cast<double>(d.size)));
+    }
+    CHECK(thin > 0.35, "even light: with as many directions as there can be the cones are at least %.3f times as wide as circles as big as the parts", thin);
+
+    // no light at all counts as if some came from everywhere
+    const std::vector<render_detail::soft_direction_t> dark = render_detail::soft_pick_directions(no_light(), 0.0f, COUNT);
+    double off = dark.size() == COUNT ? 0.0 : 1.0;
+    for (size_t i = 0; i < std::min(dark.size(), COUNT); ++i) {
+        off = std::max({off, difference(to_double(dark[i].direction), to_double(even[i].direction)), std::fabs(static_cast<double>(dark[i].radius - even[i].radius)),
+                        std::fabs(static_cast<double>(dark[i].light - even[i].light) / 0.6)});
+    }
+    CHECK(off > 0.0 && off < 0.01, "no light: %zu directions, up to %.6f different from those for even light", dark.size(), off);
+
+    // a window that reaches 10 degrees to every side gives half of the light. without it there would be one direction in there
+    const vec3d_t window = unit({-0.5, 0.6, 0.4});
+    const double edge = std::cos(10.0 * PI / 180.0), size = 0.5 * (1.0 - edge);
+    const environment_t room = environment_build([&](const vec3f_t d) -> vec3f_t {
+        const float l = dot(to_double(d), window) > edge ? static_cast<float>(1.0 / size) : 1.0f;
+        return {l, l, l};
+    }, 128);
+    size_t inside = 0;
+    double from_there = 0.0, all = 0.0;
+    for (const render_detail::soft_direction_t &d : render_detail::soft_pick_directions(room, 0.0f, COUNT)) {
+        const bool in_window = dot(to_double(d.direction), window) > std::cos(13.0 * PI / 180.0);
+        inside += in_window;
+        all += static_cast<double>(d.light);
+        if (in_window) from_there += static_cast<double>(d.light);
+    }
+    CHECK(inside > 5 && inside < 32 && std::fabs(from_there / all - 0.5) < 0.1, "a window with half of the light, %.4f of the sphere: %zu of %zu directions with %.3f of the light", size, inside, COUNT, from_there / all);
+}
+
 // ---- shadows ----
 
 /**
@@ -438,6 +552,231 @@ void test_sphere_above_ground() {
         return std::equal(buf.fb->buffer, buf.fb->buffer + size_t{W} * H, plain.fb->buffer);
     };
     CHECK(same_as_without(&ground) && same_as_without(nullptr), "soft shadows on ground they weren't made for");
+}
+
+/**
+ * @brief soft_shade_ground() again, one number at a time, in pictures that are empty at first and have no borders
+ * @param depth what the light sees
+ */
+std::vector<double> shade_ground(const soft_shadows_t &soft, const render_detail::soft_view_t &view, const render_detail::soft_direction_t &direction, const std::vector<float> &depth) {
+    constexpr int MAP = render_detail::SOFT_MAP_SIZE, SIZE = 2 * MAP, LAST = 6;
+    const float (&m)[4][4] = view.world_to_texel.m;
+    const auto row = [&m](const int r, const double x, const double y, const double z) {
+        return static_cast<double>(m[r][0]) * x + static_cast<double>(m[r][1]) * y + static_cast<double>(m[r][2]) * z + static_cast<double>(m[r][3]);
+    };
+    // the depth of the ground at a place of the map
+    const double ground = static_cast<double>(soft.ground), ux = static_cast<double>(m[0][0]), uz = static_cast<double>(m[0][2]), vx = static_cast<double>(m[1][0]), vz = static_cast<double>(m[1][2]);
+    const auto ground_depth = [&](const double u, const double v) {
+        const double du = u - row(0, 0.0, ground, 0.0), dv = v - row(1, 0.0, ground, 0.0), area = ux * vz - uz * vx;
+        return row(2, (du * vz - uz * dv) / area, ground, (ux * dv - du * vx) / area);
+    };
+    const double here = ground_depth(0.0, 0.0), slopes = std::fabs(ground_depth(1.0, 0.0) - here) + std::fabs(ground_depth(0.0, 1.0) - here);
+
+    std::vector<double> pictures[LAST + 1];
+    for (int i = 0; i <= LAST; ++i) pictures[i].assign(static_cast<size_t>(SIZE >> i) * static_cast<size_t>(SIZE >> i), 0.0);
+    const auto cell = [&](const int i, const int x, const int y) -> double & { return pictures[i][static_cast<size_t>(y) * static_cast<size_t>(SIZE >> i) + static_cast<size_t>(x)]; };
+    for (int y = 0; y < MAP; ++y) {
+        for (int x = 0; x < MAP; ++x) {
+            const double above = ground_depth(x + 0.5, y + 0.5) - static_cast<double>(depth[static_cast<size_t>(y) * MAP + static_cast<size_t>(x)]);
+            if (!(above > static_cast<double>(view.bias) + 0.1 * slopes)) continue;
+            // a texel in the picture i is as soft as a circle with this square of the radius in the end: 4 / 3 * (4^i - 1)
+            const double wide = static_cast<double>(view.spread) * above, square = wide * wide;
+            const int px = x + MAP / 2, py = y + MAP / 2;
+            int i = 0;
+            while (i < LAST && 4.0 / 3.0 * (std::pow(4.0, i + 1) - 1.0) <= square) ++i;
+            const double least = 4.0 / 3.0 * (std::pow(4.0, i) - 1.0), most = 4.0 / 3.0 * (std::pow(4.0, i + 1) - 1.0), next = i < LAST ? (square - least) / (most - least) : 0.0;
+            cell(i, px >> i, py >> i) += (1.0 - next) / std::pow(4.0, i);
+            if (i < LAST) cell(i + 1, px >> (i + 1), py >> (i + 1)) += next / std::pow(4.0, i + 1);
+        }
+    }
+    for (int i = LAST; i > 0; --i) {
+        const int size = SIZE >> i;
+        const auto at = [&](const int x, const int y) { return x < 0 || y < 0 || x >= size || y >= size ? 0.0 : cell(i, x, y); };
+        for (int y = 0; y < 2 * size; ++y) {
+            for (int x = 0; x < 2 * size; ++x) {
+                const int near_x = x / 2, near_y = y / 2, next_x = near_x + (x % 2 ? 1 : -1), next_y = near_y + (y % 2 ? 1 : -1);
+                cell(i - 1, x, y) += (9.0 * at(near_x, near_y) + 3.0 * at(next_x, near_y) + 3.0 * at(near_x, next_y) + at(next_x, next_y)) / 16.0;
+            }
+        }
+    }
+
+    std::vector<double> missing;
+    const auto at = [&](const double x, const double y) { return x < 0.0 || y < 0.0 || x >= SIZE || y >= SIZE ? 0.0 : cell(0, static_cast<int>(x), static_cast<int>(y)); };
+    for (int i = 0; i < SOFT_SQUARES; ++i) {
+        const soft_square_t &square = soft.squares[i];
+        for (uint32_t z = 0; z < SOFT_SQUARE_SIZES[i]; ++z) {
+            for (uint32_t x = 0; x < SOFT_SQUARE_SIZES[i]; ++x) {
+                const double wx = static_cast<double>(square.x) + static_cast<double>(square.step) * x, wz = static_cast<double>(square.z) + static_cast<double>(square.step) * z;
+                const double u = row(0, wx, ground, wz) + MAP / 2 - 0.5, v = row(1, wx, ground, wz) + MAP / 2 - 0.5, fu = u - std::floor(u), fv = v - std::floor(v);
+                const double blended = (at(std::floor(u), std::floor(v)) * (1.0 - fu) + at(std::floor(u) + 1.0, std::floor(v)) * fu) * (1.0 - fv) +
+                                       (at(std::floor(u), std::floor(v) + 1.0) * (1.0 - fu) + at(std::floor(u) + 1.0, std::floor(v) + 1.0) * fu) * fv;
+                missing.push_back(std::min(blended, 1.0) * static_cast<double>(direction.light) * static_cast<double>(direction.direction.y));
+            }
+        }
+    }
+    return missing;
+}
+
+/**
+ * @brief the shadows that single directions throw on the ground against the ones above: straight down, grazing, sharp and very soft, of
+ *        a table, a pole, a pile of things, and of something that goes through the ground. one direction doesn't leave anything behind
+ *        for the next one, and light from below or things below the ground don't change anything
+ */
+void test_ground_against_simple() {
+    const vec3f_t gray = {0.5f, 0.5f, 0.5f};
+    mesh_t scenes[4];
+    add_level(&scenes[0], {0.2, 0.4, -0.1}, 0.5, true, gray);
+    add_box(&scenes[1], {-0.05, 0.01, 0.0}, {0.05, 2.0, 0.08}, false, gray);
+    add_level(&scenes[2], {-0.4, 1.5, 0.0}, 0.5, true, gray);
+    add_level(&scenes[2], {0.3, 0.01, 0.1}, 0.4, true, gray);
+    add_box(&scenes[2], {0.0, 0.3, -0.3}, {0.2, 0.5, 0.4}, false, gray);
+    add_sphere(&scenes[3], {0.0, 0.1, 0.0}, 0.6, gray);
+    add_box(&scenes[3], {0.7, -1.0, -0.2}, {1.0, -0.3, 0.2}, false, gray);
+    const struct {
+        vec3d_t direction;
+        double radius;
+    } lights[] = {{{0.0, 1.0, 0.0}, 0.0},     {{0.05, 1.0, 0.12}, 0.15}, {{0.6, 0.8, 0.1}, 0.1},   {{-0.3, 0.15, 1.0}, 0.3}, {{0.0, 1.0, 0.0}, 1.4}, {{1.0, 0.5, 0.2}, 0.04},
+                  {{0.4, -0.6, 0.5}, 0.1},    {{-1.0, 0.03, 0.3}, 0.2},  {{0.7, 0.4, -0.5}, 0.8},  {{0.1, 0.9, -0.4}, 0.02}, {{-0.5, 0.3, 0.5}, 0.4}};
+    double worst = 0.0, most = 0.0;
+    int dark = 0;
+    for (const mesh_t &scene : scenes) {
+        soft_shadows_t soft;
+        const placed_mesh_t placed = {&scene, mat4f_identity()};
+        CHECK(soft_shadows_aim(&soft, &placed, 1, 0.0f, pbr_settings(&even_light()), 16, 0) && soft.work, "shadows on the ground: no place for them");
+        thread_pool_t pool(1);
+        while (soft.work->stage == render_detail::SOFT_PLACES) render_detail::soft_find_places(&soft, &pool, 100);
+        render_detail::soft_looker_t looker;
+        for (const auto &light : lights) {
+            const render_detail::soft_direction_t direction = {to_float(unit(light.direction)), 0.7f, 1.0f, static_cast<float>(light.radius)};
+            soft.work->directions = {direction};
+            const render_detail::soft_view_t view = render_detail::soft_view(*soft.work, direction.direction, direction.radius);
+            render_detail::soft_look(*soft.work, view, &looker);
+            std::vector<int32_t> values(SOFT_GROUND_VALUES, 1000);
+            render_detail::soft_shade_ground(soft, view, direction, &looker, values.data());
+            if (light.direction.y < 0.0) {
+                CHECK(std::all_of(values.begin(), values.end(), [](const int32_t v) { return v == 1000; }), "shadows on the ground: there are some in the light from below");
+                continue;
+            }
+            const std::vector<double> expected = shade_ground(soft, view, direction, looker.depth);
+            const double whole = static_cast<double>(render_detail::SOFT_WHOLE) / static_cast<double>(direction.light) * static_cast<double>(direction.light * direction.direction.y);
+            for (size_t i = 0; i < SOFT_GROUND_VALUES; ++i) {
+                const double found = (values[i] - 1000) / whole, share = expected[i] / static_cast<double>(direction.light * direction.direction.y);
+                worst = std::max(worst, std::fabs(found - share));
+                most = std::max(most, found);
+                dark += share > 0.5;
+            }
+        }
+    }
+    CHECK(worst < 1e-3 && most < 1.00001 && dark > 500000, "shadows on the ground: up to %.5f off, up to %.5f of the light is missing, %d dark values", worst, most, dark);
+}
+
+/**
+ * @brief light from a single direction: the shadow of a level square on the ground has its size and lies where it should, and the
+ *        cone of the light makes its edges softer by as much as a circle would
+ */
+void test_blurred_shadow(const vec3d_t direction, const double height, const double radius) {
+    constexpr double GROUND = -0.3, HALF = 0.5;
+    constexpr int ROUNDS = 8, SIDE = 500;
+    double all_area = 0.0, spread[2] = {}, off = 0.0, darkest = 0.0;
+    for (int round = 0; round < ROUNDS; ++round) {
+        // how soft an edge gets depends on where it is in the cells of the pictures, only the average is right. corners without a
+        // triangle make the box around the mesh bigger, so it is always somewhere else
+        mesh_t scene;
+        add_level(&scene, {0.2, GROUND + height, -0.1}, HALF, true, {0.5f, 0.5f, 0.5f});
+        const double before = 0.3 * round / ROUNDS, behind = 0.3 * (round * 3 % ROUNDS) / ROUNDS;
+        for (const vec3d_t p : {vec3d_t{0.2 - HALF - before, GROUND + height, -0.1 - HALF - behind}, vec3d_t{0.2 + HALF + 0.3 - before, GROUND + height, -0.1 + HALF + 0.3 - behind}}) {
+            scene.positions.push_back(to_float(p));
+            scene.normals.push_back({0.0f, 1.0f, 0.0f});
+            scene.colors.push_back({0.5f, 0.5f, 0.5f});
+        }
+        soft_shadows_t soft;
+        const placed_mesh_t placed = {&scene, mat4f_identity()};
+        CHECK(soft_shadows_aim(&soft, &placed, 1, static_cast<float>(GROUND), pbr_settings(&even_light()), 16, 0) && soft.work, "blurred shadow: no place for it");
+        soft.work->directions = {{to_float(direction), 1.0f, 1.0f, static_cast<float>(radius)}};
+        soft.work->from_above = 1;
+        renderer_t renderer(2);
+        CHECK(renderer.render_soft_shadows(&soft) && soft.ready, "blurred shadow: it isn't done");
+
+        // sums over the ground: how much light is missing, where, and how far that is spread out
+        const double step = static_cast<double>(soft.squares[1].step) * (SOFT_SQUARE_SIZES[1] - 1) / SIDE;
+        double all = 0.0, sums[2] = {}, squares[2] = {};
+        for (int row = 0; row < SIDE; ++row) {
+            for (int column = 0; column < SIDE; ++column) {
+                const double at[2] = {static_cast<double>(soft.squares[1].x) + (column + 0.5) * step, static_cast<double>(soft.squares[1].z) + (row + 0.5) * step};
+                const double missing = 1.0 - on_ground(soft, soft.ground_light, at[0], at[1]);
+                all += missing;
+                darkest = std::max(darkest, missing);
+                for (int i = 0; i < 2; ++i) {
+                    sums[i] += missing * at[i];
+                    squares[i] += missing * at[i] * at[i];
+                }
+            }
+        }
+        all_area += all * step * step / ROUNDS;
+        for (int i = 0; i < 2; ++i) spread[i] += (squares[i] / all - sums[i] / all * (sums[i] / all)) / ROUNDS;
+        const double way = height / direction.y;
+        off = std::max({off, std::fabs(sums[0] / all - (0.2 - direction.x * way)), std::fabs(sums[1] / all - (-0.1 - direction.z * way))});
+    }
+    CHECK(std::fabs(all_area - 1.0) < 0.01 && off < 0.012 && darkest > 0.9, "shadow of a square, height %.1f, radius %.2f: its area is %.4f, it lies up to %.4f off, and %.4f of the light is missing in it",
+          height, radius, all_area, off, darkest);
+
+    // the mean of the squares of the distances to the middle along an axis: a third of the square of half the side, and a quarter of
+    // the square of the radius. slanted light has a longer way, and draws the circle out along the ground
+    const double flat = std::sqrt(direction.x * direction.x + direction.z * direction.z), wide = radius * height / direction.y;
+    const double along[2] = {flat > 0.0 ? direction.x / flat : 1.0, flat > 0.0 ? direction.z / flat : 0.0};
+    double worst = 0.0;
+    for (int i = 0; i < 2; ++i) {
+        const double drawn_out = along[i] * along[i] / (direction.y * direction.y) + 1.0 - along[i] * along[i];
+        worst = std::max(worst, std::fabs(spread[i] - HALF * HALF / 3.0 - 0.25 * wide * wide * drawn_out) / (0.25 * wide * wide + 1e-3));
+    }
+    CHECK(worst < 0.1, "shadow of a square, height %.1f, radius %.2f: its edges are %.4f times softer or harder than they should be, the squares are spread by %.4f and %.4f", height, radius, worst, spread[0],
+          spread[1]);
+}
+
+/**
+ * @brief the shadow of a level square on the ground, at different heights, against what the ground really sees of the light
+ * @param slope how much more light comes from one side, 0 = the same from everywhere
+ */
+void test_square_shadow(const double height, const double slope) {
+    constexpr double GROUND = 0.25, HALF = 0.5;
+    const auto radiance = [slope](const vec3d_t d) { return 0.5 + slope * (0.35 * d.x + 0.14 * d.y); };
+    const environment_t environment = environment_build([&](const vec3f_t d) -> vec3f_t {
+        const auto l = static_cast<float>(radiance(to_double(d)));
+        return {l, l, l};
+    }, 64);
+    mesh_t scene;
+    add_level(&scene, {0.0, GROUND + height, 0.0}, HALF, true, {0.5f, 0.5f, 0.5f});
+    const soft_shadows_t soft = compute(scene, static_cast<float>(GROUND), pbr_settings(&environment), 256, 0);
+
+    const vec3d_t corners[4] = {{-HALF, height, -HALF}, {-HALF, height, HALF}, {HALF, height, HALF}, {HALF, height, -HALF}};
+    const double all = 0.5 + slope * 0.14 * 2.0 / 3.0; // of the light on the ground, over pi
+    double sum = 0.0, squares = 0.0, worst = 0.0, darkest = 0.0;
+    int count = 0;
+    for (double x = -1.45; x < 1.5; x += 0.1) {
+        for (double z = -1.45; z < 1.5; z += 0.1) {
+            const vec3d_t place = {x, 0.0, z};
+            double missing = 0.0;
+            if (slope == 0.0) {
+                missing = polygon_share(place, {0.0, 1.0, 0.0}, corners);
+            } else {
+                constexpr int SIDE = 32;
+                for (int k = 0; k < SIDE * SIDE; ++k) {
+                    const vec3d_t to = vec3d_t{(k % SIDE + 0.5) / SIDE * 2.0 * HALF - HALF, height, (k / SIDE + 0.5) / SIDE * 2.0 * HALF - HALF} - place;
+                    const double d2 = dot(to, to);
+                    missing += radiance(unit(to)) * height * height / (d2 * d2) * (4.0 * HALF * HALF / (SIDE * SIDE)) / (PI * all);
+                }
+            }
+            const double off = on_ground(soft, soft.ground_light, x, z) - (1.0 - missing);
+            sum += off;
+            squares += off * off;
+            worst = std::max(worst, std::fabs(off));
+            darkest = std::max(darkest, missing);
+            ++count;
+        }
+    }
+    const double average = sum / count, rms = std::sqrt(squares / count);
+    CHECK(std::fabs(average) < 0.003 && rms < 0.01 && worst < 0.05, "square %.2f above the ground, light from one side %.1f: %.4f off on average, rms %.4f, up to %.4f where at most %.4f is missing", height,
+          slope, average, rms, worst, darkest);
 }
 
 /**
@@ -582,6 +921,66 @@ void test_against_rays(const double turn) {
     CHECK(count > 300 && dark / count > 0.1, "soft shadows against rays: %d places, %.3f dark", count, dark / count);
     CHECK(std::fabs(average[0]) < 0.004 && rms[0] < 0.02, "soft shadows against rays, turned by %.1f: %.4f off on average, rms %.4f", turn, average[0], rms[0]);
     CHECK(std::fabs(average[1]) < 0.004 && rms[1] < 0.02, "soft shadows against rays, turned by %.1f, evenly: %.4f off on average, rms %.4f", turn, average[1], rms[1]);
+}
+
+/**
+ * @brief boxes on the ground, above it and through it, in light that comes mostly from one side: the ground at random places against
+ *        rays. what lies below the ground doesn't matter
+ */
+void test_ground_against_rays(const double turn) {
+    constexpr double GROUND = -0.4;
+    const auto radiance = [](const vec3d_t d) { return 0.5 + 0.35 * d.x + 0.14 * d.y; };
+    const environment_t environment = environment_build([&](const vec3f_t d) -> vec3f_t {
+        const auto l = static_cast<float>(radiance(to_double(d)));
+        return {l, l, l};
+    }, 64);
+    mesh_t scene;
+    const vec3f_t gray = {0.5f, 0.5f, 0.5f};
+    add_box(&scene, {-0.7, GROUND, -0.6}, {-0.1, GROUND + 0.5, 0.1}, false, gray);
+    add_box(&scene, {0.3, GROUND, -0.2}, {0.5, GROUND + 1.1, 0.0}, false, gray);
+    add_box(&scene, {0.1, GROUND + 0.7, 0.2}, {0.9, GROUND + 0.8, 0.8}, false, gray);
+    add_box(&scene, {-0.9, GROUND - 0.4, 0.4}, {-0.5, GROUND + 0.2, 0.8}, false, gray);
+    add_box(&scene, {-0.2, GROUND - 0.8, -0.9}, {0.6, GROUND - 0.1, -0.4}, false, gray);
+    scene.closed = true;
+    render_settings_t settings = pbr_settings(&environment);
+    settings.environment_turn = static_cast<float>(turn);
+    const soft_shadows_t soft = compute(scene, static_cast<float>(GROUND), settings, 256, 0);
+
+    const tracer_t tracer(scene);
+    std::mt19937 rng(23);
+    std::uniform_real_distribution<double> uniform(0.0, 1.0);
+    double sum = 0.0, squares = 0.0, worst = 0.0, dark = 0.0;
+    int count = 0;
+    while (count < 400) {
+        const vec3d_t place = {2.6 * uniform(rng) - 1.3, GROUND, 2.6 * uniform(rng) - 1.3};
+        const auto in_box = [&](const double x0, const double x1, const double z0, const double z1) { return place.x > x0 && place.x < x1 && place.z > z0 && place.z < z1; };
+        if (in_box(-0.7, -0.1, -0.6, 0.1) || in_box(0.3, 0.5, -0.2, 0.0) || in_box(-0.9, -0.5, 0.4, 0.8)) continue;
+        constexpr int SIDE = 24;
+        double all = 0.0, seen = 0.0;
+        for (int k = 0; k < SIDE * SIDE; ++k) {
+            const double r = std::sqrt((k % SIDE + uniform(rng)) / SIDE), phi = 2.0 * PI * (k / SIDE + uniform(rng)) / SIDE;
+            const vec3d_t d = {r * std::cos(phi), std::sqrt(1.0 - r * r), r * std::sin(phi)};
+            const double light = radiance(turned(d, -turn));
+            all += light;
+            if (tracer.hit(place, d) == SIZE_MAX) seen += light;
+        }
+        const double off = on_ground(soft, soft.ground_light, place.x, place.z) - seen / all;
+        sum += off;
+        squares += off * off;
+        worst = std::max(worst, std::fabs(off));
+        dark += 1.0 - seen / all;
+        ++count;
+    }
+    const double average = sum / count, rms = std::sqrt(squares / count);
+    // right behind a box that stands on the ground its shadow is a bit too soft: only its lit sides are known
+    CHECK(dark / count > 0.1 && std::fabs(average) < 0.004 && rms < 0.02 && worst < 0.25, "ground against rays, turned by %.1f: %.4f off on average, rms %.4f, up to %.4f, %.3f dark", turn, average, rms,
+          worst, dark / count);
+
+    // the box below the ground alone has no shadow at all
+    mesh_t below;
+    add_box(&below, {-0.2, GROUND - 0.8, -0.9}, {0.6, GROUND - 0.1, -0.4}, false, gray);
+    const soft_shadows_t nothing = compute(below, static_cast<float>(GROUND), settings, 32, 0);
+    CHECK(std::all_of(nothing.ground_light.begin(), nothing.ground_light.end(), [](const uint16_t v) { return v == 65535; }), "a box below the ground throws a shadow on it");
 }
 
 /**
@@ -1996,9 +2395,22 @@ void test_broken_input() {
 
 void run_soft_shadow_tests() {
     test_lookup();
+    test_directions("even light", [](vec3d_t) { return 0.7; });
+    test_directions("light from one side", [](const vec3d_t d) { return 0.5 + 0.35 * d.x + 0.14 * d.y; });
+    test_directions("a room with a window", [](const vec3d_t d) { return dot(d, unit({0.3, 0.5, -0.7})) > 0.97 ? 20.0 : 0.3; });
+    test_directions("a window in the dark", [](const vec3d_t d) { return dot(d, unit({0.3, 0.5, -0.7})) > 0.97 ? 20.0 : 0.0; });
+    test_where_directions_are();
     test_sphere_above_ground();
-    test_against_rays(0.0);
-    test_against_rays(0.9);
+    for (const double radius : {0.0, 0.01, 0.02, 0.05, 0.1, 0.15}) test_blurred_shadow({0.0, 1.0, 0.0}, 1.0, radius);
+    test_ground_against_simple();
+    test_blurred_shadow({0.6, 0.8, 0.0}, 0.8, 0.15);
+    test_blurred_shadow({0.0, 0.6, -0.8}, 0.5, 0.2);
+    for (const double height : {0.05, 0.3, 1.0, 3.0}) test_square_shadow(height, 0.0);
+    for (const double height : {0.3, 1.0, 3.0}) test_square_shadow(height, 1.0);
+    for (const double turn : {0.0, 0.9}) {
+        test_against_rays(turn);
+        test_ground_against_rays(turn);
+    }
     test_close_surfaces();
     test_nothing_in_the_way();
     test_floor();

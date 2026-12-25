@@ -50,7 +50,7 @@ void print_usage() {
         "  -msaa <1|4>        samples per pixel, 4 smooths the edges (default 1)\n"
         "  -lights <preset>   camera (one light moving with the camera), sun, studio (three colored lights) or none\n"
         "  -shadows           the first light casts shadows\n"
-        "  -softshadows <on|off|directions>  pbr: soft shadows in the light from all around, looked at from 256 directions\n"
+        "  -softshadows <on|off|directions>  pbr: soft shadows in the light from all around, looked at from 128 directions\n"
         "                     or as many as you say, %u to %u (default on)\n"
         "  -bounces <n>       pbr: how often light goes on from one surface to the next, up to %u, 0 = never (default %u).\n"
         "                     only together with soft shadows\n"

@@ -1,8 +1,7 @@
 /**
  * @file
- * @brief soft shadows: picking directions where the light is, finding the places the surfaces look up, drawing the meshes as
- *        the light sees them, testing what of every direction the places see, and turning that into the grid and the squares
- *        of soft_shadows_t
+ * @brief soft shadows: finding the places the surfaces look up, drawing the meshes as the light sees them, testing how much of
+ *        the light from every direction gets to the places, and turning that into the grid of soft_shadows_t
  */
 
 #include "soft_shadows.hpp"
@@ -25,8 +24,6 @@ void soft_shadows_work_deleter_t::operator()(soft_shadows_work_t *work) const {
 
 namespace {
 
-constexpr float PI = 3.14159265f;
-
 // the grid has this many points along the longest side of the box, and a few around it: surfaces look up the points next to
 // them on their side
 constexpr int GRID_SIZE = 64;
@@ -48,97 +45,15 @@ constexpr uint32_t BACKS = 6; // they get collected apart from the fronts, at so
 
 // a depth map leaves this many texels free around the box, what lies outside of the map finds its border
 constexpr float MAP_ROOM = 2.0f;
-// a direction looks at its depth map this many times to find what is in the way, then again to see how much of it
-constexpr int TAPS = 12;
+// a place looks at the depth map of a direction once and then this many times to find what is in the way, and this many times again to
+// see how much of the light it takes
+constexpr int TAPS = 6;
 
 constexpr float TILT_COS = SOFT_TILT_COS, TILT_SIN = SOFT_TILT_SIN;
-constexpr size_t NORMALS = SOFT_NORMALS, PLACE_FLOATS = SOFT_PLACE_FLOATS;
-constexpr size_t PLACE_SUMS = 2 * NORMALS * 8; // a group of soft_shadows_work_t::blocked: weighted by the light, then evenly
-
-// all directions together add up to this in soft_shadows_work_t::blocked, no sum gets bigger
-constexpr float WHOLE = static_cast<float>(1 << 30);
+constexpr size_t NORMALS = SOFT_NORMALS, PLACE_FLOATS = SOFT_PLACE_FLOATS, PLACE_SUMS = SOFT_PLACE_SUMS;
 
 bool finite(const vec3f_t v) {
     return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
-}
-
-/**
- * @brief how bright the light from a direction is, without the detail that is smaller than a cone
- * @param radius of the cone
- */
-float brightness_from(const environment_t &environment, const vec3f_t d, const float radius) {
-    const float roughness = std::min(0.85f * std::sqrt(radius), 1.0f);
-    const rgb8_t c = environment_reflection(environment, _mm256_set1_ps(d.x), _mm256_set1_ps(d.y), _mm256_set1_ps(d.z), _mm256_set1_ps(roughness));
-    const float gray = 0.2126f * _mm256_cvtss_f32(c.r) + 0.7152f * _mm256_cvtss_f32(c.g) + 0.0722f * _mm256_cvtss_f32(c.b);
-    return gray > 0.0f ? gray : 0.0f;
-}
-
-/**
- * @brief count directions spread over the sphere, more of them where more light comes from
- * @param turn of the environment
- */
-std::vector<soft_direction_t> pick_directions(const environment_t &environment, const float turn, const uint32_t count) {
-    // cells of the sphere that are all of the same size: rows of the same height, from the top to the bottom
-    constexpr int ROWS = 32, COLUMNS = 64;
-    // this part of the directions is spread evenly, the rest follows the light
-    constexpr float EVEN = 0.3f;
-    const auto direction = [](const float down, const float around) -> vec3f_t {
-        const float y = 1.0f - 2.0f * down, r = std::sqrt(std::max(1.0f - y * y, 0.0f)), angle = 2.0f * PI * around;
-        return {r * std::cos(angle), y, r * std::sin(angle)};
-    };
-    std::array<float, size_t{ROWS} * COLUMNS> cells;
-    float sum = 0.0f;
-    for (int y = 0; y < ROWS; ++y) {
-        for (int x = 0; x < COLUMNS; ++x) {
-            const float light = brightness_from(environment, direction((static_cast<float>(y) + 0.5f) / ROWS, (static_cast<float>(x) + 0.5f) / COLUMNS), 0.1f);
-            sum += cells[static_cast<size_t>(y * COLUMNS + x)] = light;
-        }
-    }
-    // 1 = as many directions as if they were spread evenly
-    const float to_share = sum > 0.0f && std::isfinite(sum) ? static_cast<float>(cells.size()) / sum : 0.0f;
-    std::array<float, ROWS> rows;
-    float all = 0.0f;
-    for (size_t y = 0; y < ROWS; ++y) {
-        rows[y] = 0.0f;
-        for (size_t x = 0; x < COLUMNS; ++x) {
-            float &cell = cells[y * COLUMNS + x];
-            rows[y] += cell = to_share > 0.0f ? EVEN + (1.0f - EVEN) * cell * to_share : 1.0f;
-        }
-        all += rows[y];
-    }
-
-    // finds the part of parts that v (from 0 to their sum) falls into, and how far it is through it, from 0 to 1
-    const auto find = [](const float *parts, const int n, float v, float *through) {
-        int i = 0;
-        while (i < n - 1 && v >= parts[i]) v -= parts[i++];
-        *through = std::clamp(v / parts[i], 0.0f, 1.0f);
-        return i;
-    };
-    const float turn_cos = std::cos(turn), turn_sin = std::sin(turn);
-    std::vector<soft_direction_t> out(count);
-    float light = 0.0f;
-    for (uint32_t k = 0; k < count; ++k) {
-        // the R2 sequence: points of a square that lie evenly, however many there are
-        constexpr double STEP_1 = 0.75487766624669276005, STEP_2 = 0.56984029099805326591;
-        const auto u = static_cast<float>(std::fmod(0.5 + (k + 1.0) * STEP_1, 1.0));
-        const auto v = static_cast<float>(std::fmod(0.5 + (k + 1.0) * STEP_2, 1.0));
-        float down, around;
-        const int y = find(rows.data(), ROWS, u * all, &down);
-        const int x = find(&cells[static_cast<size_t>(y * COLUMNS)], COLUMNS, v * rows[static_cast<size_t>(y)], &around);
-        const vec3f_t d = direction((static_cast<float>(y) + down) / ROWS, (static_cast<float>(x) + around) / COLUMNS);
-
-        soft_direction_t &o = out[k];
-        o.direction = {turn_cos * d.x + turn_sin * d.z, d.y, turn_cos * d.z - turn_sin * d.x};
-        o.size = 1.0f / (cells[static_cast<size_t>(y * COLUMNS + x)] * static_cast<float>(count));
-        o.radius = std::sqrt(4.0f * o.size); // of a circle that covers as much of the sphere
-        o.light = brightness_from(environment, d, o.radius) * o.size;
-        light += o.light;
-    }
-    // no light at all counts as light from everywhere
-    if (!(light > 0.0f) || !std::isfinite(light)) {
-        for (soft_direction_t &o : out) o.light = o.size;
-    }
-    return out;
 }
 
 /**
@@ -307,7 +222,6 @@ struct cone_t {
         float x, y, radius;
     };
     const float *depth;
-    const float *free = nullptr; // see soft_looker_t. null = not there
     soft_view_t view;
     tap_t search[TAPS], cover[TAPS];
 
@@ -324,13 +238,10 @@ struct cone_t {
     }
 
     /**
-     * @tparam OnGround the places are on the ground: everything that is left in the map after keep_above_ground() can be in the
-     *         way. on a mesh the surface around a place itself isn't
      * @param x, y, z world space
-     * @param plane of the surface, only used on a mesh
+     * @param plane of the surface: what lies in it isn't in the way
      * @return from 0 to 1, how much of the cone is blocked
      */
-    template <bool OnGround>
     __always_inline __m256 blocked(const __m256 x, const __m256 y, const __m256 z, const plane8_t &plane) const {
         const float (&to_texel)[4][4] = view.world_to_texel.m;
         const auto coordinate = [&](const float *row, const float add) {
@@ -348,30 +259,22 @@ struct cone_t {
 
         // the cone is this wide where the meshes begin
         const __m256 widest = _mm256_max_ps(_mm256_mul_ps(spreads, _mm256_min_ps(_mm256_add_ps(far, one), _mm256_set1_ps(2.0f))), one);
-        if (OnGround && free) {
-            constexpr int SHIFT = 3, ROW = SOFT_MAP_SIZE / SOFT_FREE_SIZE;
-            static_assert(1 << SHIFT == SOFT_FREE_SIZE && ROW == 32, "the shifts have to fit");
-            const __m256i square = _mm256_add_epi32(_mm256_slli_epi32(_mm256_srli_epi32(texel(v), SHIFT), 5), _mm256_srli_epi32(texel(u), SHIFT));
-            if (_mm256_movemask_ps(_mm256_cmp_ps(_mm256_castsi256_ps(openrast::simd::load8(free, square)), widest, _CMP_LT_OQ)) == 0) return zero;
-        }
 
         // how high above the plane of the surface something is: h[0] * column + h[1] * row + h[2] * distance + h[3]. what is behind
         // it can't be in the way of light from its front, no matter how slanted and how close. what light from the back meets
         // counts in any case. the map is only as exact as 1/16 texel
+        const float scale = view.texel * view.texel;
+        const auto per_texel = [&](const float *row) {
+            const __m256 sum = _mm256_fmadd_ps(plane.normal[0], _mm256_set1_ps(row[0] * scale), _mm256_fmadd_ps(plane.normal[1], _mm256_set1_ps(row[1] * scale), _mm256_mul_ps(plane.normal[2], _mm256_set1_ps(row[2] * scale))));
+            return _mm256_and_ps(front, sum);
+        };
+        const __m256 half = _mm256_set1_ps(0.5f);
         __m256 h[4];
-        if constexpr (!OnGround) {
-            const float scale = view.texel * view.texel;
-            const auto per_texel = [&](const float *row) {
-                const __m256 sum = _mm256_fmadd_ps(plane.normal[0], _mm256_set1_ps(row[0] * scale), _mm256_fmadd_ps(plane.normal[1], _mm256_set1_ps(row[1] * scale), _mm256_mul_ps(plane.normal[2], _mm256_set1_ps(row[2] * scale))));
-                return _mm256_and_ps(front, sum);
-            };
-            const __m256 half = _mm256_set1_ps(0.5f);
-            h[0] = per_texel(to_texel[0]);
-            h[1] = per_texel(to_texel[1]);
-            h[2] = _mm256_and_ps(front, _mm256_mul_ps(plane.along, _mm256_set1_ps(view.deep)));
-            const __m256 at_place = _mm256_sub_ps(plane.above, _mm256_set1_ps(0.3f * view.texel));
-            h[3] = _mm256_blendv_ps(one, _mm256_fnmadd_ps(h[0], _mm256_sub_ps(u, half), _mm256_fnmadd_ps(h[1], _mm256_sub_ps(v, half), at_place)), front);
-        }
+        h[0] = per_texel(to_texel[0]);
+        h[1] = per_texel(to_texel[1]);
+        h[2] = _mm256_and_ps(front, _mm256_mul_ps(plane.along, _mm256_set1_ps(view.deep)));
+        const __m256 at_place = _mm256_sub_ps(plane.above, _mm256_set1_ps(0.3f * view.texel));
+        h[3] = _mm256_blendv_ps(one, _mm256_fnmadd_ps(h[0], _mm256_sub_ps(u, half), _mm256_fnmadd_ps(h[1], _mm256_sub_ps(v, half), at_place)), front);
 
         // what is in the way at one tap, and how far it is from the place. there is nothing in the texels of the border
         const auto look = [&](const tap_t &tap, const __m256 radius, __m256 *distance) {
@@ -380,16 +283,12 @@ struct cone_t {
             const __m256i row = texel(_mm256_fmadd_ps(radius, _mm256_set1_ps(tap.y), v));
             *distance = _mm256_sub_ps(far, _mm256_castsi256_ps(openrast::simd::load8(depth, _mm256_add_epi32(_mm256_slli_epi32(row, 8), column))));
             const __m256 in_front = _mm256_cmp_ps(*distance, zero, _CMP_GT_OQ);
-            if constexpr (OnGround) {
-                return in_front;
-            } else {
-                const __m256 height = _mm256_fmadd_ps(h[0], _mm256_cvtepi32_ps(column), _mm256_fmadd_ps(h[1], _mm256_cvtepi32_ps(row), _mm256_fmadd_ps(h[2], *distance, h[3])));
-                // only what lies in the cone at its distance (or not far beside it), else a surface the light grazes would
-                // find itself in the way
-                const __m256 width = _mm256_max_ps(_mm256_mul_ps(_mm256_mul_ps(spreads, *distance), _mm256_set1_ps(2.0f)), one);
-                const __m256 in_cone = _mm256_cmp_ps(_mm256_mul_ps(radius, _mm256_set1_ps(tap.radius)), width, _CMP_LE_OQ);
-                return _mm256_and_ps(_mm256_and_ps(in_front, in_cone), _mm256_cmp_ps(height, zero, _CMP_GT_OQ));
-            }
+            const __m256 height = _mm256_fmadd_ps(h[0], _mm256_cvtepi32_ps(column), _mm256_fmadd_ps(h[1], _mm256_cvtepi32_ps(row), _mm256_fmadd_ps(h[2], *distance, h[3])));
+            // only what lies in the cone at its distance (or not far beside it), else a surface the light grazes would find
+            // itself in the way
+            const __m256 width = _mm256_max_ps(_mm256_mul_ps(_mm256_mul_ps(spreads, *distance), _mm256_set1_ps(2.0f)), one);
+            const __m256 in_cone = _mm256_cmp_ps(_mm256_mul_ps(radius, _mm256_set1_ps(tap.radius)), width, _CMP_LE_OQ);
+            return _mm256_and_ps(_mm256_and_ps(in_front, in_cone), _mm256_cmp_ps(height, zero, _CMP_GT_OQ));
         };
 
         __m256 count = zero, nearness = zero;
@@ -416,80 +315,6 @@ struct cone_t {
         return _mm256_and_ps(any, _mm256_mul_ps(sum, _mm256_set1_ps(1.0f / TAPS)));
     }
 };
-
-/**
- * @brief leaves only what is above the ground in a depth map, seen from there: a floor among the meshes lies just on it and is
- *        never in the way. and finds out how far it is to the next thing everywhere
- * @param place world space, somewhere on the ground
- */
-void keep_above_ground(const soft_view_t &view, const vec3f_t place, soft_looker_t *looker) {
-    // a step along the ground changes the texel and the depth: how much the depth changes from texel to texel follows from a
-    // step along x and one along z
-    const mat4f_t &m = view.world_to_texel;
-    const float *u = m.m[0], *v = m.m[1], *z = m.m[2];
-    const float area = u[0] * v[2] - v[0] * u[2];
-    const float across = area != 0.0f ? (z[0] * v[2] - v[0] * z[2]) / area : 0.0f, down = area != 0.0f ? (u[0] * z[2] - z[0] * u[2]) / area : 0.0f;
-    // the corners of what the map shows are only as exact as 1/16 texel
-    const float bias = view.bias + 0.1f * (std::fabs(across) + std::fabs(down));
-    const vec3f_t at = place_of(m, place);
-    const float start = at.z - bias - across * (at.x - 0.5f) - down * (at.y - 0.5f); // in the middle of the first texel
-
-    constexpr size_t SQUARES = SOFT_MAP_SIZE / SOFT_FREE_SIZE;
-    std::vector<float> &free = looker->free;
-    free.assign(SQUARES * SQUARES, static_cast<float>(SQUARES));
-    const __m256 infinity = _mm256_set1_ps(INFINITY);
-    static_assert(SOFT_FREE_SIZE == 8, "a square is 8 texels wide");
-    for (size_t y = 0; y < SOFT_MAP_SIZE; ++y) {
-        const __m256 row = _mm256_set1_ps(start + down * static_cast<float>(y));
-        for (size_t x = 0; x < SOFT_MAP_SIZE; x += 8) {
-            float *depth = &looker->depth[y * SOFT_MAP_SIZE + x];
-            const __m256 columns = _mm256_add_ps(_mm256_set1_ps(static_cast<float>(x)), _mm256_setr_ps(0, 1, 2, 3, 4, 5, 6, 7));
-            const __m256 stored = _mm256_loadu_ps(depth);
-            const __m256 above = _mm256_cmp_ps(stored, _mm256_fmadd_ps(columns, _mm256_set1_ps(across), row), _CMP_LT_OQ);
-            _mm256_storeu_ps(depth, _mm256_blendv_ps(infinity, stored, above));
-            if (_mm256_movemask_ps(above) != 0) free[y / 8 * SQUARES + x / 8] = 0.0f;
-        }
-    }
-
-    // steps of a chess king to the next square with something in it: from the top left, then from the bottom right
-    const auto look = [&free](const size_t x, const size_t y, const int dx, const int dy, float *least) {
-        const size_t nx = x + static_cast<size_t>(dx), ny = y + static_cast<size_t>(dy); // -1 wraps around to a big number
-        if (nx < SQUARES && ny < SQUARES) *least = std::min(*least, free[ny * SQUARES + nx] + 1.0f);
-    };
-    for (size_t i = 0; i < SQUARES * SQUARES; ++i) {
-        const size_t x = i % SQUARES, y = i / SQUARES;
-        for (int dx = -1; dx <= 1; ++dx) look(x, y, dx, -1, &free[i]);
-        look(x, y, -1, 0, &free[i]);
-    }
-    for (size_t i = SQUARES * SQUARES; i-- > 0;) {
-        const size_t x = i % SQUARES, y = i / SQUARES;
-        for (int dx = -1; dx <= 1; ++dx) look(x, y, dx, 1, &free[i]);
-        look(x, y, 1, 0, &free[i]);
-    }
-    // the next square begins right behind the border of this one, at least so many texels away
-    for (float &f : free) f = std::max(f - 1.0f, 0.0f) * SOFT_FREE_SIZE;
-}
-
-__always_inline void add_to(int32_t *sums, const __m256 v) {
-    __m256i *at = reinterpret_cast<__m256i *>(sums);
-    _mm256_storeu_si256(at, _mm256_add_epi32(_mm256_loadu_si256(at), _mm256_cvtps_epi32(v)));
-}
-
-/**
- * @brief all the light there is for the surfaces of soft_shadows_work_t::blocked, in its units
- */
-struct whole_light_t {
-    float light, size; // what soft_direction_t::light and size get multiplied with
-};
-
-whole_light_t whole_light(const soft_shadows_work_t &work) {
-    float light = 0.0f, size = 0.0f;
-    for (const soft_direction_t &d : work.directions) {
-        light += d.light;
-        size += d.size;
-    }
-    return {WHOLE / light, WHOLE / size};
-}
 
 /**
  * @brief looks up the light the ground gives back
@@ -606,17 +431,6 @@ size_t join_users(soft_users_t *users, size_t count) {
     }
 }
 
-/**
- * @brief the sum of what the threads counted
- */
-__m256i sum_of(const std::vector<std::vector<int32_t>> &blocked, const size_t first) {
-    __m256i sum = _mm256_setzero_si256();
-    for (const std::vector<int32_t> &part : blocked) {
-        if (!part.empty()) sum = _mm256_add_epi32(sum, _mm256_loadu_si256(reinterpret_cast<const __m256i *>(&part[first])));
-    }
-    return sum;
-}
-
 } // namespace
 
 bool soft_shadows_aim(soft_shadows_t *soft, const placed_mesh_t *meshes, const size_t mesh_count, const float ground, const render_settings_t &settings,
@@ -655,7 +469,7 @@ bool soft_shadows_aim(soft_shadows_t *soft, const placed_mesh_t *meshes, const s
 
     const environment_t &environment = environment_of(settings);
     const float turn = std::isfinite(settings.environment_turn) ? settings.environment_turn : 0.0f;
-    work.directions = pick_directions(environment, turn, std::clamp(directions, SOFT_SHADOWS_MIN_DIRECTIONS, SOFT_SHADOWS_MAX_DIRECTIONS));
+    work.directions = soft_pick_directions(environment, turn, std::clamp(directions, SOFT_SHADOWS_MIN_DIRECTIONS, SOFT_SHADOWS_MAX_DIRECTIONS));
     work.from_above = work.directions.size();
     work.bounces = std::min(bounces, SOFT_SHADOWS_MAX_BOUNCES);
     if (work.bounces > 0) {
@@ -759,6 +573,8 @@ soft_view_t soft_view(const soft_shadows_work_t &work, const vec3f_t direction, 
     const float texel = 2.0f * side / SIZE;
     view.spread = radius * deep / texel;
     view.bias = 0.5f * texel / deep;
+    view.reach_x = reach(x) / texel;
+    view.reach_y = reach(y) / texel;
     view.texel = texel;
     view.deep = deep;
     return view;
@@ -899,29 +715,23 @@ void soft_look(const soft_shadows_work_t &work, const soft_view_t &view, soft_lo
 namespace {
 
 /**
- * @brief adds the light from one direction that doesn't get where it should
- * @param looker after soft_look(). its depth map gets changed
- * @param sums one of soft_shadows_work_t::blocked, empty = nothing was added yet. they are whole numbers, so it doesn't matter
- *        who adds what first
+ * @brief adds the light from a direction that doesn't get to the places
+ * @param looker after soft_look()
+ * @param sums PLACE_SUMS for each group of soft_shadows_work_t::places
  */
-void add_direction(const soft_shadows_t &soft, const soft_view_t &view, const soft_direction_t &direction, soft_looker_t *looker, std::vector<int32_t> *sums) {
+void shade_places(const soft_shadows_t &soft, const soft_view_t &view, const soft_direction_t &direction, const soft_looker_t &looker, int32_t *sums) {
     const soft_shadows_work_t &work = *soft.work;
     const vec3f_t d = direction.direction;
-    cone_t cone(looker->depth.data(), view, direction.direction.x * 100.0f + direction.direction.z * 10.0f);
-    const whole_light_t whole = whole_light(work);
-    const bool has_ground = std::isfinite(soft.ground);
-    const size_t groups = work.places.size() / PLACE_FLOATS;
-    if (sums->empty()) sums->assign(groups * PLACE_SUMS + (has_ground ? SOFT_GROUND_VALUES : 0), 0);
-
+    const cone_t cone(looker.depth.data(), view, d.x * 100.0f + d.z * 10.0f);
+    const soft_whole_t whole = soft_whole(work);
     // light from below comes from the ground, which can lie in the shadow itself
-    const bool from_ground = has_ground && d.y < -1e-3f;
+    const bool from_ground = std::isfinite(soft.ground) && d.y < -1e-3f;
     const soft_lookup_t given_back = from_ground ? back_lookup(soft) : soft_lookup_t{};
     const __m256 light = _mm256_set1_ps(direction.light * whole.light);
     const __m256 size = _mm256_set1_ps(direction.size * whole.size);
     const __m256 zero = _mm256_setzero_ps(), sign = _mm256_set1_ps(-0.0f);
-    const float *group = work.places.data();
-    int32_t *out = sums->data();
-    for (size_t i = 0; i < groups; ++i, group += PLACE_FLOATS, out += PLACE_SUMS) {
+    for (size_t i = 0; i < work.places.size() / PLACE_FLOATS; ++i, sums += PLACE_SUMS) {
+        const float *group = &work.places[i * PLACE_FLOATS];
         const __m256 normal[3] = {_mm256_loadu_ps(group + 24), _mm256_loadu_ps(group + 32), _mm256_loadu_ps(group + 40)};
         const __m256 along = _mm256_fmadd_ps(normal[0], _mm256_set1_ps(d.x), _mm256_fmadd_ps(normal[1], _mm256_set1_ps(d.y), _mm256_mul_ps(normal[2], _mm256_set1_ps(d.z))));
         // light from further behind doesn't reach the tilted normals either
@@ -938,7 +748,7 @@ void add_direction(const soft_shadows_t &soft, const soft_view_t &view, const so
         plane.above = _mm256_mul_ps(on_plane(normal[0], normal[1], normal[2]), _mm256_sub_ps(off, back));
         const __m256 x = _mm256_fnmadd_ps(back, normal[0], _mm256_loadu_ps(group)), y = _mm256_fnmadd_ps(back, normal[1], _mm256_loadu_ps(group + 8)),
                      z = _mm256_fnmadd_ps(back, normal[2], _mm256_loadu_ps(group + 16));
-        __m256 blocked = cone.blocked<false>(x, y, z, plane);
+        __m256 blocked = cone.blocked(x, y, z, plane);
         if (from_ground) {
             // where the direction meets the ground. a place below it is looked up by surfaces that face down right above it
             const __m256 above = _mm256_max_ps(_mm256_sub_ps(y, _mm256_set1_ps(soft.ground)), zero);
@@ -957,109 +767,9 @@ void add_direction(const soft_shadows_t &soft, const soft_view_t &view, const so
         cosines_of(normal, d, cosines);
         for (size_t n = 0; n < NORMALS; ++n) {
             const __m256 missing = _mm256_mul_ps(blocked, cosines[n]);
-            add_to(out + n * 8, _mm256_mul_ps(missing, light));
-            add_to(out + (NORMALS + n) * 8, _mm256_mul_ps(missing, size));
+            soft_add(sums + n * 8, _mm256_mul_ps(missing, light));
+            soft_add(sums + (NORMALS + n) * 8, _mm256_mul_ps(missing, size));
         }
-    }
-    if (!has_ground || !(d.y > 0.0f)) return;
-
-    // the box throws its shadow onto this part of the ground, and a bit further where the cone gets wide
-    const float low_y = std::max(work.center.y - work.half.y - soft.ground, 0.0f), high_y = std::max(work.center.y + work.half.y - soft.ground, 0.0f);
-    if (!(high_y > 0.0f)) return;
-    keep_above_ground(view, {work.center.x, soft.ground, work.center.z}, looker);
-    cone.free = looker->free.data();
-    const float wide = 2.0f * direction.radius * high_y / (d.y * d.y);
-    // the first and the last value of a square along an axis
-    const auto range = [&](const float center, const float half, const float along_axis, const float start, const float step, const uint32_t size_of, uint32_t *first, uint32_t *last) {
-        const float a = -along_axis / d.y * low_y, b = -along_axis / d.y * high_y;
-        const float from = (center - half + std::min(a, b) - wide - start) / step - 1.0f, to = (center + half + std::max(a, b) + wide - start) / step + 1.0f;
-        const float end = static_cast<float>(size_of - 1);
-        *first = static_cast<uint32_t>(std::clamp(from, 0.0f, end));
-        *last = static_cast<uint32_t>(std::clamp(to, 0.0f, end));
-        return to >= 0.0f && from <= end;
-    };
-    const __m256 on_ground = _mm256_set1_ps(direction.light * d.y * whole.light);
-    const __m256 ground = _mm256_set1_ps(soft.ground);
-    const plane8_t level = {{zero, _mm256_set1_ps(1.0f), zero}, _mm256_set1_ps(d.y), zero};
-    int32_t *values = sums->data() + groups * PLACE_SUMS;
-    for (int i = 0; i < SOFT_SQUARES; ++i) {
-        const soft_square_t &square = soft.squares[i];
-        const uint32_t count = SOFT_SQUARE_SIZES[i];
-        uint32_t first_x, last_x, first_z, last_z;
-        if (range(work.center.x, work.half.x, d.x, square.x, square.step, count, &first_x, &last_x) && range(work.center.z, work.half.z, d.z, square.z, square.step, count, &first_z, &last_z)) {
-            for (uint32_t row = first_z; row <= last_z; ++row) {
-                const __m256 z = _mm256_set1_ps(square.z + square.step * static_cast<float>(row));
-                for (uint32_t column = first_x / 8 * 8; column <= last_x; column += 8) {
-                    const __m256 x = _mm256_fmadd_ps(_mm256_add_ps(_mm256_set1_ps(static_cast<float>(column)), _mm256_setr_ps(0, 1, 2, 3, 4, 5, 6, 7)),
-                                                     _mm256_set1_ps(square.step), _mm256_set1_ps(square.x));
-                    const __m256 blocked = cone.blocked<true>(x, ground, z, level);
-                    if (_mm256_movemask_ps(_mm256_cmp_ps(blocked, zero, _CMP_GT_OQ)) != 0) add_to(values + static_cast<size_t>(row) * count + column, _mm256_mul_ps(blocked, on_ground));
-                }
-            }
-        }
-        values += static_cast<size_t>(count) * count;
-    }
-}
-
-/**
- * @brief the light on the ground when there is one, once all directions from above are added
- */
-void finish_ground(soft_shadows_t *soft) {
-    if (!std::isfinite(soft->ground)) return;
-    soft_shadows_work_t &work = *soft->work;
-    const float whole = whole_light(work).light;
-    double all = 0.0;
-    for (size_t i = 0; i < work.from_above; ++i) all += static_cast<double>(work.directions[i].light * work.directions[i].direction.y * whole);
-    const float to_share = all > 0.0 ? static_cast<float>(1.0 / all) : 0.0f;
-
-    const size_t first = work.places.size() / PLACE_FLOATS * PLACE_SUMS;
-    std::vector<float> light(SOFT_GROUND_VALUES);
-    for (size_t i = 0; i < SOFT_GROUND_VALUES; i += 8) {
-        const __m256 missing = _mm256_mul_ps(_mm256_cvtepi32_ps(sum_of(work.blocked, first + i)), _mm256_set1_ps(to_share));
-        _mm256_storeu_ps(&light[i], _mm256_max_ps(_mm256_sub_ps(_mm256_set1_ps(1.0f), missing), _mm256_setzero_ps()));
-    }
-
-    // towards the border the wide square fades into the ground beyond, which has all the light, and the fine one into the wide
-    // one, so nobody sees where they end
-    const auto fade = [](const uint32_t x, const uint32_t z, const uint32_t size, const float values) {
-        const uint32_t to_border = std::min(std::min(x, size - 1 - x), std::min(z, size - 1 - z));
-        const float t = std::min(static_cast<float>(to_border) / values, 1.0f);
-        return t * t * (3.0f - 2.0f * t);
-    };
-    constexpr uint32_t FINE = SOFT_SQUARE_SIZES[0], WIDE = SOFT_SQUARE_SIZES[1];
-    float *wide = light.data() + size_t{FINE} * FINE;
-    for (uint32_t z = 0; z < WIDE; ++z) {
-        for (uint32_t x = 0; x < WIDE; ++x) {
-            float &v = wide[static_cast<size_t>(z) * WIDE + x];
-            v = 1.0f - (1.0f - v) * fade(x, z, WIDE, 0.1f * WIDE);
-        }
-    }
-    const soft_square_t &fine_square = soft->squares[0], &wide_square = soft->squares[1];
-    const auto wide_at = [&](const float x, const float z) {
-        const float u = std::clamp((x - wide_square.x) / wide_square.step, 0.0f, static_cast<float>(WIDE - 1));
-        const float v = std::clamp((z - wide_square.z) / wide_square.step, 0.0f, static_cast<float>(WIDE - 1));
-        const uint32_t i = std::min(static_cast<uint32_t>(u), WIDE - 2), j = std::min(static_cast<uint32_t>(v), WIDE - 2);
-        const float fx = u - static_cast<float>(i), fz = v - static_cast<float>(j);
-        const float *p = wide + static_cast<size_t>(j) * WIDE + i;
-        const float top = p[0] + (p[1] - p[0]) * fx, bottom = p[WIDE] + (p[WIDE + 1] - p[WIDE]) * fx;
-        return top + (bottom - top) * fz;
-    };
-    for (uint32_t z = 0; z < FINE; ++z) {
-        for (uint32_t x = 0; x < FINE; ++x) {
-            const float share = fade(x, z, FINE, 0.05f * FINE);
-            if (share >= 1.0f) continue;
-            float &v = light[static_cast<size_t>(z) * FINE + x];
-            const float around = wide_at(fine_square.x + fine_square.step * static_cast<float>(x), fine_square.z + fine_square.step * static_cast<float>(z));
-            v = around + (v - around) * share;
-        }
-    }
-
-    const auto pack = [](const float v) { return static_cast<uint16_t>(std::clamp(v, 0.0f, 1.0f) * 65535.0f + 0.5f); };
-    soft->ground_light.resize(SOFT_GROUND_VALUES);
-    for (size_t i = 0; i < SOFT_GROUND_VALUES; ++i) soft->ground_light[i] = pack(light[i]);
-    // what it gives back also lacks the light with the shadow map
-    for (size_t i = 0; i < work.sun.size(); ++i) {
-        work.sun[i] = pack(1.0f - work.around_share * (1.0f - light[i]) - work.sun_share * (1.0f - static_cast<float>(work.sun[i]) * (1.0f / 65535.0f)));
     }
 }
 
@@ -1068,7 +778,7 @@ void finish_ground(soft_shadows_t *soft) {
  */
 void finish_points(soft_shadows_t *soft, thread_pool_t *pool) {
     soft_shadows_work_t &work = *soft->work;
-    const whole_light_t whole = whole_light(work);
+    const soft_whole_t whole = soft_whole(work);
     const size_t groups = work.places.size() / PLACE_FLOATS;
     soft->points.assign(size_t{soft->size[0]} * soft->size[1] * soft->size[2] * SOFT_POINT_NUMBERS, 0.0f);
     for (size_t i = 0; i < soft->points.size(); i += 4) soft->points[i] = 1.0f; // all the light
@@ -1095,7 +805,7 @@ void finish_points(soft_shadows_t *soft, thread_pool_t *pool) {
             alignas(32) float share[2][NORMALS][8];
             for (size_t part = 0; part < 2; ++part) {
                 for (size_t n = 0; n < NORMALS; ++n) {
-                    const __m256 blocked = _mm256_cvtepi32_ps(sum_of(work.blocked, g * PLACE_SUMS + (part * NORMALS + n) * 8));
+                    const __m256 blocked = _mm256_cvtepi32_ps(soft_sum(work.blocked, g * PLACE_SUMS + (part * NORMALS + n) * 8));
                     const __m256 missing = _mm256_div_ps(blocked, _mm256_max_ps(all[part][n], _mm256_set1_ps(1.0f)));
                     _mm256_store_ps(share[part][n], _mm256_max_ps(_mm256_sub_ps(_mm256_set1_ps(1.0f), missing), _mm256_setzero_ps()));
                 }
@@ -1141,18 +851,23 @@ size_t soft_add_directions(soft_shadows_t *soft, thread_pool_t *pool, const size
     if (work.lookers.size() < pool->size()) work.lookers.resize(pool->size());
     if (work.blocked.size() < pool->size()) work.blocked.resize(pool->size());
     // the light from below comes from the ground, which has to be done for that
-    if (work.done == work.from_above) finish_ground(soft);
+    if (work.done == work.from_above) soft_finish_ground(soft);
     const size_t count = std::min(most, (work.done < work.from_above ? work.from_above : work.directions.size()) - work.done);
     pool->parallel_for(count, [&](const size_t item, const unsigned thread) {
         const soft_direction_t &direction = work.directions[work.done + item];
+        soft_looker_t &looker = work.lookers[thread];
+        std::vector<int32_t> &sums = work.blocked[thread];
+        const size_t on_places = work.places.size() / PLACE_FLOATS * PLACE_SUMS;
+        if (sums.empty()) sums.assign(on_places + (std::isfinite(soft->ground) ? SOFT_GROUND_VALUES : 0), 0);
         const soft_view_t view = soft_view(work, direction.direction, direction.radius);
-        soft_look(work, view, &work.lookers[thread]);
-        add_direction(*soft, view, direction, &work.lookers[thread], &work.blocked[thread]);
+        soft_look(work, view, &looker);
+        shade_places(*soft, view, direction, looker, sums.data());
+        soft_shade_ground(*soft, view, direction, &looker, sums.data() + on_places);
     });
     work.done += count;
     if (work.done < work.directions.size()) return count;
 
-    if (work.done == work.from_above) finish_ground(soft);
+    if (work.done == work.from_above) soft_finish_ground(soft);
     finish_points(soft, pool);
     work.lookers = {};
     work.blocked = {};

@@ -22,12 +22,12 @@
 namespace openrast::render_detail {
 
 constexpr int SOFT_MAP_SIZE = 256; // texels per side of the depth map every direction draws
-constexpr int SOFT_FREE_SIZE = 8;
 
 // besides their normal the places try 4 tilted by this angle, to know what light a bump there gets
 constexpr float SOFT_TILT_COS = 0.76604444f, SOFT_TILT_SIN = 0.64278761f; // 40 degrees
 constexpr size_t SOFT_NORMALS = 5;
 constexpr size_t SOFT_PLACE_FLOATS = 9 * 8; // a group of soft_shadows_work_t::places
+constexpr size_t SOFT_PLACE_SUMS = 2 * SOFT_NORMALS * 8; // and of soft_shadows_work_t::blocked: weighted by the light, then evenly
 constexpr size_t SOFT_GROUPS = 3;           // so many places a point can have, see soft_shadows_work_t::places
 
 constexpr size_t SOFT_PARTS = 3; // so many parts of the triangles take about as long as a direction, see soft_go_on()
@@ -114,25 +114,26 @@ struct soft_view_t {
     float spread;            // how many texels the radius of the cone grows by per unit of depth
     float bias;              // depth, what is closer behind a surface counts as lit
     float texel, deep;       // how much a texel and a depth of 1 are in world space
+    float reach_x, reach_y;  // the box goes this many texels to every side from the middle of the map
 };
 
 /**
- * @brief a direction light comes from. it stands for a cone of them
+ * @brief a direction light comes from. it stands for a part of the sphere
  */
 struct soft_direction_t {
     vec3f_t direction; // world space, unit, towards the light
-    float light;       // how much light comes from the cone
-    float size;        // how much of the sphere the cone covers, all of them together about 1
-    float radius;      // of the cone, in radians
+    float light;       // how much light comes from there
+    float size;        // how much of the sphere it is, all of them together are 1
+    float radius;      // of the cone in which things are in its way, in radians
 };
 
 /**
  * @brief what a thread needs to look at the meshes from one direction after the other
  */
 struct soft_looker_t {
-    std::vector<float> depth; // what the light sees, SOFT_MAP_SIZE * SOFT_MAP_SIZE, infinity where nothing is
-    std::vector<float> free;  // for the squares of depth with SOFT_FREE_SIZE texels per side: how far away the next thing is
-    render_scratch_t scratch; // for meshes with cutouts
+    std::vector<float> depth;  // what the light sees, SOFT_MAP_SIZE * SOFT_MAP_SIZE, infinity where nothing is
+    std::vector<float> shadow; // on the ground, see soft_shade_ground()
+    render_scratch_t scratch;  // for meshes with cutouts
 };
 
 /**
@@ -372,6 +373,63 @@ struct soft_cells_t {
 std::vector<uint8_t> soft_free_ways(const soft_shadows_t &soft, thread_pool_t *pool);
 
 soft_view_t soft_view(const soft_shadows_work_t &work, vec3f_t direction, float radius);
+
+/**
+ * @brief the directions to look at the meshes from, closer together where more light comes from
+ * @param turn of the environment
+ * @param count so many, at least 2. there can be fewer when they would get closer together than the light is known
+ */
+std::vector<soft_direction_t> soft_pick_directions(const environment_t &environment, float turn, size_t count);
+
+// all directions together add up to this in soft_shadows_work_t::blocked, no sum gets bigger
+constexpr float SOFT_WHOLE = static_cast<float>(1 << 30);
+
+/**
+ * @brief what soft_direction_t::light and size get multiplied with for soft_shadows_work_t::blocked
+ */
+struct soft_whole_t {
+    float light, size;
+};
+inline soft_whole_t soft_whole(const soft_shadows_work_t &work) {
+    float light = 0.0f, size = 0.0f;
+    for (const soft_direction_t &d : work.directions) {
+        light += d.light;
+        size += d.size;
+    }
+    return {SOFT_WHOLE / light, SOFT_WHOLE / size};
+}
+
+/**
+ * @brief adds 8 numbers to sums. they get whole numbers, so it doesn't matter who adds what first
+ */
+__always_inline void soft_add(int32_t *sums, const __m256 v) {
+    __m256i *at = reinterpret_cast<__m256i *>(sums);
+    _mm256_storeu_si256(at, _mm256_add_epi32(_mm256_loadu_si256(at), _mm256_cvtps_epi32(v)));
+}
+
+/**
+ * @brief 8 of the sums of all threads together
+ * @param blocked soft_shadows_work_t::blocked
+ */
+inline __m256i soft_sum(const std::vector<std::vector<int32_t>> &blocked, const size_t first) {
+    __m256i sum = _mm256_setzero_si256();
+    for (const std::vector<int32_t> &part : blocked) {
+        if (!part.empty()) sum = _mm256_add_epi32(sum, _mm256_loadu_si256(reinterpret_cast<const __m256i *>(&part[first])));
+    }
+    return sum;
+}
+
+/**
+ * @brief adds the light from a direction that doesn't get to the ground. there is none when it comes from below, or without a ground
+ * @param looker after soft_look()
+ * @param values SOFT_GROUND_VALUES of them
+ */
+void soft_shade_ground(const soft_shadows_t &soft, const soft_view_t &view, const soft_direction_t &direction, soft_looker_t *looker, int32_t *values);
+
+/**
+ * @brief the light on the ground when there is one, once all directions from above are added
+ */
+void soft_finish_ground(soft_shadows_t *soft);
 
 /**
  * @brief the normal of the surfaces that look up a place

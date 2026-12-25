@@ -21,7 +21,7 @@ namespace openrast {
 
 struct render_settings_t;
 
-constexpr uint32_t SOFT_SHADOWS_DIRECTIONS = 256; // what soft_shadows_aim() takes when it isn't told otherwise
+constexpr uint32_t SOFT_SHADOWS_DIRECTIONS = 128; // what soft_shadows_aim() takes when it isn't told otherwise
 constexpr uint32_t SOFT_SHADOWS_MIN_DIRECTIONS = 16;
 constexpr uint32_t SOFT_SHADOWS_MAX_DIRECTIONS = 4096;
 constexpr uint32_t SOFT_SHADOWS_BOUNCES = 4;
@@ -103,7 +103,7 @@ constexpr size_t SOFT_POINT_NUMBERS = 8, SOFT_BOUNCED_NUMBERS = 12;
  * @param settings its environment and environment_turn say where the light comes from. where the light with the shadow map
  *        doesn't reach the ground, the ground gives less light back too: the map has to be drawn already for that
  * @param directions from SOFT_SHADOWS_MIN_DIRECTIONS to SOFT_SHADOWS_MAX_DIRECTIONS. the time grows with them, half as many
- *        still look good
+ *        as usual still look good
  * @param bounces how often light goes on from one surface to the next, up to SOFT_SHADOWS_MAX_BOUNCES. 0 = never, what is in
  *        the way is black then
  * @return false when the meshes have no triangles or no place, there are no soft shadows then

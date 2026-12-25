@@ -85,6 +85,8 @@ set(OPENRAST_CORE_SOURCES
     src/render/shadow_filter.cpp
     src/render/shadow_map.cpp
     src/render/soft_bounces.cpp
+    src/render/soft_directions.cpp
+    src/render/soft_ground.cpp
     src/render/soft_shadows.cpp
     src/render/environment.cpp
     src/render/panorama.cpp
