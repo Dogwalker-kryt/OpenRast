@@ -25,7 +25,8 @@ Each version's section is also the text of its GitHub release.
   frame of 1280 × 720 on 4 cores
 - Pictures for any page: `-background transparent` writes a `-png` with alpha. Smooth edges, glass, the shadows on the floor and
   the glow let through as much of what is behind them as they should. `-background white`, `black` or a color like `ff8800` puts
-  the model on a page of that color, in the window too, and of its floor only the shadows can be seen there. In the library
+  the model on a page of that color, in the window too, and of its floor only the shadows can be seen there. They fade away
+  toward the borders, so that nobody sees where the picture ends (`ground_t::fade`). In the library
   `picture_with_alpha()` makes such a picture out of the ones in front of black and white, `png_write()` writes it with
   `PNG_WITH_ALPHA`, and `renderer_t::render_plain_background()` draws the shadows on a page
 - Turntables: `-turntable [seconds]` makes the `-png` an animated one that goes on and on. The camera goes once around the model

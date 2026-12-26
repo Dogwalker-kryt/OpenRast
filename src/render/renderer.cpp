@@ -484,6 +484,10 @@ void renderer_t::render_plain_background(openrast::FB2 *fb, const openrast::DB *
     const auto linear = [color](const int shift) { return _mm256_cvtss_f32(srgb_to_linear(_mm256_set1_ps(static_cast<float>((color >> shift) & 0xFF) * (1.0f / 255.0f)))); };
     background_frame_t frame{};
     frame.plain = {linear(16), linear(8), linear(0)};
+    frame.page = color;
+    frame.width = static_cast<float>(fb->width);
+    frame.height = static_cast<float>(fb->height);
+    frame.fade = ground ? std::clamp(ground->fade, 0.0f, 0.5f) * std::min(frame.width, frame.height) : 0.0f;
     frame.brightness = 1.0f;
     const mat4f_t projection = camera_projection(camera, static_cast<float>(fb->width) / static_cast<float>(fb->height));
     draw_background(&frame, fb, db, camera, projection, environment_to_view(camera, *settings), *settings, ground, state_.get());

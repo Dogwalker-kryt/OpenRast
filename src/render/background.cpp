@@ -556,9 +556,10 @@ __attribute__((noinline)) bool block_from_points(const background_frame_t &frame
     return true;
 }
 
-} // namespace
-
-void background_block(const background_frame_t &frame, const int32_t x, const int32_t y, const uint32_t wanted, background_block_t *out) {
+/**
+ * @brief background_block() without the fading
+ */
+void compute_block(const background_frame_t &frame, const int32_t x, const int32_t y, const uint32_t wanted, background_block_t *out) {
     constexpr int WORTH_IT = 3; // the points take as long as 2 times 8 pixels
     if (__builtin_popcount(wanted) >= WORTH_IT && block_from_points<BACKGROUND_BLOCK>(frame, x, y, wanted, out->pixels)) return;
     for (int part = 0; part < 4; ++part) {
@@ -573,6 +574,48 @@ void background_block(const background_frame_t &frame, const int32_t x, const in
             _mm256_store_si256(eight_of(pixels, r, 0), row_of_8(frame, x + left, y + top + r));
         }
     }
+}
+
+/**
+ * @brief how much of the ground is left so many pixels away from two borders across from each other: 0 there and 1 where it begins to
+ *        fade, without a corner in between
+ */
+__always_inline __m256 left_between(const __m256 from_first, const float size, const float fade) {
+    const __m256 from_closer = _mm256_min_ps(from_first, _mm256_sub_ps(_mm256_set1_ps(size), from_first));
+    const __m256 t = _mm256_min_ps(_mm256_mul_ps(from_closer, _mm256_set1_ps(1.0f / fade)), _mm256_set1_ps(1.0f));
+    return _mm256_mul_ps(_mm256_mul_ps(t, t), _mm256_fnmadd_ps(_mm256_set1_ps(2.0f), t, _mm256_set1_ps(3.0f)));
+}
+
+/**
+ * @brief lets the pixels of a block fade into the color of the page. it happens in the colors of the screen, like browsers do it with
+ *        an alpha
+ */
+void fade_out(const background_frame_t &frame, const int32_t x, const int32_t y, const uint32_t wanted, background_block_t *out) {
+    const auto left = static_cast<float>(x), top = static_cast<float>(y);
+    constexpr float SIZE = BACKGROUND_BLOCK;
+    if (left >= frame.fade && top >= frame.fade && left + SIZE <= frame.width - frame.fade && top + SIZE <= frame.height - frame.fade) return;
+    const __m256i page = _mm256_set1_epi32(static_cast<int>(frame.page)), byte = _mm256_set1_epi32(0xFF);
+    __m256 along_y = _mm256_setzero_ps();
+    const auto fade = [&](const int r, const int e) __attribute__((always_inline)) {
+        const __m256 share = _mm256_mul_ps(left_between(pixel_middles_x(x + e * 8), frame.width, frame.fade), along_y);
+        __m256i *pixels = eight_of(out->pixels, r, e);
+        const __m256i now = _mm256_load_si256(pixels);
+        const auto channel = [&](const int shift) __attribute__((always_inline)) {
+            const __m128i count = _mm_cvtsi32_si128(shift);
+            const __m256 from = _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srl_epi32(page, count), byte)), to = _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srl_epi32(now, count), byte));
+            return _mm256_sll_epi32(_mm256_cvtps_epi32(_mm256_fmadd_ps(_mm256_sub_ps(to, from), share, from)), count);
+        };
+        const __m256i alpha = _mm256_and_si256(now, _mm256_set1_epi32(static_cast<int>(0xFF000000u)));
+        _mm256_store_si256(pixels, _mm256_or_si256(_mm256_or_si256(channel(16), channel(8)), _mm256_or_si256(channel(0), alpha)));
+    };
+    for_wanted<BACKGROUND_BLOCK>(wanted, fade, [&](const int r) __attribute__((always_inline)) { along_y = left_between(pixel_middles_y(y + r), frame.height, frame.fade); });
+}
+
+} // namespace
+
+void background_block(const background_frame_t &frame, const int32_t x, const int32_t y, const uint32_t wanted, background_block_t *out) {
+    compute_block(frame, x, y, wanted, out);
+    if (frame.fade > 0.0f) fade_out(frame, x, y, wanted, out);
 }
 
 } // namespace openrast

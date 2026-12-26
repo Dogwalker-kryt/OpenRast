@@ -349,6 +349,9 @@ renderer.render_mesh(fb, db, &mesh, &model_matrix, &camera, &settings, &white);
 renderer.render_plain_background(fb, db, white, &camera, &settings, &ground);
 ```
 
+Shadows that reach the borders end there, and on a white page around the picture that can be seen. With `ground.fade = 0.15f` they
+fade away on the way there, on 15 % of the picture's shorter side.
+
 A picture for a page that isn't known yet needs alpha. The renderer has no idea of that, but it can draw the model in front of
 white and in front of black: a pixel that looks the same in both hides the page, and where one is white and the other black there is
 nothing. `picture_with_alpha()` makes one picture out of the two. The shadows come from another one that shows only the ground, and

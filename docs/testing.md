@@ -168,6 +168,8 @@ the library and builds the example against it, and checks that OpenRast draws th
 - Where only some points of a block are computed, the picture is compared with one that has every pixel computed for itself:
   with skies, noise, single bright or dark pixels, random shadows on the ground, and lights smaller than a pixel. What
   changes slowly is at most 1 of 255 off. Elsewhere a pixel may show what can be seen up to an eighth of a pixel next to it.
+- Shadows on a page that fade toward the borders of the picture have in every pixel the share of the ones that don't that the formula
+  says, and nothing changes further inside, on a panorama or with other numbers of threads.
 - A page of one color has exactly this color wherever nothing changes the light on it, for all 256 values of a channel, any
   exposure and any lights, as if the picture had been cleared with it. The shadows on it are those on the ground of a panorama that
   has the same light everywhere.

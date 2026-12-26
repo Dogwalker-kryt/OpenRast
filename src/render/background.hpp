@@ -23,6 +23,10 @@ struct background_frame_t {
     vec3f_t view[3]; // from the camera to a pixel, otherwise like in pbr_frame_t
     const hdr_image_t *panorama; // not empty. null: everything has the same color, and there is no tone mapping
     vec3f_t plain;               // that color, linear
+    color_t page;                // and as the screen shows it
+    // the ground of a page fades into its color toward the borders of the picture, on this many pixels. 0: it doesn't
+    float fade;
+    float width, height; // of the picture, for that
     float brightness;
     float exposure;
     __m256i glow; // see pbr_frame_t

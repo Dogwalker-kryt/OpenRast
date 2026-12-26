@@ -1257,6 +1257,64 @@ void test_page_with_shadows() {
     CHECK(compare(got, expected) > 20, "a page: the light of surfaces only makes %d of 255 more at dusk than by day", compare(got, expected));
 }
 
+/**
+ * @brief the ground of a page goes over into its color toward the borders of the picture, and stays as it is further inside
+ */
+void test_page_fades(const uint32_t w, const uint32_t h, const float fade) {
+    ground_t ground;
+    ground.height = -0.5f;
+    renderer_t renderer(1), other(3);
+    const soft_shadows_t soft = random_soft_shadows(ground.height, 0.0, 0.8, 55);
+    scene_t scene{nullptr};
+    scene.ground = &ground;
+    scene.page = 0xFFE0C0A0u;
+    scene.settings.soft_shadows = &soft;
+    scene.camera.pitch = 1.2f; // there is ground everywhere
+    const auto draw = [&](renderer_t *with, buffers_t *out) {
+        out->clear();
+        scene.draw(with, *out);
+    };
+    buffers_t whole(w, h), faded(w, h), again(w, h);
+    draw(&renderer, &whole);
+    ground.fade = fade;
+    draw(&renderer, &faded);
+    draw(&other, &again);
+    CHECK(std::equal(faded.fb->buffer, faded.fb->buffer + size_t{w} * h, again.fb->buffer), "a page that fades, %u x %u: not the same with 3 threads", w, h);
+
+    const double wide = std::min(static_cast<double>(fade), 0.5) * std::min(w, h);
+    const auto left = [wide](const uint32_t at, const uint32_t size) {
+        const double t = std::min((std::min(at, size - 1 - at) + 0.5) / wide, 1.0);
+        return t * t * (3.0 - 2.0 * t);
+    };
+    double worst = 0.0;
+    int inside = 0, changed_inside = 0, shown = 0, at_border = 0;
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            const uint32_t before = whole.fb->buffer[size_t{y} * w + x], after = faded.fb->buffer[size_t{y} * w + x];
+            const double share = left(x, w) * left(y, h);
+            for (const int shift : {0, 8, 16}) {
+                const double page = channel(scene.page, shift);
+                worst = std::max(worst, std::fabs(page + (channel(before, shift) - page) * share - channel(after, shift)));
+            }
+            shown += before != scene.page;
+            inside += share == 1.0;
+            changed_inside += share == 1.0 && before != after;
+            if (x == 0 || y == 0 || x == w - 1 || y == h - 1) at_border = std::max(at_border, color_difference(after, scene.page));
+        }
+    }
+    CHECK(worst <= 0.51 && changed_inside == 0 && shown > static_cast<int>(w * h / 2), "a page that fades, %u x %u: %.2f of 255 off, %d of %d pixels inside changed, %d show something", w, h, worst,
+          changed_inside, inside, shown);
+    CHECK(at_border <= (wide > 10.0 ? 1 : 40), "a page that fades, %u x %u: the border is %d of 255 off from the page", w, h, at_border);
+
+    // a panorama doesn't, there is nothing it could fade into
+    const hdr_image_t panorama = constant_panorama({0.5f, 0.5f, 0.5f});
+    scene.panorama = &panorama;
+    draw(&renderer, &faded);
+    ground.fade = 0.0f;
+    draw(&renderer, &whole);
+    CHECK(std::equal(faded.fb->buffer, faded.fb->buffer + size_t{w} * h, whole.fb->buffer), "a panorama fades, %u x %u", w, h);
+}
+
 } // namespace
 
 void run_background_tests() {
@@ -1288,4 +1346,7 @@ void run_background_tests() {
     test_open_pixels();
     test_plain_page();
     test_page_with_shadows();
+    test_page_fades(320, 200, 0.25f);
+    test_page_fades(133, 171, 0.1f);
+    test_page_fades(61, 35, 9.0f); // only half of it can
 }

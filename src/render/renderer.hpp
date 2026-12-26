@@ -122,6 +122,9 @@ struct ground_t {
     // as much as render_settings_t says for SHADE_PBR, the share of the light with the shadow in all the light from
     // lighting and environment on level ground
     vec3f_t shadow = {-1.0f, -1.0f, -1.0f};
+    // only for renderer_t::render_plain_background(): the shadows fade away toward the borders of the picture, on this share of its
+    // shorter side. without that the page around the picture is a bit brighter than its borders where shadows reach them
+    float fade = 0.0f;
 };
 
 /**

@@ -669,6 +669,10 @@ void test_transparent() {
         const bool shadows = kind.floor && kind.shade == SHADE_PBR, edges = kind.msaa == 4;
         CHECK(empty > 2000 && solid > 250, "transparent, %s: %d empty pixels, %d solid ones", kind.name, empty, solid);
         CHECK(shadows || kind.glow ? between > 1000 : edges ? between > 20 && between < 200 : between == 0, "transparent, %s: %d pixels let some light through", kind.name, between);
+        // otherwise the page would show where the picture ends. the floor of the other shading modes isn't only a shadow
+        uint32_t at_border = 0;
+        for (size_t x = 0; x < state.width; ++x) at_border = std::max({at_border, picture[x] >> 24, picture[count - 1 - x] >> 24});
+        CHECK(at_border <= 1 || (kind.floor && !shadows), "transparent, %s: the shadows are still %u of 255 dark at the borders", kind.name, at_border);
 
         const struct {
             color_t color;

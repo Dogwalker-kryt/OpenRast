@@ -924,6 +924,8 @@ edges of lamps a thousand times as bright as what is next to them.
   that only counts what part of the light is missing. Light that surfaces give the ground gets compared with the light that is there
   too, and at night a small lamp would make the page many times as bright. But nobody can tell from a page that it is night. So
   it counts as if there was at least as much light as it takes to make a white thing look white.
+  Toward the borders of the picture the shadows can fade away (`ground_t::fade`, `fade_out()`), because the page around it has none:
+  soft ones reach far, and even 2 % darker is a line across a white page.
 
 ### Glass and smoke
 

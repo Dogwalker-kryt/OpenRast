@@ -96,6 +96,8 @@ struct soft_scene_t {
     }
 };
 
+constexpr float PAGE_FADE = 0.15f; // see ground_t::fade
+
 constexpr double TURNTABLE_SECONDS = 6.0; // about how long an animated picture is when nobody says it
 constexpr uint32_t TURNTABLE_FPS = 25;
 
@@ -995,6 +997,7 @@ inline ground_t ground_of(const application_t *state) {
     ground.height = state->ground_height;
     // the sky and the studio look the same from everywhere on their ground
     if (state->environment_kind == ENVIRONMENT_FILE) ground.eye = PANORAMA_EYE;
+    ground.fade = PAGE_FADE;
     return ground;
 }
 
