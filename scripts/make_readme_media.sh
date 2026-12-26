@@ -4,7 +4,7 @@
 # usage: scripts/make_readme_media.sh        (make media also draws the benchmark chart)
 #
 # Needs build/openrast (make), ffmpeg with drawtext and python3 for the test models.
-# Environment: BIN (default build/openrast), OUT (default docs/media), ONLY (some of sea, neon, sky, room, glass, knot,
+# Environment: BIN (default build/openrast), OUT (default docs/media), ONLY (some of sea, neon, sky, room, glass, page, knot,
 # panorama, materials, pbr, shading, filtering, msaa, viewer, separated by spaces, to make only those; default all), PANORAMA (an .hdr
 # file for the panorama picture, which is skipped without it. The README's is san_giuseppe_bridge_2k.hdr from
 # https://polyhaven.com/a/san_giuseppe_bridge, CC0), QUALITY (of the animations, as libwebp counts it, default 80).
@@ -18,7 +18,7 @@ cd "$(dirname "$0")/.."
 
 BIN=${BIN:-build/openrast}
 OUT=${OUT:-docs/media}
-ONLY=${ONLY:-sea neon sky room glass knot panorama materials pbr shading filtering msaa viewer}
+ONLY=${ONLY:-sea neon sky room glass page knot panorama materials pbr shading filtering msaa viewer}
 PANORAMA=${PANORAMA:-}
 QUALITY=${QUALITY:-80}
 WORK=$(mktemp -d)
@@ -161,6 +161,15 @@ if wanted glass; then
     echo "rendering the glass ..."
     turntable glass glass_balls 1800 900 120 12 3 -sun -6 -envturn 180 -shadows -floor -zoom 0.95
     CROP=1200:600 animation glass.webp 20 glass
+fi
+
+if wanted page; then
+    # the same balls without a background, for light and dark pages. this one openrast writes by itself. two thirds of the file
+    # are only about how much of the page shines through, so the picture is smaller than the others and has fewer frames
+    echo "rendering the glass on the page ..."
+    "$BIN" models/glass_balls.obj -w 760 -h 520 -pitch 22 -zoom 0.84 -shade pbr -shadows -floor -msaa 4 -background transparent \
+        -turntable 6 -fps 15 -webp "$OUT/page.webp" -quality $((QUALITY - 10)) >/dev/null
+    wrote page.webp
 fi
 
 if wanted knot; then

@@ -72,6 +72,10 @@ All of these are OpenRast's own pixels, at up to twice the size they are shown a
 
 <p align="center"><img src="docs/media/glass.webp" width="800" alt="Eight big glass balls in all colors stand in a circle on a dark plain and overlap. Lamps and golden balls shine through them, and through several of them behind each other, while the camera goes around from the glowing horizon to the dark side of the sky"></p>
 
+**Right on this page** (`-background transparent -turntable -webp balls.webp`, with `-shadows -floor`). The same balls without a background: this page shines through the glass, light or dark, and their shadows and their glow lie on it. OpenRast writes the whole turn into one animated picture, which goes on and on without a jump.
+
+<p align="center"><img src="docs/media/page.webp" width="608" alt="The glass balls with lamps and golden balls in them turn right on the page, without a background. The page shines through them, and they throw their shadows onto it"></p>
+
 **409,600 triangles** (`-sun 17 -roughness 0.15 -shadows -floor`) at 70 frames per second, 1200 × 600 on the same 4 cores: a knot of polished plastic in all colors, while the camera goes around it.
 
 <p align="center"><img src="docs/media/knot.webp" width="800" alt="A shiny knot in all colors stands on a plain under an evening sky and throws a long shadow, while the camera circles around it from the blue side of the sky to the sun and back"></p>
