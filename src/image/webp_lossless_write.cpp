@@ -1190,15 +1190,121 @@ void write_stream(bit_writer_t &w, const std::vector<uint32_t> &pixels, const ui
     write_picture(w, way.pixels, way.width, way.height, true, way.draft);
 }
 
+/**
+ * @brief moves alphas between invisible and solid to what will be guessed for them, where that is at most `most` away. then there is
+ *        nothing left to write. they only become alphas that are there already, or a palette would get bigger
+ *
+ * Every tile tries all the guesses, each with what it makes of the pixels before. That goes from pixel to pixel, but for all guesses at
+ * once: byte n belongs to guess n. Some of them look to the right, where the next tile isn't ready yet. So they go on into it, as if it
+ * had the same guess: 7 pixels in the first row, one less in every other.
+ */
+void move_to_guesses(std::vector<uint8_t> *alphas, const uint32_t width, const uint32_t height, const int most) {
+    constexpr uint32_t SIZE = 8, GUESSES = 14;
+    constexpr float WORTH = 5.0f; // what an error of 1 has to save, one of n has to save n * n times as much: this many of them for a bit
+    constexpr uint32_t OTHER_GUESS = 4 * 16;
+    // the bits of what is left, in 16ths: of 0 to 15, of 16 and more (by its upper half), and what errors count
+    const auto table = [](const auto &value) {
+        alignas(16) uint8_t all[16];
+        for (int i = 0; i < 16; ++i) all[i] = static_cast<uint8_t>(value(static_cast<float>(i)));
+        return _mm_load_si128(reinterpret_cast<const __m128i *>(all));
+    };
+    const auto bits_of = [](const float rest) { return rest == 0.0f ? 8.0f : 16.0f * (2.0f + 1.5f * std::log2(1.0f + rest)); };
+    const __m128i few = table(bits_of), many = table([&](const float i) { return i == 0.0f ? 0.0f : bits_of(std::min(i * 16.0f + 8.0f, 128.0f)); });
+    const __m128i errors = table([](const float e) { return std::min(e * e * 16.0f / WORTH, 50.0f); });
+    const auto guesses = [&](const std::initializer_list<int> which) {
+        return table([&](const float i) { return std::find(which.begin(), which.end(), static_cast<int>(i)) != which.end() ? 255.0f : 0.0f; });
+    };
+    const __m128i is_1 = guesses({1}), is_3 = guesses({3}), is_4 = guesses({4}), is_5 = guesses({5}), is_6_10 = guesses({6, 10}), is_8 = guesses({8}), is_9_10 = guesses({9, 10}), is_2_8_9 = guesses({2, 8, 9}),
+                  is_5_10 = guesses({5, 10}), is_11 = guesses({11}), is_12 = guesses({12}), is_13 = guesses({13}), not_0 = guesses({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13});
+    const __m128i zero = _mm_setzero_si128(), one = _mm_set1_epi8(1), low = _mm_set1_epi8(15), bit_of = table([](const float i) { return std::exp2(std::fmod(i, 8.0f)); });
+    const auto average = [&](const __m128i a, const __m128i b) __attribute__((always_inline)) { return _mm_sub_epi8(_mm_avg_epu8(a, b), _mm_and_si128(_mm_xor_si128(a, b), one)); };
+    const auto between = [](const __m128i a, const __m128i b) __attribute__((always_inline)) { return _mm_or_si128(_mm_subs_epu8(a, b), _mm_subs_epu8(b, a)); };
+    const auto copies_of = [](const uint8_t v) __attribute__((always_inline)) { return _mm_set1_epi8(static_cast<char>(v)); };
+    const __m128i limit = copies_of(static_cast<uint8_t>(most));
+
+    alignas(16) uint8_t there[32] = {}; // a bit for every alpha that can come out
+    for (const uint8_t a : *alphas) there[a / 8] |= static_cast<uint8_t>(1 << a % 8);
+    there[0] &= 0xFE;
+    there[31] &= 0x7F;
+    const __m128i there_low = _mm_load_si128(reinterpret_cast<const __m128i *>(there)), there_high = _mm_load_si128(reinterpret_cast<const __m128i *>(there + 16));
+    const uint32_t tiles_x = shrunk(width, 3), tiles_y = shrunk(height, 3);
+    std::vector<uint32_t> modes(size_t{tiles_x} * tiles_y, GUESSES);
+    uint8_t *all = alphas->data();
+    // the first row and column have no choice
+    for (uint32_t ty = 0; ty < tiles_y; ++ty) {
+        for (uint32_t tx = 0; tx < tiles_x; ++tx) {
+            const uint32_t x0 = std::max(tx * SIZE, 1u), y0 = std::max(ty * SIZE, 1u), x1 = std::min((tx + 1) * SIZE, width), y1 = std::min((ty + 1) * SIZE, height);
+            const auto can_move = [](const uint8_t a) { return a != 0 && a != 255; };
+            bool any = false;
+            for (uint32_t y = y0; y < y1; ++y) any |= std::any_of(all + size_t{y} * width + x0, all + size_t{y} * width + x1, can_move);
+            if (!any) continue;
+            __m128i rows[2][2 * SIZE + 2], tile[SIZE][2 * SIZE], bits[2] = {zero, zero};
+            for (uint32_t x = x0 - 1; x <= std::min(x1 + SIZE, width); ++x) rows[0][x - x0 + 1] = copies_of(all[size_t{y0 - 1} * width + x]); // after the end of a row comes the next one
+            for (uint32_t y = y0; y < y1; ++y) {
+                const uint8_t *row = all + size_t{y} * width;
+                const __m128i *above = rows[(y - y0) & 1];
+                __m128i *here = rows[(y - y0 + 1) & 1], left = copies_of(row[x0 - 1]);
+                here[0] = left;
+                const uint32_t end = std::min(x1 + (y1 - 1 - y), width);
+                for (uint32_t x = x0; x < end; ++x) {
+                    const __m128i corner = above[x - x0], top = above[x - x0 + 1], right = above[x - x0 + 2], alpha = copies_of(row[x]);
+                    const __m128i with_left = average(left, _mm_blendv_epi8(_mm_blendv_epi8(_mm_blendv_epi8(top, corner, is_6_10), right, is_5), left, is_1));
+                    const __m128i with_top = average(top, _mm_blendv_epi8(_mm_blendv_epi8(top, corner, is_8), right, is_9_10));
+                    __m128i guess = _mm_blendv_epi8(_mm_blendv_epi8(with_left, with_top, is_2_8_9), average(with_left, with_top), is_5_10);
+                    guess = _mm_and_si128(_mm_blendv_epi8(_mm_blendv_epi8(guess, right, is_3), corner, is_4), not_0);
+                    const __m128i left_is_closer = _mm_cmpeq_epi8(_mm_subs_epu8(between(left, corner), between(top, corner)), zero);
+                    guess = _mm_blendv_epi8(guess, _mm_blendv_epi8(left, top, left_is_closer), is_11);
+                    guess = _mm_blendv_epi8(guess, _mm_subs_epu8(_mm_adds_epu8(top, _mm_subs_epu8(left, corner)), _mm_subs_epu8(corner, left)), is_12);
+                    const auto half = [&](const __m128i v) __attribute__((always_inline)) { return _mm_and_si128(_mm_srli_epi16(v, 1), _mm_set1_epi8(127)); };
+                    guess = _mm_blendv_epi8(guess, _mm_subs_epu8(_mm_adds_epu8(guess, half(_mm_subs_epu8(guess, corner))), half(_mm_subs_epu8(corner, guess))), is_13);
+
+                    const __m128i off = between(guess, alpha), eighth = _mm_and_si128(_mm_srli_epi16(guess, 3), low);
+                    const __m128i is_there = _mm_and_si128(_mm_blendv_epi8(_mm_shuffle_epi8(there_low, eighth), _mm_shuffle_epi8(there_high, eighth), guess), _mm_shuffle_epi8(bit_of, _mm_and_si128(guess, low)));
+                    const __m128i away = _mm_or_si128(_mm_subs_epu8(off, can_move(row[x]) ? limit : zero), _mm_cmpeq_epi8(is_there, zero));
+                    const __m128i close = _mm_cmpeq_epi8(away, zero);
+                    left = _mm_blendv_epi8(alpha, guess, close);
+                    here[x - x0 + 1] = tile[y - y0][x - x0] = left;
+                    if (x >= x1) continue;
+                    const __m128i rest = _mm_abs_epi8(_mm_sub_epi8(left, guess));
+                    const __m128i cost = _mm_add_epi8(_mm_add_epi8(_mm_shuffle_epi8(few, _mm_adds_epu8(rest, _mm_set1_epi8(0x70))), _mm_shuffle_epi8(many, _mm_and_si128(_mm_srli_epi16(rest, 4), low))),
+                                                      _mm_shuffle_epi8(errors, _mm_and_si128(off, close)));
+                    bits[0] = _mm_add_epi16(bits[0], _mm_unpacklo_epi8(cost, zero));
+                    bits[1] = _mm_add_epi16(bits[1], _mm_unpackhi_epi8(cost, zero));
+                }
+                here[end - x0 + 1] = copies_of(row[end]);
+            }
+            alignas(16) uint16_t sums[16];
+            _mm_store_si128(reinterpret_cast<__m128i *>(sums), bits[0]);
+            _mm_store_si128(reinterpret_cast<__m128i *>(sums + 8), bits[1]);
+            const uint32_t left = tx > 0 ? modes[ty * tiles_x + tx - 1] : GUESSES, above = ty > 0 ? modes[(ty - 1) * tiles_x + tx] : GUESSES;
+            uint32_t best = 0, least = std::numeric_limits<uint32_t>::max();
+            for (uint32_t mode = 0; mode < GUESSES; ++mode) {
+                const uint32_t sum = sums[mode] + (mode == left || mode == above ? 0 : OTHER_GUESS);
+                if (sum < least) {
+                    least = sum;
+                    best = mode;
+                }
+            }
+            modes[ty * tiles_x + tx] = best;
+            for (uint32_t y = y0; y < y1; ++y) {
+                for (uint32_t x = x0; x < x1; ++x) all[size_t{y} * width + x] = reinterpret_cast<const uint8_t *>(&tile[y - y0][x - x0])[best];
+            }
+        }
+    }
+}
+
 } // namespace
 
-void alpha_encode(const uint32_t *pixels, const size_t stride, const uint32_t width, const uint32_t height, std::vector<uint8_t> *out) {
-    // it is the green of a lossless picture
-    std::vector<uint32_t> all(size_t{width} * height);
+void alpha_encode(const uint32_t *pixels, const size_t stride, const uint32_t width, const uint32_t height, const int most, std::vector<uint8_t> *out) {
+    std::vector<uint8_t> alphas(size_t{width} * height + 1); // the first one after the end gets looked at
     for (uint32_t y = 0; y < height; ++y) {
         const uint32_t *row = pixels + y * stride;
-        for (uint32_t x = 0; x < width; ++x) all[size_t{y} * width + x] = 0xFF000000u | row[x] >> 24 << 8;
+        for (uint32_t x = 0; x < width; ++x) alphas[size_t{y} * width + x] = static_cast<uint8_t>(row[x] >> 24);
     }
+    if (most > 0) move_to_guesses(&alphas, width, height, most);
+    // it is the green of a lossless picture
+    std::vector<uint32_t> all(size_t{width} * height);
+    for (size_t i = 0; i < all.size(); ++i) all[i] = 0xFF000000u | uint32_t{alphas[i]} << 8;
     out->assign(1, 1);
     bit_writer_t w{out};
     write_stream(w, all, width, height);

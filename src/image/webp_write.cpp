@@ -124,11 +124,12 @@ std::vector<uint8_t> compress_pixels(const uint32_t *pixels, const size_t stride
         put_chunk(&exact, "VP8L", data);
         if (quality == 100.0f) return exact;
     }
+    const int level = level_of(quality);
     if (see_through) {
-        webp::alpha_encode(pixels, stride, width, height, &data);
+        webp::alpha_encode(pixels, stride, width, height, std::min((level + 10) / 15, 3), &data); // nobody sees that: 0 from quality 95 on, 1 for 85
         put_chunk(&lossy, "ALPH", data);
     }
-    webp::lossy_encode(pixels, stride, width, height, see_through, level_of(quality), &data);
+    webp::lossy_encode(pixels, stride, width, height, see_through, level, &data);
     put_chunk(&lossy, "VP8 ", data);
     return exact.empty() || lossy.size() < exact.size() ? lossy : exact;
 }

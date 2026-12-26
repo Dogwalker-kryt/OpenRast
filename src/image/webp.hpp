@@ -44,8 +44,9 @@ void lossy_encode(const uint32_t *pixels, size_t stride, uint32_t width, uint32_
 
 /**
  * @brief writes an ALPH chunk: only the alpha of the pixels
+ * @param most how much it may be off, at most 15. 0 and 255 stay what they are, and no other alpha becomes one of them
  */
-void alpha_encode(const uint32_t *pixels, size_t stride, uint32_t width, uint32_t height, std::vector<uint8_t> *out);
+void alpha_encode(const uint32_t *pixels, size_t stride, uint32_t width, uint32_t height, int most, std::vector<uint8_t> *out);
 
 /**
  * @brief writes a VP8L chunk: the pixels as they are

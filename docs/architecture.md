@@ -1232,10 +1232,16 @@ tries them out:
   another hue. Blocks next to it make up for it instead.
 - **Smoothing**: the decoder smooths the edges of blocks. How strongly is found by smoothing a part of the picture with every
   strength and looking which is closest to the original.
-- **Alpha** is stored next to it without any loss. An error of a color only shows as much as its pixel covers the page, so it counts
-  times alpha, and squared like all errors (`weights_t`): the bits go where something can be seen. What is left of hidden pixels
-  after a guess becomes the average of the ones that can be seen, because an edge would take bits. A little of the error counts
-  everywhere, since other blocks get guessed from there.
+- **Under alpha** an error of a color only shows as much as its pixel covers the page, so it counts times alpha, and squared like all
+  errors (`weights_t`): the bits go where something can be seen. What is left of hidden pixels after a guess becomes the average
+  of the ones that can be seen, because an edge would take bits. A little of the error counts everywhere, since other blocks get
+  guessed from there.
+- **Alpha** itself is stored next to it as a lossless picture where only the green changes. But before that it moves a little
+  (`move_to_guesses()`): where it is as good as what the decoder will guess, it becomes that, and nothing is left to write. As good
+  means off by at most 1 of 255, 2 below quality 80 and 3 below 57, and exactly the same from 95 on. That takes a quarter to 40 %
+  of its bytes away. Every tile of 8 × 8 pixels tries the 14 guesses with what each of them makes of the pixels before, all at once,
+  one in every byte of a register. Rounding what is left of all pixels to bigger steps would save more, but it draws rings into
+  soft shadows. What is invisible or solid stays so.
 
 ### WebP, lossless
 
@@ -1254,10 +1260,8 @@ each with the Huffman codes of its part of the picture:
 - **Codes** (`find_groups()`): parts of 16 × 16 pixels that have similar values share a code, up to 16 of them. They are sorted into
   groups by how many bits they would take with the code of each.
 
-The alpha of lossy pictures is written the same way, as a picture where only the green changes.
-
 On ten rendered pictures lossy files are 6 to 12 % smaller than libwebp's (1.6.0, method 4) at the same quality, depending on how
-that is measured. Eleven pictures with alpha that look the same on a white page are 36 to 38 % smaller, their colors alone take
+that is measured. Eleven pictures with alpha that look the same on a white page are 42 to 50 % smaller, their colors alone take
 half as much. Lossless files are 2 % smaller than libwebp's and 32 % smaller than the PNGs. Every decoder shows the same pixels:
 20,000 random files were read by libwebp and by the decoder here. A picture with at most 1024 colors is written both ways, and the
 smaller file wins.

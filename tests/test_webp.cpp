@@ -124,6 +124,18 @@ size_t count_wrong(const picture_t &picture, const std::vector<uint32_t> &got, c
 }
 
 /**
+ * @brief alphas that are off by more than they may be, or where 0 or 255 is gone or new
+ */
+size_t count_wrong_alphas(const std::vector<uint32_t> &want, const std::vector<uint32_t> &got, const uint32_t most) {
+    size_t wrong = 0;
+    for (size_t i = 0; i < want.size(); ++i) {
+        const uint32_t a = want[i] >> 24, b = got[i] >> 24;
+        wrong += std::max(a, b) - std::min(a, b) > most || (a == 0) != (b == 0) || (a == 255) != (b == 255);
+    }
+    return wrong;
+}
+
+/**
  * @brief a picture for lossless files, and how big those get, without alpha and with it
  */
 struct sample_t {
@@ -377,7 +389,7 @@ picture_t make_cutout(const uint32_t width, const uint32_t height) {
 }
 
 /**
- * @brief alpha stays exactly as it is with every quality, and where it is 0 the colors take no place
+ * @brief alpha is off by a little with lower qualities, and where it is 0 the colors take no place
  */
 void test_alpha() {
     const picture_t cutout = make_cutout(300, 200);
@@ -389,18 +401,19 @@ void test_alpha() {
         float quality;
         size_t bytes;
         double likeness;
+        uint32_t most; // that alpha may be off
     };
-    for (const quality_t &q : std::initializer_list<quality_t>{{10.0f, 6054, 30.29}, {75.0f, 7520, 36.08}, {95.0f, 10024, 38.20}}) {
+    for (const quality_t &q : std::initializer_list<quality_t>{{10.0f, 4450, 30.29, 3}, {75.0f, 6042, 36.08, 2}, {80.0f, 6854, 36.79, 1}, {94.0f, 8692, 38.12, 1}, {95.0f, 10024, 38.20, 0}}) {
         if (!round_trip(cutout, q.quality, IMAGE_WITH_ALPHA, &webp, &got)) continue;
         CHECK(kind_of(webp) == "VP8X+ALPH+VP8 " && webp_file_chunks(webp, &chunks, &error), "webp: a lossy one with alpha has %s", kind_of(webp).c_str());
         const webp_chunk_t *features = find_chunk(chunks, "VP8X");
         CHECK(features && features->data.size() == 10 && webp_number(features->data, 0, 4) == 0x10 && webp_number(features->data, 4, 3) == 299 && webp_number(features->data, 7, 3) == 199,
               "webp: a lossy one with alpha says something else about itself");
-        size_t wrong = 0;
-        for (size_t i = 0; i < got.size(); ++i) wrong += got[i] >> 24 != cutout.pixels[i] >> 24;
+        const size_t wrong = count_wrong_alphas(cutout.pixels, got, q.most);
         const double alike = likeness(cutout, got);
-        CHECK(wrong == 0 && alike > q.likeness - 0.05 && webp.size() * 100 <= q.bytes * 101, "webp: with alpha and quality %g %zu of its values are different, %zu bytes and %.2f dB, it was %zu bytes and %.2f dB",
+        CHECK(wrong == 0 && alike > q.likeness - 0.05 && webp.size() * 100 <= q.bytes * 101, "webp: with alpha and quality %g %zu of its values are wrong, %zu bytes and %.2f dB, it was %zu bytes and %.2f dB",
               static_cast<double>(q.quality), wrong, webp.size(), alike, q.bytes, q.likeness);
+        CHECK(q.most == 0 || count_wrong_alphas(cutout.pixels, got, q.most - 1) > 0, "webp: with quality %g alpha could be off by more", static_cast<double>(q.quality));
     }
 
     // without alpha, or when all is visible, there's no chunk for it. what is in A doesn't matter then
@@ -415,6 +428,111 @@ void test_alpha() {
         round_trip(scene, quality, IMAGE_WITHOUT_ALPHA, &webp, &got);
         round_trip(opaque, quality, IMAGE_WITHOUT_ALPHA, &visible, &got);
         CHECK(webp == visible && (quality == 100.0f || webp == alone), "webp: with quality %g A makes a difference without alpha", static_cast<double>(quality));
+    }
+}
+
+/**
+ * @brief alpha may be off by a little where it then is what the decoder guesses. that has to know the guesses as well as the decoder does
+ */
+void test_moved_alpha() {
+    constexpr uint32_t WIDE = 131, HIGH = 92;
+    std::mt19937 rng(23);
+    std::vector<uint8_t> data;
+    std::string error;
+    const auto encode = [&](const picture_t &picture, const int most) {
+        image_t image;
+        image.width = picture.width;
+        image.height = picture.height;
+        image.pixels.resize(picture.pixels.size());
+        webp::alpha_encode(picture.pixels.data(), picture.width, picture.width, picture.height, most, &data);
+        const bool read = webp::alpha_decode(data.data(), data.size(), &image, &error);
+        const size_t wrong = count_wrong_alphas(picture.pixels, image.pixels, static_cast<uint32_t>(most));
+        std::array<bool, 256> there{};
+        for (const uint32_t p : picture.pixels) there[p >> 24] = true;
+        const long added = std::count_if(image.pixels.begin(), image.pixels.end(), [&there](const uint32_t p) { return !there[p >> 24]; }); // a palette mustn't get bigger
+        CHECK(read && wrong == 0 && added == 0, "webp: alpha of %s: %zu are off by more than %d, %ld weren't there before: %s", picture.name.c_str(), wrong, most, added, error.c_str());
+        return image.pixels;
+    };
+
+    // for every guess a picture that follows it, but with some pixels that are something else and with noise. the noise has to go
+    const auto guess_of = [](const int n, const int left, const int top, const int corner, const int right) {
+        const auto mean = [](const int a, const int b) { return (a + b) / 2; };
+        switch (n) {
+            case 1: return left;
+            case 2: return top;
+            case 3: return right;
+            case 4: return corner;
+            case 5: return mean(mean(left, right), top);
+            case 6: return mean(left, corner);
+            case 7: return mean(left, top);
+            case 8: return mean(corner, top);
+            case 9: return mean(top, right);
+            case 10: return mean(mean(left, corner), mean(top, right));
+            case 11: return std::abs(left - corner) > std::abs(top - corner) ? left : top;
+            case 12: return std::clamp(left + top - corner, 0, 255);
+            default: return std::clamp(mean(left, top) + (mean(left, top) - corner) / 2, 0, 255);
+        }
+    };
+    struct follow_t {
+        int guess, lowest, highest; // of the pixels that are something else
+        size_t left;                // that may still have noise
+    };
+    for (const follow_t &f : std::initializer_list<follow_t>{{1, 96, 159, 354}, {2, 96, 159, 352}, {3, 96, 159, 353}, {4, 96, 159, 235}, {5, 96, 159, 74}, {6, 96, 159, 112}, {7, 96, 159, 170}, {8, 96, 159, 62}, {9, 96, 159, 57}, {10, 96, 159, 49}, {11, 96, 159, 206}, {12, 96, 159, 99}, {13, 96, 159, 430}, {12, 2, 253, 2481}}) {
+        const int n = f.guess;
+        picture_t clean = make_picture("guess " + std::to_string(n), WIDE, HIGH, [](uint32_t, uint32_t) { return 0u; }), noisy = clean;
+        for (uint32_t y = 0; y < HIGH; ++y) {
+            for (uint32_t x = 0; x < WIDE; ++x) {
+                const size_t i = size_t{y} * WIDE + x;
+                const auto at = [&](const size_t place) { return static_cast<int>(clean.pixels[place] >> 24); };
+                const bool other = x == 0 || y == 0 || rng() % 25 == 0;
+                const int random = f.lowest + static_cast<int>(rng() % static_cast<uint32_t>(f.highest - f.lowest + 1)), noise = static_cast<int>(rng() % 3) - 1;
+                const int alpha = other ? random : guess_of(n, at(i - 1), at(i - WIDE), at(i - WIDE - 1), at(i - WIDE + 1));
+                clean.pixels[i] = static_cast<uint32_t>(alpha) << 24;
+                noisy.pixels[i] = static_cast<uint32_t>(other || alpha < 2 || alpha > 253 ? alpha : alpha + noise) << 24;
+            }
+        }
+        const std::vector<uint32_t> got = encode(noisy, 1);
+        const size_t left = count_wrong(clean, got, IMAGE_WITH_ALPHA), before = count_wrong(clean, noisy.pixels, IMAGE_WITH_ALPHA);
+        CHECK(left <= f.left, "webp: %s: %zu of %zu pixels with noise still have some", clean.name.c_str(), left, before);
+    }
+
+    // how much smaller it gets and how far it is off
+    struct alpha_t {
+        const char *name;
+        std::function<uint32_t(uint32_t, uint32_t)> of;
+        std::array<size_t, 4> bytes; // when it may be off by 0, 1, 2 and 3
+        std::array<double, 4> error; // squared, on average
+    };
+    const auto bump = [](const uint32_t x, const uint32_t y, const double wide) { return std::exp(-(std::pow(x - 62.3, 2.0) + std::pow(y - 41.7, 2.0) * 2.0) / (wide * wide)); };
+    const alpha_t alphas[] = {
+        {"a soft shadow", [&](const uint32_t x, const uint32_t y) { return static_cast<uint32_t>(250.0 * bump(x, y, 45.0)); }, {2055, 1190, 1008, 893}, {0.0, 0.500, 1.290, 2.203}},
+        {"a very light shadow", [&](const uint32_t x, const uint32_t y) { return static_cast<uint32_t>(7.0 * bump(x, y, 60.0) + 0.001 * static_cast<double>(rng() % 1000)); }, {2107, 281, 228, 213}, {0.0, 0.396, 0.614, 1.041}},
+        {"almost solid", [&](const uint32_t x, const uint32_t y) { return static_cast<uint32_t>(255.9 - 7.0 * bump(x, y, 60.0) - 0.001 * static_cast<double>(rng() % 1000)); }, {2096, 271, 203, 226}, {0.0, 0.391, 0.649, 0.944}},
+        {"noise", [&](uint32_t, uint32_t) { return static_cast<uint32_t>(100 + rng() % 9); }, {4882, 4846, 3715, 2679}, {0.0, 0.258, 1.152, 2.898}},
+        {"dirty glass", [&](const uint32_t x, const uint32_t y) { return (x / 30 + y / 23) % 2 * 90 + 60 + std::max(static_cast<uint32_t>(rng() % 8), 4u) - 4; }, {3132, 2525, 1131, 247}, {0.0, 0.342, 1.114, 1.794}},
+        {"cut slopes", [&](const uint32_t x, const uint32_t y) { return static_cast<uint32_t>(std::clamp(std::abs(static_cast<int>((x * 7 + y * 4) % 640) - 320) - 30 + static_cast<int>(rng() % 2), 0, 255)); }, {2711, 1344, 1096, 940}, {0.0, 0.383, 0.999, 1.594}}};
+    for (const alpha_t &alpha : alphas) {
+        const picture_t picture = make_picture(alpha.name, WIDE, HIGH, [&](const uint32_t x, const uint32_t y) { return alpha.of(x, y) << 24; });
+        for (size_t most = 0; most < 4; ++most) {
+            const std::vector<uint32_t> got = encode(picture, static_cast<int>(most));
+            double off = 0.0;
+            for (size_t i = 0; i < got.size(); ++i) off += std::pow(static_cast<double>(got[i] >> 24) - static_cast<double>(picture.pixels[i] >> 24), 2.0);
+            off /= static_cast<double>(got.size());
+            CHECK(data.size() * 100 <= alpha.bytes[most] * 101 + 500 && off <= alpha.error[most] + 0.01, "webp: alpha of %s, off by at most %zu: %zu bytes with an error of %.3f, it was %zu bytes and %.3f", alpha.name, most,
+                  data.size(), off, alpha.bytes[most], alpha.error[most]);
+        }
+    }
+    // every size works, and rows may be longer than the picture
+    for (int i = 0; i < 300; ++i) {
+        const uint32_t width = i % 10 == 0 ? 1 + rng() % 3 : 1 + rng() % 40, height = i % 10 == 1 ? 1 + rng() % 3 : 1 + rng() % 40;
+        const uint32_t strong = 1 + rng() % 30, base = static_cast<uint32_t>(rng() % 256);
+        const picture_t picture = make_picture("a small one", width, height, [&](const uint32_t x, const uint32_t y) { return std::min(base + x + y * 2 + static_cast<uint32_t>(rng()) % strong, 255u) << 24; });
+        encode(picture, i % 16);
+        std::vector<uint32_t> longer(size_t{width + 5} * height, 0x7F000000u);
+        for (uint32_t y = 0; y < height; ++y) std::copy_n(picture.pixels.begin() + y * width, width, longer.begin() + y * (width + 5));
+        std::vector<uint8_t> same;
+        webp::alpha_encode(longer.data(), width + 5, width, height, i % 16, &same);
+        CHECK(same == data, "webp: %u x %u alphas aren't the same with longer rows", width, height);
     }
 }
 
@@ -666,10 +784,9 @@ void test_animation() {
         CHECK(ok && got.kinds == std::vector<std::string>({"VP8 ", "ALPH+VP8 ", "VP8 ", "ALPH+VP8 ", "VP8L", "VP8 "}), "webp animation: lossy: %zu frames: %s", got.frames.size(), error.c_str());
         if (got.width != 120 || got.height != 90 || got.frames.size() != std::size(shown)) continue;
         for (size_t i = 0; i < got.frames.size(); ++i) {
-            size_t wrong = 0;
-            for (size_t p = 0; p < got.frames[i].pixels.size(); ++p) wrong += got.frames[i].pixels[p] >> 24 != shown[i]->pixels[p] >> 24;
+            const size_t wrong = count_wrong_alphas(shown[i]->pixels, got.frames[i].pixels, quality > 80.0f ? 1 : 3);
             const double alike = likeness(*shown[i], got.frames[i].pixels);
-            CHECK(wrong == 0 && alike > (quality > 80.0f ? 34.0 : 30.0), "webp animation: frame %zu with quality %g is %.2f dB like it was, %zu alphas are different", i, static_cast<double>(quality), alike, wrong);
+            CHECK(wrong == 0 && alike > (quality > 80.0f ? 34.0 : 30.0), "webp animation: frame %zu with quality %g is %.2f dB like it was, %zu alphas are wrong", i, static_cast<double>(quality), alike, wrong);
         }
         const shown_frame_t &part = got.frames[3];
         CHECK(part.x == 6 && part.y == 20 && part.width == 101 && part.height == 51, "webp animation: the fourth frame has %u x %u pixels at %u %u in the file", part.width, part.height, part.x, part.y);
@@ -739,6 +856,7 @@ void run_webp_tests() {
     test_lossless();
     test_lossy();
     test_alpha();
+    test_moved_alpha();
     test_hidden_colors();
     test_small_ones();
     test_no_drift();

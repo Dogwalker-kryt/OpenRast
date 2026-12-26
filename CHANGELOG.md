@@ -65,10 +65,10 @@ Each version's section is also the text of its GitHub release.
   in the library. The pixels are exactly those of libwebp and take about as long: 20 to 70 ms for 2048 × 2048 on one core
 - WebP output: `-webp <path>` writes the frame as a WebP, with alpha too, and `-turntable` an animated one. `-quality <0-100>` says how
   good it has to look (default 85), 100 is lossless. The encoder is written from scratch: at the same quality its lossy files are
-  on average 6 to 12 % smaller than libwebp's, and with alpha 36 to 38 %, since errors count as much as they can be seen. The
-  lossless ones are about 2 % smaller than libwebp's and 32 % smaller than the PNGs. A turntable of 480 × 300 with 75 frames under
-  the sky has 0.5 MB instead of 5.3 MB, one with a transparent background 1.0 MB instead of 5.9 MB. In the library
-  `webp_encode()`, `webp_write()` and `webp_animation_t` write them
+  on average 6 to 12 % smaller than libwebp's, and with alpha 42 to 50 %: errors count as much as they can be seen, and alpha may
+  be off by a little where nobody notices it. The lossless ones are about 2 % smaller than libwebp's and 32 % smaller than the
+  PNGs. A turntable of 480 × 300 with 75 frames under the sky has 0.5 MB instead of 5.3 MB, one with a transparent background
+  0.9 MB instead of 5.9 MB. In the library `webp_encode()`, `webp_write()` and `webp_animation_t` write them
 - PNG output: `-png <path>` writes the frame as a PNG, `png_write()` and `png_encode()` do it in the library. The
   encoder and its deflate are written from scratch; on rendered frames the files are about as small as with libpng and
   zlib's default level, and a 1080p frame takes about 100 ms

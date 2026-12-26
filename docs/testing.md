@@ -205,9 +205,10 @@ the library and builds the example against it, and checks that OpenRast draws th
 - WebP files (`test_webp.cpp`) are read back by the decoder. Lossless ones have to be exactly the picture that went in, for about 320
   pictures with alpha and without: noise, few colors, slopes, things that are there several times, up to the largest sides. How
   big they get is compared with a list, so nothing that makes them small can break without a test that fails. The same goes for
-  the size and the error of lossy ones with nine qualities. Alpha always comes back as it was. Colors that nobody can see don't
-  change a byte of a file, and what is next to them looks about as good as without alpha. Gray noise shows that the encoder knows
-  what the decoder will see, or its error would grow toward the end of the picture.
+  the size and the error of lossy ones with nine qualities. Alpha is off by no more than the quality allows, and what was invisible or
+  solid still is. For each guess of the decoder there is an alpha that follows it except for some noise, which has to be gone.
+  Colors that nobody can see don't change a byte of a file, and what is next to them looks about as good as without alpha. Gray
+  noise shows that the encoder knows what the decoder will see, or its error would grow toward the end of the picture.
 - Animated PNGs and WebPs are taken apart by a reader that is as strict as the specification: the order of the chunks, the numbers that count
   them, sizes and durations. Every frame has to look like the one that went in, for any number of them, and only the part that
   changed may be in the file. A disk that is full is an error, not a broken file.

@@ -116,7 +116,8 @@ constexpr uint32_t WEBP_MAX_SIDE = 16383; // the format has no more bits for it
  * @brief encodes ARGB pixels, rows from the top like the framebuffer and image_t, as webp
  * @param width, height from 1 to WEBP_MAX_SIDE, and at most IMAGE_MAX_PIXELS pixels
  * @param quality from 0 to 100, with the same steps as in libwebp. 75 looks good and is small, from 90 on it is hard to see a difference.
- *        100 is lossless. with less the colors change a bit, but only when that makes the file smaller. alpha always stays as it is
+ *        100 is lossless. with less the colors change a bit, but only when that makes the file smaller. alpha is exact from 95 on,
+ *        else it can be off by 1 of 255, by 2 below 80 and by 3 below 57. but what is invisible or solid stays so
  */
 bool webp_encode(const uint32_t *pixels, uint32_t width, uint32_t height, float quality, std::vector<uint8_t> *out, std::string *error, image_alpha_t alpha = IMAGE_WITHOUT_ALPHA);
 
