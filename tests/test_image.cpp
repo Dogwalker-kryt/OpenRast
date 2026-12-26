@@ -515,7 +515,7 @@ static void test_deflate() {
  * @brief the filter types of an encoded 8 bit RGB or RGBA png, after checking that its chunks are well formed
  * @return false if they aren't, the reason is in why
  */
-static bool png_filters(const std::vector<uint8_t> &png, const uint32_t width, const uint32_t height, const png_alpha_t alpha,
+static bool png_filters(const std::vector<uint8_t> &png, const uint32_t width, const uint32_t height, const image_alpha_t alpha,
                         std::vector<uint8_t> *filters, std::string *why) {
     const auto u32 = [&png](const size_t at) {
         return static_cast<uint32_t>(png[at]) << 24 | static_cast<uint32_t>(png[at + 1]) << 16 | static_cast<uint32_t>(png[at + 2]) << 8 | png[at + 3];
@@ -532,7 +532,7 @@ static bool png_filters(const std::vector<uint8_t> &png, const uint32_t width, c
         if (crc32(png.data() + at + 4, length + 4) != u32(at + 8 + length)) return *why = types.back() + " has a wrong crc", false;
         if (types.back() == "IHDR") {
             // 8 bits, RGB or RGBA, deflate, the five filters, not interlaced
-            const uint8_t expected[5] = {8, static_cast<uint8_t>(alpha == PNG_WITH_ALPHA ? 6 : 2), 0, 0, 0};
+            const uint8_t expected[5] = {8, static_cast<uint8_t>(alpha == IMAGE_WITH_ALPHA ? 6 : 2), 0, 0, 0};
             if (length != 13 || u32(at + 8) != width || u32(at + 12) != height || std::memcmp(png.data() + at + 16, expected, 5) != 0) {
                 return *why = "unexpected IHDR", false;
             }
@@ -542,7 +542,7 @@ static bool png_filters(const std::vector<uint8_t> &png, const uint32_t width, c
     }
     if (at != png.size()) return *why = "bytes after the last chunk", false;
     if (types.size() < 3 || types.front() != "IHDR" || types.back() != "IEND") return *why = "not IHDR first and IEND last", false;
-    const size_t row = 1 + size_t{alpha == PNG_WITH_ALPHA ? 4u : 3u} * width;
+    const size_t row = 1 + size_t{alpha == IMAGE_WITH_ALPHA ? 4u : 3u} * width;
     std::vector<uint8_t> rows(row * height);
     size_t written = 0;
     if (!zlib_decompress(idat.data(), idat.size(), rows.data(), rows.size(), &written, why) || written != rows.size()) {
@@ -604,9 +604,9 @@ static void test_png_encode() {
     add("one row", 500, 1, [](uint32_t x, uint32_t, uint32_t c) { return x ^ (c << 6); });
     add("big gradient", 700, 300, [](uint32_t x, uint32_t y, uint32_t c) { return c == 0 ? x * 255 / 699 : (c == 1 ? y * 255 / 299 : (x + y) / 4); });
 
-    for (const png_alpha_t alpha : {PNG_WITHOUT_ALPHA, PNG_WITH_ALPHA}) {
-        const char *kind = alpha == PNG_WITH_ALPHA ? "rgba" : "rgb";
-        const uint32_t opaque = alpha == PNG_WITH_ALPHA ? 0u : 0xFF000000u;
+    for (const image_alpha_t alpha : {IMAGE_WITHOUT_ALPHA, IMAGE_WITH_ALPHA}) {
+        const char *kind = alpha == IMAGE_WITH_ALPHA ? "rgba" : "rgb";
+        const uint32_t opaque = alpha == IMAGE_WITH_ALPHA ? 0u : 0xFF000000u;
         bool used[5] = {};
         for (const sample_t &s : samples) {
             std::vector<uint8_t> png;
@@ -651,7 +651,7 @@ static void test_png_encode() {
     CHECK(image_load(path.c_str(), &loaded, &error) && loaded.width == planes.width && loaded.pixels.size() == planes.pixels.size() &&
               loaded.pixels[77] == (planes.pixels[77] | 0xFF000000u),
           "png write: the file doesn't load back: %s", error.c_str());
-    CHECK(png_write(path.c_str(), planes.pixels.data(), planes.width, planes.height, &error, PNG_WITH_ALPHA) && image_load(path.c_str(), &loaded, &error) && loaded.pixels == planes.pixels,
+    CHECK(png_write(path.c_str(), planes.pixels.data(), planes.width, planes.height, &error, IMAGE_WITH_ALPHA) && image_load(path.c_str(), &loaded, &error) && loaded.pixels == planes.pixels,
           "png write: the file with alpha doesn't load back: %s", error.c_str());
     unlink(path.c_str());
     rmdir(directory);
@@ -705,9 +705,9 @@ static void test_png_animation() {
     frames.back()[size_t{30} * WIDE + 50] ^= 1;
     changed.back() = {3, 4, 48, 27};
 
-    for (const png_alpha_t alpha : {PNG_WITHOUT_ALPHA, PNG_WITH_ALPHA}) {
-        const char *kind = alpha == PNG_WITH_ALPHA ? "rgba" : "rgb";
-        const uint32_t opaque = alpha == PNG_WITH_ALPHA ? 0u : 0xFF000000u;
+    for (const image_alpha_t alpha : {IMAGE_WITHOUT_ALPHA, IMAGE_WITH_ALPHA}) {
+        const char *kind = alpha == IMAGE_WITH_ALPHA ? "rgba" : "rgb";
+        const uint32_t opaque = alpha == IMAGE_WITH_ALPHA ? 0u : 0xFF000000u;
         // it writes some frames together, so any number of them can be left at the end
         for (size_t count = 1; count <= frames.size(); ++count) {
             std::string error;
@@ -729,7 +729,7 @@ static void test_png_animation() {
                 size_t wrong = 0;
                 for (size_t p = 0; p < frame.pixels.size(); ++p) wrong += frame.pixels[p] != (frames[i][p] | opaque);
                 CHECK(wrong == 0, "png animation: %zu pixels of %s frame %zu of %zu are different", wrong, kind, i, count);
-                const part_t part = i == same || (i == only_alpha && alpha == PNG_WITHOUT_ALPHA) ? part_t{0, 0, 1, 1} : changed[i];
+                const part_t part = i == same || (i == only_alpha && alpha == IMAGE_WITHOUT_ALPHA) ? part_t{0, 0, 1, 1} : changed[i];
                 CHECK(frame.x == part.x && frame.y == part.y && frame.width == part.width && frame.height == part.height,
                       "png animation: %s frame %zu has %u x %u pixels at %u %u in the file", kind, i, frame.width, frame.height, frame.x, frame.y);
             }

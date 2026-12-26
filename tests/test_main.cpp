@@ -1554,6 +1554,7 @@ constexpr test_group_t GROUPS[] = {
     {"unlit", run_unlit_tests},
     {"tile_shares", run_tile_share_tests},
     {"image", run_image_tests},
+    {"webp", run_webp_tests},
     {"texture", run_texture_tests},
     {"samplers", run_sampler_tests},
     {"lighting", run_lighting_tests},

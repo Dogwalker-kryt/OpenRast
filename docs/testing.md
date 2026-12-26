@@ -202,7 +202,12 @@ the library and builds the example against it, and checks that OpenRast draws th
 - Deflate gives back data that takes every path of the compressor (long runs, matches at the far end of the window, stored
   block limits, blocks of different kinds after each other) and compresses it to about what zlib does. Encoded PNGs have
   well-formed chunks, decode to the same pixels and between them use all five row filters, with alpha and without.
-- Animated PNGs are taken apart by a reader that is as strict as the specification: the order of the chunks, the numbers that count
+- WebP files (`test_webp.cpp`) are read back by the decoder. Lossless ones have to be exactly the picture that went in, for about 320
+  pictures with alpha and without: noise, few colors, slopes, things that are there several times, up to the largest sides. How
+  big they get is compared with a list, so nothing that makes them small can break without a test that fails. The same goes for
+  the size and the error of lossy ones with nine qualities. Alpha always comes back as it was, and gray noise shows that the encoder
+  knows what the decoder will see, or its error would grow toward the end of the picture.
+- Animated PNGs and WebPs are taken apart by a reader that is as strict as the specification: the order of the chunks, the numbers that count
   them, sizes and durations. Every frame has to look like the one that went in, for any number of them, and only the part that
   changed may be in the file. A disk that is full is an error, not a broken file.
 - Pictures with alpha are put on random pages and compared with what should be there: edges that cover any part of a pixel, with
@@ -256,7 +261,7 @@ Three [libFuzzer](https://llvm.org/docs/LibFuzzer.html) targets in `tests/fuzz/`
 files, with AddressSanitizer and UBSan:
 
 - `image` runs the PNG, JPEG, WebP, TGA, PNM and `.hdr` decoders, builds mipmaps of what they decode and sends it through the PNG
-  encoder and back, and checks that deflate gives back the input whatever it is.
+  and WebP encoders and back, and checks that deflate gives back the input whatever it is.
 - `model` parses an OBJ and an MTL file, builds the mesh and renders it with every shading mode, with and without culling and
   MSAA, from near and far, with every lighting preset, with shadow maps of odd sizes, with soft shadows and bounced light, in
   front of a panorama with and without a ground, with glow, with bump maps read as heights and as normals, with cutouts and

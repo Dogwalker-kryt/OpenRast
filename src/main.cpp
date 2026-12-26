@@ -36,15 +36,18 @@ void print_usage() {
     printf(
         "usage: openrast <model> [options]\n"
         "\n"
-        "shows a model in a window: wavefront .obj, glTF 2.0 .gltf or .glb. with -png, -ppm or -bench it does that instead\n"
+        "shows a model in a window: wavefront .obj, glTF 2.0 .gltf or .glb. with -png, -webp, -ppm or -bench it does that\n"
+        "instead\n"
         "\n"
         "  -model <path>      the same model, but no window without -gtk. without a model there are demo triangles\n"
         "  -obj <path>        the same as -model\n"
         "  -gtk               open the window, whatever else there is to do\n"
         "  -png <path>        write the rendered frame as a png image\n"
+        "  -webp <path>       write the rendered frame as a webp image, which is a lot smaller\n"
+        "  -quality <0-100>   of the webp image: with less the file gets smaller, 100 is lossless (default %.0f)\n"
         "  -ppm <path>        write the rendered frame as a binary ppm image\n"
-        "  -turntable [seconds]  the -png is an animated one that goes on and on: the camera goes around the model, and an\n"
-        "                     animation plays (default %.0f seconds, or about as many when that fits the animation)\n"
+        "  -turntable [seconds]  the -png or -webp is an animated one that goes on and on: the camera goes around the model,\n"
+        "                     and an animation plays (default %.0f seconds, or about as many when that fits the animation)\n"
         "  -fps <n>           its frames per second (default %u)\n"
         "  -turns <n>         how often the camera goes around it, 0 = it stands still, < 0 = the other way (default 1)\n"
         "  -w, -width <px>    framebuffer width (default %d)\n"
@@ -68,7 +71,8 @@ void print_usage() {
         "  -sun <degrees>     pbr: how high the sun of the sky is, less than 0 after sunset (default 35)\n"
         "  -envturn <degrees> pbr: turns the environment around the model, its sun too\n"
         "  -background <what> pbr: off, or the environment behind the model: sharp or blurred (default sharp with -env, else\n"
-        "                     off). with every shading: white, black or a color like ff8800, or transparent for a -png with alpha\n"
+        "                     off). with every shading: white, black or a color like ff8800, or transparent for a -png\n"
+        "                     or -webp with alpha\n"
         "  -exposure <factor> pbr: all light times this (default 1)\n"
         "  -glow <on|off|0-1> pbr: very bright things shine onto what is around them in the picture. a number says with how\n"
         "                     much of their light (default on, which is %.1f)\n"
@@ -103,7 +107,7 @@ void print_usage() {
         "  + -        exposure                         o   soft shadows on / off\n"
         "  i          bounced light on / off           g   glow on / off\n"
         "\n",
-        TURNTABLE_SECONDS, TURNTABLE_FPS, WIDTH, HEIGHT, SOFT_SHADOWS_MIN_DIRECTIONS, SOFT_SHADOWS_MAX_DIRECTIONS, SOFT_SHADOWS_MAX_BOUNCES, SOFT_SHADOWS_BOUNCES, static_cast<double>(GLOW));
+        static_cast<double>(WEBP_QUALITY), TURNTABLE_SECONDS, TURNTABLE_FPS, WIDTH, HEIGHT, SOFT_SHADOWS_MIN_DIRECTIONS, SOFT_SHADOWS_MAX_DIRECTIONS, SOFT_SHADOWS_MAX_BOUNCES, SOFT_SHADOWS_BOUNCES, static_cast<double>(GLOW));
 }
 
 /**
@@ -144,6 +148,7 @@ bool parse_float(const char *text, const float min, const float max, float *out)
 bool parse_args(const int argc, char **argv, application_t *state, bool *show_help, bool *show_window) {
     bool shade_given = false, pbr_wanted = false, no_lights = false, env_given = false, sun_given = false, background_given = false;
     const char *only_for_turntables = nullptr; // an option that is
+    bool quality_given = false;
     for (int i = 1; i < argc; ++i) {
         const char *arg = argv[i];
         const char *value = i + 1 < argc ? argv[i + 1] : nullptr;
@@ -181,6 +186,18 @@ bool parse_args(const int argc, char **argv, application_t *state, bool *show_he
         } else if (is("-png")) {
             if (!need_value("a file name")) return false;
             state->png_file_path = value;
+            ++i;
+        } else if (is("-webp")) {
+            if (!need_value("a file name")) return false;
+            state->webp_file_path = value;
+            ++i;
+        } else if (is("-quality")) {
+            if (!need_value("a number")) return false;
+            if (!parse_float(value, 0.0f, 100.0f, &state->webp_quality)) {
+                log_error(ANSI_BOLD "-quality" ANSI_RESET " needs a number between " ANSI_BOLD "0" ANSI_RESET " and " ANSI_BOLD "100" ANSI_RESET ", got " ANSI_BOLD "%s" ANSI_RESET, value);
+                return false;
+            }
+            quality_given = true;
             ++i;
         } else if (is("-turntable")) {
             float seconds = 0.0f;
@@ -436,7 +453,8 @@ bool parse_args(const int argc, char **argv, application_t *state, bool *show_he
             return false;
         }
     }
-    *show_window = *show_window && !state->png_file_path && !state->write_ppm && !state->bench_frames;
+    const bool writes_image = state->png_file_path || state->webp_file_path;
+    *show_window = *show_window && !writes_image && !state->write_ppm && !state->bench_frames;
 
     if (sun_given && env_given && state->environment_kind != ENVIRONMENT_SKY) {
         log_error(ANSI_BOLD "-sun" ANSI_RESET " needs " ANSI_BOLD "-env sky" ANSI_RESET ", only the sky has one");
@@ -444,8 +462,8 @@ bool parse_args(const int argc, char **argv, application_t *state, bool *show_he
     }
     if (sun_given) state->environment_kind = ENVIRONMENT_SKY;
     if (!background_given && (env_given || sun_given)) state->background = BACKGROUND_SHARP;
-    if (state->turntable.wanted && (!state->png_file_path || state->write_ppm || state->use_gtk_ || state->bench_frames)) {
-        log_error(ANSI_BOLD "-turntable" ANSI_RESET " needs a " ANSI_BOLD "-png" ANSI_RESET " to write, and nothing else to do");
+    if (state->turntable.wanted && (!writes_image || state->write_ppm || state->use_gtk_ || state->bench_frames)) {
+        log_error(ANSI_BOLD "-turntable" ANSI_RESET " needs a " ANSI_BOLD "-png" ANSI_RESET " or " ANSI_BOLD "-webp" ANSI_RESET " to write, and nothing else to do");
         return false;
     }
     if (state->turntable.wanted && !state->model_path) {
@@ -456,8 +474,12 @@ bool parse_args(const int argc, char **argv, application_t *state, bool *show_he
         log_error(ANSI_BOLD "%s" ANSI_RESET " is only for a " ANSI_BOLD "-turntable" ANSI_RESET, only_for_turntables);
         return false;
     }
-    if (state->transparent && (!state->png_file_path || state->write_ppm || state->use_gtk_)) {
-        log_error(ANSI_BOLD "-background transparent" ANSI_RESET " is only for " ANSI_BOLD "-png" ANSI_RESET ", a window or a ppm image can't be see-through");
+    if (quality_given && !state->webp_file_path) {
+        log_error(ANSI_BOLD "-quality" ANSI_RESET " is only for a " ANSI_BOLD "-webp" ANSI_RESET);
+        return false;
+    }
+    if (state->transparent && (!writes_image || state->write_ppm || state->use_gtk_)) {
+        log_error(ANSI_BOLD "-background transparent" ANSI_RESET " is only for " ANSI_BOLD "-png" ANSI_RESET " and " ANSI_BOLD "-webp" ANSI_RESET ", a window or a ppm image can't be see-through");
         return false;
     }
 
@@ -548,18 +570,23 @@ int run(application_t *state, const int argc, char **argv) {
             fflush(stdout);
         };
         std::string error;
-        uint64_t bytes = 0;
+        turntable_bytes_t bytes;
         if (!write_turntable(state, &bytes, &error, progress)) {
             log_error("%s", error.c_str());
             return -1;
         }
-        log_ok("wrote animated png " ANSI_BOLD "%s" ANSI_RESET ANSI_GRAY " (%u × %u · %u frames, %u per second · %.1f MB)" ANSI_RESET, state->png_file_path,
-               state->frame_buffer_->width, state->frame_buffer_->height, frames, state->turntable.frames_per_second, static_cast<double>(bytes) / 1e6);
+        const auto wrote = [&](const char *format, const char *path, const uint64_t size) {
+            if (path == nullptr) return;
+            log_ok("wrote animated %s " ANSI_BOLD "%s" ANSI_RESET ANSI_GRAY " (%u × %u · %u frames, %u per second · %.1f MB)" ANSI_RESET, format, path,
+                   state->frame_buffer_->width, state->frame_buffer_->height, frames, state->turntable.frames_per_second, static_cast<double>(size) / 1e6);
+        };
+        wrote("png", state->png_file_path, bytes.png);
+        wrote("webp", state->webp_file_path, bytes.webp);
         return 0;
     }
 
     if (state->bench_frames) run_benchmark(state);
-    const bool draws_picture = !state->bench_frames || state->png_file_path != nullptr || state->write_ppm; // after the benchmark only for a file
+    const bool draws_picture = !state->bench_frames || state->png_file_path || state->webp_file_path || state->write_ppm; // after the benchmark only for a file
 
 #if OPENRAST_HAVE_GTK
     if (state->use_gtk_) {
@@ -580,15 +607,26 @@ int run(application_t *state, const int argc, char **argv) {
         else rasterize_frame(state);
     }
 
+    const openrast::image_alpha_t alpha = state->transparent ? openrast::IMAGE_WITH_ALPHA : openrast::IMAGE_WITHOUT_ALPHA;
     if (state->png_file_path != nullptr) {
         std::string error;
-        if (!openrast::png_write(state->png_file_path, state->frame_buffer_->buffer, state->frame_buffer_->width,
-                                 state->frame_buffer_->height, &error, state->transparent ? openrast::PNG_WITH_ALPHA : openrast::PNG_WITHOUT_ALPHA)) {
+        if (!openrast::png_write(state->png_file_path, state->frame_buffer_->buffer, state->frame_buffer_->width, state->frame_buffer_->height, &error, alpha)) {
             log_error("%s", error.c_str());
             return -1;
         }
         log_ok("wrote png " ANSI_BOLD "%s" ANSI_RESET ANSI_GRAY " (%u × %u)" ANSI_RESET,
                state->png_file_path, state->frame_buffer_->width, state->frame_buffer_->height);
+    }
+
+    if (state->webp_file_path != nullptr) {
+        std::string error;
+        if (!openrast::webp_write(state->webp_file_path, state->frame_buffer_->buffer, state->frame_buffer_->width, state->frame_buffer_->height, state->webp_quality, &error,
+                                  alpha)) {
+            log_error("%s", error.c_str());
+            return -1;
+        }
+        log_ok("wrote webp " ANSI_BOLD "%s" ANSI_RESET ANSI_GRAY " (%u × %u)" ANSI_RESET,
+               state->webp_file_path, state->frame_buffer_->width, state->frame_buffer_->height);
     }
 
     if (state->write_ppm) {
@@ -600,7 +638,7 @@ int run(application_t *state, const int argc, char **argv) {
                state->ppm_file_name, state->frame_buffer_->width, state->frame_buffer_->height);
     }
 
-    if (!state->use_gtk_ && !state->png_file_path && !state->write_ppm && !state->bench_frames) {
+    if (!state->use_gtk_ && !state->png_file_path && !state->webp_file_path && !state->write_ppm && !state->bench_frames) {
         log_info("picture       nobody gets to see it " ANSI_GRAY "· -png <file> writes it, -gtk opens a window, -help says what else there is" ANSI_RESET);
     }
     return 0;

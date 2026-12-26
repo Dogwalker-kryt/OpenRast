@@ -1,7 +1,7 @@
 /**
- * libFuzzer target: the image decoders, then mipmaps of what they decode and a trip through the png encoder and
+ * libFuzzer target: the image decoders, then mipmaps of what they decode and a trip through the encoders for png and webp and
  * back; the decoder for .hdr pictures; and deflate, which has to give back whatever the bytes are. The first byte
- * picks the decoder, the rest is the file. Build and run with `make fuzz`, see the README.
+ * picks the decoder and how the webp gets written, the rest is the file. Build and run with `make fuzz`, see the README.
  */
 #include "../../src/image/deflate.hpp"
 #include "../../src/image/image.hpp"
@@ -65,6 +65,20 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     }
     for (size_t i = 0; i < image.pixels.size(); ++i) {
         if (again.pixels[i] != (image.pixels[i] | 0xFF000000u)) abort();
+    }
+
+    // a webp has the same colors when it is lossless, and always the same alpha
+    if (image.pixels.size() > (1u << 14)) return 0;
+    const float quality = static_cast<float>(data[0] >> 4) / 15.0f * 100.0f;
+    const bool alpha = (data[0] & 8) != 0;
+    std::vector<uint8_t> webp;
+    if (!webp_encode(image.pixels.data(), image.width, image.height, quality, &webp, &error, alpha ? IMAGE_WITH_ALPHA : IMAGE_WITHOUT_ALPHA) ||
+        !webp_decode(webp.data(), webp.size(), &again, &error) || again.width != image.width || again.height != image.height) {
+        abort();
+    }
+    const uint32_t same = quality == 100.0f ? 0xFFFFFFFFu : 0xFF000000u;
+    for (size_t i = 0; i < image.pixels.size(); ++i) {
+        if (((again.pixels[i] ^ (alpha ? image.pixels[i] : image.pixels[i] | 0xFF000000u)) & same) != 0) abort();
     }
     return 0;
 }

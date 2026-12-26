@@ -52,7 +52,7 @@ flowchart TD
     soft -.-> behind
     behind -.-> fb
     fb <-.->|pbr| shine["renderer_t::render_glow()<br/>the last step, render/glow.cpp"]
-    fb --> png["-png: png_write()<br/>image/png.cpp, deflate.cpp"]
+    fb --> png["-png: png_write(), -webp: webp_write()<br/>image/png.cpp, webp_*write.cpp"]
     fb --> ppm["-ppm: write_ppm_FB2()"]
     fb --> gtk["-gtk: cairo draws the buffer<br/>gtkui/ui.cpp"]
     fb --> bench["-bench: run_benchmark()<br/>application.hpp"]
@@ -70,7 +70,7 @@ flowchart TD
 | `src/gltf/` | glTF 2.0 loader: `.gltf` and `.glb`, their buffers, the node tree and materials, into what the OBJ path gives; skins, morph targets and animations (`gltf_animation.*`); and its JSON parser |
 | `src/render/material.*` | MTL parsing, finding texture files on disk, loading them |
 | `src/render/image_jobs.hpp` | Decodes and converts the images of a model side by side, for both loaders |
-| `src/image/` | Image decoders written from scratch: PNG with its own inflate, JPEG, WebP (`webp_lossy.cpp` for its VP8 frames, `webp_lossless.cpp` for the others and for alpha), TGA, PNM, Radiance `.hdr`; the PNG encoder with its own deflate; and pictures with alpha (`alpha.*`) |
+| `src/image/` | Image decoders written from scratch: PNG with its own inflate, JPEG, WebP (`webp_lossy.cpp` for its VP8 frames, `webp_lossless.cpp` for the others and for alpha), TGA, PNM, Radiance `.hdr`; the encoders for PNG with its own deflate and for WebP (`webp_write.cpp`, `webp_lossy_write.cpp` and `webp_lossless_write.cpp`); animated pictures (`image_file.*`); and pictures with alpha (`alpha.*`) |
 | `src/render/texture.*`, `texture_sample.hpp` | Mipmapped textures and the AVX2 samplers |
 | `src/render/mesh.*` | Turns the parsed model into a render mesh; `mesh_load()` picks the loader by extension |
 | `src/render/animation.*`, `animation_detail.hpp` | Models that move: poses from clips, and the mesh in a pose |
@@ -1006,19 +1006,19 @@ an eye the light of a lamp also gets scattered a bit, and that glow around it is
 
 ### Pictures with alpha
 
-`-background transparent` writes a PNG that can be put on any page. No shader knows about it. The program draws the model in
+`-background transparent` writes a PNG or WebP that can be put on any page. No shader knows about it. The program draws the model in
 front of black and once more in front of white, and `picture_with_alpha()` (`src/image/alpha.cpp`) looks at the difference: a
 pixel that looks the same both times hides the page, and where one is black and the other white there is nothing. In between, at
 smooth edges and behind glass, it says how much of the page gets through. So this works for everything the renderer can draw, and
 costs a second picture.
 
-- **One alpha for three channels**: red glass lets red light through and no other, but a PNG can't say that. The alpha is
+- **One alpha for three channels**: red glass lets red light through and no other, but a picture file can't say that. The alpha is
   the average of the three then, and the color is too bright in front of black by as much as it is too dark in front of white.
 - **Shadows** on the ground can't be seen in front of black. They come from a third picture, the ground in front of white without the
   model, and count as much as gets through the model there. A gray shadow is black with an alpha. Where surfaces color the
   ground around them, that is light on top of it. On a white page it looks exactly as if it had been drawn there. Browsers mix the
   colors of the screen, not light, so on others the darkest shadows can be up to 25 of 255 brighter or darker.
-- **The glow** is light on top of whatever there is, and a PNG can't say that either. It comes from the picture in front of black
+- **The glow** is light on top of whatever there is, and a file can't say that either. It comes from the picture in front of black
   and is exactly right on a black page. On a white one a real glow couldn't be seen, here it looks like colored mist.
 
 ### Threads
@@ -1151,9 +1151,9 @@ nothing where they don't. Meshes put together without `mesh_build()` have no sam
 
 ## Showing the result
 
-- **`-png`**: `png_write()` encodes the framebuffer as an 8 bit RGB PNG, see [Image encoder](#image-encoder) below, or as RGBA after
-  `-background transparent`.
-- **`-turntable`**: `write_turntable()` draws the frames of an animated PNG for `png_animation_t`. The camera goes around the model, not
+- **`-png`** and **`-webp`**: `png_write()` and `webp_write()` encode the framebuffer, see [Image encoders](#image-encoders) below, with
+  alpha after `-background transparent`.
+- **`-turntable`**: `write_turntable()` draws the frames of an animated picture for `png_animation_t` and `webp_animation_t`. The camera goes around the model, not
   the model around itself: so the light, the shadow map and the soft shadows stay the same, and one frame takes a few milliseconds.
   The frame after the last one would be the first again. For that the animation plays a whole number of times, a bit faster or slower
   when it doesn't fit otherwise.
@@ -1178,6 +1178,10 @@ and running out of memory is caught and reported instead of crashing.
   compare 29 files at tolerance 0): the same integer inverse DCT (`islow`), the same "fancy" upsampling and the same
   color conversion tables. The inverse DCT runs in 32 bit AVX2 lanes; `scripts/idct_bound.py` computes the input sizes
   up to which no intermediate value can overflow, and blocks above them take the exact 64 bit path.
+- **WebP** (`webp.cpp`): `webp_lossy.cpp` reads key frames of VP8 with every setting they can have, `webp_lossless.cpp` the lossless
+  format, which is the alpha of lossy pictures too. The pixels are exactly those of libwebp with its default settings, and it
+  refuses the same broken files. The inverse transform, the smoothing at the edges of blocks and the way to RGB use AVX2. Of an
+  animation it reads the first frame.
 - **TGA** (`image.cpp`): true color, gray and color mapped, raw or run-length encoded, either origin.
 - **PNM** (`image.cpp`): P2, P3, P5 and P6 with any maxval.
 - **Radiance `.hdr`** (`hdr.cpp`), for environments: a byte for each channel and an exponent they share, run-length encoded
@@ -1186,9 +1190,11 @@ and running out of memory is caught and reported instead of crashing.
 The tests feed them truncated and corrupted files, and the libFuzzer targets (`tests/fuzz/`) feed them random input
 under AddressSanitizer and UBSan.
 
-## Image encoder
+## Image encoders
 
-`png_encode()` (`png.cpp`) writes 8 bit RGB, or RGBA with `PNG_WITH_ALPHA`. The alpha of the framebuffer normally isn't one, it
+### PNG
+
+`png_encode()` (`png.cpp`) writes 8 bit RGB, or RGBA with `IMAGE_WITH_ALPHA`. The alpha of the framebuffer normally isn't one, it
 says how bright a pixel is, so it is left out unless somebody asks for it. Every row gets the filter
 (none, sub, up, average or paeth) whose bytes, read as signed numbers, add up to the least, the heuristic libpng uses:
 small numbers compress best. The filter loop has no branches, so the compiler vectorizes it.
@@ -1204,14 +1210,59 @@ small numbers compress best. The filter loop has no branches, so the compiler ve
 - **Codes**: each block gets whichever is smallest of its own Huffman code (lengths limited to 15 bits the way
   miniz does it), the fixed code and storing the bytes.
 
-`png_animation_t` writes animated PNGs. Its frames are pictures of their own, but of one that isn't the first only the smallest
-rectangle with all pixels that changed gets into the file. It waits until there is a frame for every core and compresses them side
-by side, which takes most of the time of a turntable. `acTL`, the chunk with the number of frames, has to be at the beginning, so
-that is written once more at the end.
-
 On rendered frames the files come out about the same size as with libpng and zlib's default level, and
 encoding takes about as long. The tests check the output with the decoder of this project, and when it was written it
 was checked with Python's zlib and Pillow too.
+
+### WebP, lossy
+
+`lossy_encode()` (`webp_lossy_write.cpp`) writes one key frame of VP8. That format guesses a block of pixels from the ones above and on
+the left, and stores what is left as rounded numbers of cosine waves. There are 4 guesses for 16 × 16 pixels, 10 for each 4 × 4 of
+them and 4 for the colors, and the encoder decides which are taken and how everything is rounded. The files are so small because it
+tries them out:
+
+- **Error plus bits**: every choice costs an error and a number of bits, and one bit is worth an error that grows with the size of the
+  steps for the quality. The way with the least sum wins. The bits come from the same odds the file will have. Those depend on what
+  is in the picture, so it goes over it twice.
+- **Rounding** (`round_best()`): a number isn't rounded to the closest step but looked at together with the ones after it, since a
+  zero at the end of a block costs nothing and the number after a small one is cheaper. For the 16 numbers of a block it follows the
+  best ways side by side (a trellis).
+- **Colors**: there is only one for 2 × 2 pixels, and the decoder spreads them softly over more, so they are sharpened before by about
+  what gets lost there. The average color of a block has a rounding error which all next blocks would inherit, a sky would get
+  another hue. Blocks next to it make up for it instead.
+- **Smoothing**: the decoder smooths the edges of blocks. How strongly is found by smoothing a part of the picture with every
+  strength and looking which is closest to the original.
+- **Alpha** is stored next to it without any loss. What nobody can see gets the colors that take the fewest bits.
+
+### WebP, lossless
+
+`lossless_encode()` (`webp_lossless_write.cpp`) writes pixels, places in a cache of colors, and copies of pixels that were there before,
+each with the Huffman codes of its part of the picture:
+
+- **What to store**: the pixels as they are, their difference to a guess from the ones next to them, with or without the green
+  subtracted from red and blue, or numbers of colors when there are at most 256. A quick look at how often every value would be in
+  the file picks one of these ways. The guesses, 14 kinds of them, are chosen for every 8 × 8 pixels, and what one channel says
+  about another one for every 16 × 16.
+- **Copies** (`find_copies()`, `find_tokens()`): hash chains find the longest one for every pixel. Together with the 120 closest pixels
+  that have short names in the format, the cheapest way through the whole picture is computed from its end to its beginning. How
+  many bits something costs comes from the round before.
+- **Codes** (`find_groups()`): parts of 16 × 16 pixels that have similar values share a code, up to 16 of them. They are sorted into
+  groups by how many bits they would take with the code of each.
+
+The alpha of lossy pictures is written the same way, as a picture where only the green changes.
+
+On ten rendered pictures lossy files are 6 to 12 % smaller than libwebp's (1.6.0, method 4) at the same quality, depending on how
+that is measured, and with alpha 12 to 20 %. Lossless ones are 2 % smaller than libwebp's and 30 % smaller than the PNGs. Every
+decoder shows the same pixels: 12,000 random files were read by libwebp and by the decoder here. A picture with at most 1024
+colors is written both ways, and the smaller file wins.
+
+### Animations
+
+`png_animation_t` and `webp_animation_t` write pictures that move, what they have in common is in `animated_image_t` (`image_file.cpp`).
+Frames are pictures of their own, but of one that isn't the first only the smallest rectangle with all pixels that changed gets into
+the file. It waits until there is a frame for every core and compresses them side by side. The number of frames of a PNG and the
+size of a WebP are at the beginning of the file, so that is written once more at the end. A frame of a WebP takes a whole number of
+milliseconds, so at 30 per second some take 33 and some 34.
 
 ## The older flat-color path
 

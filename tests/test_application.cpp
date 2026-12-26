@@ -6,6 +6,7 @@
 
 #include "../src/application.hpp"
 #include "animated_png.hpp"
+#include "animated_webp.hpp"
 #include "test_common.hpp"
 #include <algorithm>
 #include <chrono>
@@ -743,7 +744,7 @@ void test_turntable() {
 
     char directory[] = "/tmp/openrast_turntable_XXXXXX";
     CHECK(mkdtemp(directory) != nullptr, "turntable: no temporary directory");
-    const std::string path = std::string(directory) + "/turntable.png", nowhere = std::string(directory) + "/gone/turntable.png";
+    const std::string path = std::string(directory) + "/turntable.png", webp_path = std::string(directory) + "/turntable.webp", nowhere = std::string(directory) + "/gone/turntable.png";
     const struct {
         const char *name;
         bool transparent;
@@ -765,12 +766,14 @@ void test_turntable() {
         state.soft_directions = SOFT_SHADOWS_MIN_DIRECTIONS;
         state.transparent = kind.transparent;
         state.png_file_path = path.c_str();
+        state.webp_file_path = webp_path.c_str();
+        state.webp_quality = 100.0f;
         state.turntable.seconds = kind.seconds;
         state.turntable.turns = kind.turns;
         state.turntable.frames_per_second = kind.per_second;
         state.camera.yaw = 0.3f;
         state.animation_time = 0.2;
-        uint64_t bytes = 0;
+        turntable_bytes_t bytes;
         uint32_t calls = 0;
         bool in_order = true;
         std::string error;
@@ -779,7 +782,7 @@ void test_turntable() {
         CHECK(state.camera.yaw == 0.3f && state.animation_time == 0.2, "turntable, %s: the camera or the animation is somewhere else afterwards", kind.name);
         const std::vector<uint8_t> file = bytes_of(path);
         animated_png_t png;
-        CHECK(animated_png_read(file, &png, &error) && bytes == file.size() && png.width == state.width && png.height == state.height && png.frames_per_second == kind.per_second && png.plays == 0 &&
+        CHECK(animated_png_read(file, &png, &error) && bytes.png == file.size() && png.width == state.width && png.height == state.height && png.frames_per_second == kind.per_second && png.plays == 0 &&
                   png.frames.size() == kind.frames,
               "turntable, %s: %zu frames in %zu bytes: %s", kind.name, png.frames.size(), file.size(), error.c_str());
 
@@ -796,12 +799,31 @@ void test_turntable() {
         }
         CHECK(wrong == 0 && moved + 1 == kind.frames, "turntable, %s: %zu pixels are different, only %zu frames show something new", kind.name, wrong, moved);
 
+        // the webp has the same frames
+        const std::vector<uint8_t> webp_file = bytes_of(webp_path);
+        animated_webp_t webp;
+        CHECK(animated_webp_read(webp_file, &webp, &error) && bytes.webp == webp_file.size() && webp.plays == 0 && webp.alpha == kind.transparent && webp.frames.size() == png.frames.size() &&
+                  webp.durations[0] == 1000 / kind.per_second,
+              "turntable, %s: %zu frames in a webp with %zu bytes: %s", kind.name, webp.frames.size(), webp_file.size(), error.c_str());
+        size_t different = 0;
+        for (size_t i = 0; i < std::min(webp.frames.size(), png.frames.size()); ++i) different += webp.frames[i].pixels != png.frames[i].pixels;
+        CHECK(different == 0, "turntable, %s: %zu frames of the webp are different", kind.name, different);
+
+        // one of them is enough, and if one can't be written that's an error
         state.camera.yaw = 0.3f;
-        state.png_file_path = nowhere.c_str();
-        CHECK(!write_turntable(&state, &bytes, &error, [](uint32_t) {}) && error.find("could not create") != std::string::npos && state.camera.yaw == 0.3f, "turntable, %s: nowhere to write: %s",
-              kind.name, error.c_str());
+        state.png_file_path = nullptr;
+        state.webp_quality = 50.0f;
+        CHECK(write_turntable(&state, &bytes, &error, [](uint32_t) {}) && bytes.png == 0 && bytes.webp == bytes_of(webp_path).size() && bytes.webp < webp_file.size(),
+              "turntable, %s: only a webp, %zu bytes after %zu: %s", kind.name, static_cast<size_t>(bytes.webp), webp_file.size(), error.c_str());
+        for (const bool png_works : {false, true}) {
+            state.png_file_path = png_works ? path.c_str() : nowhere.c_str();
+            state.webp_file_path = png_works ? nowhere.c_str() : webp_path.c_str();
+            CHECK(!write_turntable(&state, &bytes, &error, [](uint32_t) {}) && error.find("could not create") != std::string::npos && state.camera.yaw == 0.3f, "turntable, %s: nowhere to write: %s",
+                  kind.name, error.c_str());
+        }
     }
     unlink(path.c_str());
+    unlink(webp_path.c_str());
     rmdir(directory);
 }
 

@@ -2,7 +2,7 @@
 
 /**
  * @file
- * @brief the two formats inside of webp files, internal to webp_decode()
+ * @brief the two formats inside of webp files, internal to webp_decode() and webp_encode()
  */
 
 #include "image.hpp"
@@ -30,5 +30,27 @@ bool alpha_decode(const uint8_t *data, size_t size, image_t *image, std::string 
  */
 bool lossy_size(const uint8_t *data, size_t size, uint32_t *width, uint32_t *height);
 bool lossless_size(const uint8_t *data, size_t size, uint32_t *width, uint32_t *height);
+
+/**
+ * @brief writes a VP8 chunk
+ * @param stride from one row to the next, in pixels
+ * @param alpha whether the pixels have any. it isn't written, but where nothing can be seen the colors don't matter
+ * @param level how big the steps are, 0 to 127
+ * @param most_about_guesses bytes for the first part of the chunk, the format has 19 bits for its size. tests want to see what
+ *        happens when there would be more
+ */
+void lossy_encode(const uint32_t *pixels, size_t stride, uint32_t width, uint32_t height, bool alpha, int level, std::vector<uint8_t> *out,
+                  size_t most_about_guesses = (size_t{1} << 19) - 1);
+
+/**
+ * @brief writes an ALPH chunk: only the alpha of the pixels
+ */
+void alpha_encode(const uint32_t *pixels, size_t stride, uint32_t width, uint32_t height, std::vector<uint8_t> *out);
+
+/**
+ * @brief writes a VP8L chunk: the pixels as they are
+ * @param alpha whether they have any, otherwise all are visible
+ */
+void lossless_encode(const uint32_t *pixels, size_t stride, uint32_t width, uint32_t height, bool alpha, std::vector<uint8_t> *out);
 
 } // namespace openrast::webp

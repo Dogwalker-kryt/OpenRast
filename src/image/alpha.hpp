@@ -22,7 +22,7 @@ struct alpha_pictures_t {
 };
 
 /**
- * @brief makes one picture with alpha out of them, for example to save it with PNG_WITH_ALPHA
+ * @brief makes one picture with alpha out of them, for example to save it with IMAGE_WITH_ALPHA
  * @param count of the pixels in each of them
  * @param out packed ARGB, the colors aren't multiplied with the alpha. it can be one of the pictures
  * @note this works for everything that can be drawn: smooth edges, glass and smoke. the shadows look exactly like in the picture

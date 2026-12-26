@@ -12,7 +12,7 @@
   <sub>A glTF file with 720 bones that move 167,000 triangles of glass and light. OpenRast plays it with soft shadows at 45 frames per second, 1200 × 600 with smooth edges on 4 cores of a cloud VM.</sub>
 </p>
 
-OpenRast turns 3D models into pictures without a graphics card. It loads Wavefront OBJ and glTF 2.0 files and shows them in a window or writes them into a PNG, with physically based materials, shadows, light that goes from surface to surface and a computed sky. It is a program and a C++ library, and everything in it is written from scratch: the rasterizer, the file formats, the image decoders, the sky. Only the window comes from GTK4.
+OpenRast turns 3D models into pictures without a graphics card. It loads Wavefront OBJ and glTF 2.0 files and shows them in a window or writes them into a PNG or WebP, with physically based materials, shadows, light that goes from surface to surface and a computed sky. It is a program and a C++ library, and everything in it is written from scratch: the rasterizer, the file formats, the image decoders, the sky. Only the window comes from GTK4.
 
 - **Fast**: 8 pixels at a time with AVX2, on all cores. A model of 409,600 triangles runs at 200 frames per second in Full HD on 4 cores of a cloud VM, and at 70 in 1200 × 600 with physically based materials, a sky, shadows and anti-aliasing. On big models it is several times as fast as [Mesa's llvmpipe](#compared-with-mesa-llvmpipe), the CPU renderer Linux falls back to without a GPU.
 - **Exact**: no gaps between triangles, no pixel drawn twice, and the same picture to the last bit with any number of threads.
@@ -118,7 +118,7 @@ All of these are OpenRast's own pixels, at up to twice the size they are shown a
 - **Physically based shading** (`-shade pbr`): a material is a color, how metallic and how rough it is. Surfaces consist of tiny mirrors (GGX microfacets, with the light that bounces between them) and are lit from all around, by a built-in photo studio, a computed sky or any Radiance `.hdr` panorama (`-env`), which polished ones mirror; directional lights and their shadow come on top. It works in linear light, with `-exposure` and tone mapping at the end. Of glTF materials it uses the metallic, roughness, occlusion and emissive values with their textures. MTL files can say it with `Pm`, `Pr` and `Ke` and their maps, otherwise the roughness comes from their highlight (`Ks`, `Ns`).
 - **Soft shadows and bounced light**: with `-shade pbr` it gets darker where the light from all around doesn't get to, in folds, between the parts of a model and on the ground below it. What is in its way gives light of its own color instead, so a red wall makes the white one next to it and the ground in front of it reddish, and glowing surfaces are lamps. OpenRast looks at the model from 128 directions, more of them where more light comes from, and follows the light from surface to surface 4 times (`-softshadows`, `-bounces`). That takes a fraction of a second when the light or the model has changed, spread over several pictures in the viewer, and then holds for every camera. A model that moves gets quicker ones for every picture, in 2 to 15 ms on 4 cores: from 32 directions, and with a guess of how much light surfaces give each other. When it stops the fine ones take over.
 - **Sky, sun and backgrounds**: `-env sky` computes a clear sky with the sun at any height (`-sun`), from noon to a sunset and the dusk after it: how air, haze and ozone scatter and swallow its light on the way around a round earth, and what gets scattered more than once. Its sun is a light that casts shadows. In a panorama the sun is found and becomes such a light too. `-background` shows the environment behind the model, sharp or blurred, and with `-floor` the model stands on its ground and throws its shadow there, in a photo as well.
-- **Pictures for any page**: `-background transparent` writes a PNG with alpha. Smooth edges, glass, the shadows on the floor and the glow let through as much of the page as they should, so the model stands on a website or a slide as if it had been drawn there. The shadows fade away toward the borders, so nobody sees where the picture ends. Or the page is a color, `-background white`, then only the shadows can be seen of the floor.
+- **Pictures for any page**: `-background transparent` writes a PNG or WebP with alpha. Smooth edges, glass, the shadows on the floor and the glow let through as much of the page as they should, so the model stands on a website or a slide as if it had been drawn there. The shadows fade away toward the borders, so nobody sees where the picture ends. Or the page is a color, `-background white`, then only the shadows can be seen of the floor.
 - **Glow**: a screen can't show how bright a lamp is, or the sun. What gets brighter than white in pbr shading shines onto the picture around it instead, as in a camera or an eye. That light is added before the tone mapping, so it keeps its color, and a picture with nothing that bright in it stays exactly as it is (`-glow`).
 - **Glass and smoke**: materials that let through some of what is behind them, from `alphaMode` `BLEND` in glTF and `d` or `Tr` in MTL files, with alphas of their textures and vertices. Nothing has to be sorted for it: every pixel collects its layers and mixes them from the farthest to the nearest, so they are right in any order of the triangles, also where surfaces cut through each other. In pbr shading it is light that gets mixed, so a lamp behind a pane of glass still shines. Where a texture is solid it hides what is behind it as always, so leaves that only fade at their edges take 1.3 to 1.6 times as long as leaves that are cut out.
 - **Unlit materials** (`KHR_materials_unlit` in glTF), for scans that have their light in the picture already, for labels and painted shadows: with every shading their pixels have exactly the colors of the texture. No light, shadow, exposure or tone mapping changes them, and white ones don't glow. They still cast shadows, and give the light they get back to what is around them.
@@ -136,8 +136,8 @@ All of these are OpenRast's own pixels, at up to twice the size they are shown a
 - **glTF 2.0** with a JSON parser of its own: `.gltf` files with their buffers and images next to them or inside as data URIs, and binary `.glb`. The meshes of the scene with the transforms of their nodes (mirroring ones too), triangles, strips and fans, every kind of accessor (interleaved, sparse, normalized, `KHR_mesh_quantization`), `EXT_mesh_gpu_instancing`, vertex colors, materials (base color, metallic and roughness, normal, occlusion and emissive, with their textures) with any set of texture coordinates and `KHR_texture_transform`, `KHR_materials_emissive_strength`, `KHR_materials_pbrSpecularGlossiness`, `KHR_materials_unlit`, cutouts (`alphaMode` `MASK` with its `alphaCutoff`) and see-through materials (`BLEND`). Every index, offset and count in the file is checked before it is used, so a broken file fails with the reason instead of reading past a buffer.
 - **Animations** from glTF files: nodes that turn, move and scale, skins whose vertices follow up to 8 bones each, and morph targets, with keys that jump, go straight or follow a curve. Several clips play at once when they move different things. All threads put the model into its next pose, 0.1 ms for a robot with 34,000 vertices, and normals, tangents, culling and shadows go along. The viewer plays them, and `-time` picks a moment for a picture. In a program a pose is a few numbers per bone, which it can mix or change itself.
 - **Wavefront OBJ** (`v`, `vt`, `vn`, `f` with `v`, `v/vt`, `v//vn`, `v/vt/vn` and negative indices, `mtllib`, `usemtl`), including vertex colors (`v x y z r g b`), and MTL materials with `Kd`, `d` or `Tr`, `map_Kd` and its options `-s`, `-o` and `-clamp`. Paths written on Windows (backslashes, different upper/lower case) are still found.
-- **Images**: PNG (every color type and bit depth, interlaced, own inflate), JPEG (baseline and progressive, any whole-number chroma subsampling, CMYK; pixels identical to libjpeg-turbo; AVX2 inverse DCT and color conversion), TGA (raw and RLE; true color, gray and color mapped), PNM (P2, P3, P5, P6) and Radiance `.hdr` for environments. The images of a model are loaded on all cores.
-- **Output** as PNG, with or without alpha, animated, or PPM: the PNG encoder has its own deflate, and its files are about as small as zlib's default level makes them.
+- **Images**: PNG (every color type and bit depth, interlaced, own inflate), JPEG (baseline and progressive, any whole-number chroma subsampling, CMYK; pixels identical to libjpeg-turbo; AVX2 inverse DCT and color conversion), WebP (lossy, lossless and with alpha; pixels identical to libwebp), TGA (raw and RLE; true color, gray and color mapped), PNM (P2, P3, P5, P6) and Radiance `.hdr` for environments. The images of a model are loaded on all cores.
+- **Output** as PNG or WebP, with or without alpha and animated too, or as PPM. The PNG encoder has its own deflate, and its files are about as small as zlib's default level makes them. The WebP encoder writes lossy pictures, on average 6 to 12 % smaller than those of libwebp that look as good, and lossless ones that are 30 % smaller than the PNGs.
 - Mesh preparation: fan triangulation of polygons, smooth normals with a 60° crease angle when the file has none, consistent winding (inconsistently wound faces get flipped to match their neighbours), vertex deduplication
 
 ### Program and library
@@ -318,12 +318,12 @@ The model spins until you drag it. Drop another one onto the window to see that,
 | `p` | Save a screenshot, `openrast-<date>-<time>.png` in the working directory |
 | `q`, `Esc` | Quit |
 
-With `-png` it writes a picture instead, without a window:
+With `-png` or `-webp` it writes a picture instead, without a window:
 
 ```sh
 build/openrast model.obj -w 1920 -h 1080 -shade flat -png model.png
 build/openrast model.obj -shadows -floor -msaa 4 -background transparent -png model.png  # for any page
-build/openrast model.glb -shadows -floor -msaa 4 -w 480 -h 300 -turntable -png model.png  # animated, the camera goes around it
+build/openrast model.glb -shadows -floor -msaa 4 -w 480 -h 300 -turntable -webp model.webp  # animated, the camera goes around it
 ```
 
 Benchmark without a window. This renders N frames during one full camera turn and prints average, median, min, max and p99 frame times plus triangles per second:
@@ -337,12 +337,14 @@ build/openrast model.obj -w 1920 -h 1080 -threads 1 -bench 100
 
 | Option | Alias | Description |
 | --- | --- | --- |
-| `<path>` | — | The model: Wavefront `.obj`, or glTF 2.0 `.gltf` or `.glb`. Opens the window, unless `-png`, `-ppm` or `-bench` say what else to do. |
+| `<path>` | — | The model: Wavefront `.obj`, or glTF 2.0 `.gltf` or `.glb`. Opens the window, unless `-png`, `-webp`, `-ppm` or `-bench` say what else to do. |
 | `-model <path>` | `-obj <path>` | The model, but without `-gtk` there is no window. Without a model some demo triangles are drawn. |
 | `-gtk` | — | Open the window, whatever else there is to do. |
 | `-png <path>` | — | Write the rendered framebuffer to a PNG file (after the window closes, with `-gtk`). |
+| `-webp <path>` | — | The same as a WebP file, which is a lot smaller. |
+| `-quality <0-100>` | — | Of the WebP file: with less it gets smaller, 100 is lossless (default 85). |
 | `-ppm <path>` | — | The same as a binary PPM (P6) file. |
-| `-turntable [seconds]` | — | The `-png` is an animated one that goes on and on: the camera goes around the model, and an animation plays. Without a number it takes about 6 seconds, as long as a whole number of rounds of the animation. Another length makes that a bit faster or slower, so that the end fits the beginning. |
+| `-turntable [seconds]` | — | The `-png` or `-webp` is an animated one that goes on and on: the camera goes around the model, and an animation plays. Without a number it takes about 6 seconds, as long as a whole number of rounds of the animation. Another length makes that a bit faster or slower, so that the end fits the beginning. |
 | `-fps <n>` | — | Frames per second of a turntable, up to 60 (default 25). |
 | `-turns <n>` | — | How often the camera of a turntable goes around the model, below 0 the other way (default 1). With 0 it stands still, and only an animation plays. |
 | `-width <pixels>` | `-w <pixels>` | Framebuffer width (default 1000). |
@@ -351,7 +353,7 @@ build/openrast model.obj -w 1920 -h 1080 -threads 1 -bench 100
 | `-env <what>` | — | pbr: the light from all around: `studio` (a built-in photo studio, the default), `sky` (computed, with a sun), or a Radiance `.hdr` panorama 360° wide and 180° high. A sun in that becomes a light of its own. |
 | `-sun <degrees>` | — | pbr: `-env sky` with the sun this high above the horizon, from -18 (night) to 90 (default 35). |
 | `-envturn <degrees>` | — | pbr: turn the environment around the model, with its sun, counterclockwise seen from above. |
-| `-background <what>` | — | pbr: the environment behind the model, `sharp` (the default with `-env` or `-sun`) or `blurred`, or `off`. With every shading: `white`, `black` or a color like `ff8800`, or `transparent` for a `-png` with alpha. On bright pages its glow looks like mist, `-glow off` leaves that out. |
+| `-background <what>` | — | pbr: the environment behind the model, `sharp` (the default with `-env` or `-sun`) or `blurred`, or `off`. With every shading: `white`, `black` or a color like `ff8800`, or `transparent` for a `-png` or `-webp` with alpha. On bright pages its glow looks like mist, `-glow off` leaves that out. |
 | `-exposure <factor>` | — | pbr: all light times this, 0.001 to 1000 (default 1). |
 | `-metallic <0-1>` | — | pbr: how metallic all materials are, instead of what they say; their maps still vary it. Unlit ones don't change. |
 | `-roughness <0-1>` | — | pbr: the same for the roughness, from polished (0) to dull (1). |
@@ -375,7 +377,7 @@ build/openrast model.obj -w 1920 -h 1080 -threads 1 -bench 100
 | `-depth` | `-z` | Depth buffer for the demo triangles; models always use one. |
 | `-help` | — | Print the options and window controls. |
 
-The GTK window requires a graphical session; images can be written without opening one. A 1080p frame takes about 100 ms to encode as PNG, which is about as long as libpng with zlib's default level takes and gives files of about the same size.
+The GTK window requires a graphical session; images can be written without opening one. A 1080p frame takes about 100 ms to encode as PNG, which is about as long as libpng with zlib's default level takes and gives files of about the same size. As WebP it takes about as long, or 0.4 to 0.5 seconds when it is lossless.
 
 ### Performance
 
@@ -471,7 +473,7 @@ src/
 ├── render/           # Meshes and their poses, materials, textures, lights, shadows, sky, the frame and its threads
 ├── obj_parser/       # Wavefront OBJ
 ├── gltf/             # glTF 2.0 (.gltf, .glb) with its animations, and a JSON parser
-├── image/            # PNG, JPEG, WebP, TGA, PNM and .hdr decoders, PNG encoder
+├── image/            # PNG, JPEG, WebP, TGA, PNM and .hdr decoders, PNG and WebP encoders
 ├── gtkui/            # The GTK4 window
 └── main.cpp          # The program: options, files, window
 examples/             # A model into a PNG image with the library, and a CMake project that uses the installed one

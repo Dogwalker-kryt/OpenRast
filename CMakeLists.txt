@@ -98,13 +98,18 @@ set(OPENRAST_CORE_SOURCES
     src/render/surface_map.cpp
     src/render/texture.cpp
     src/image/inflate.cpp
+    src/image/huffman.cpp
     src/image/deflate.cpp
     src/image/png.cpp
     src/image/alpha.cpp
+    src/image/image_file.cpp
     src/image/jpeg.cpp
     src/image/webp.cpp
     src/image/webp_lossy.cpp
+    src/image/webp_lossy_write.cpp
     src/image/webp_lossless.cpp
+    src/image/webp_lossless_write.cpp
+    src/image/webp_write.cpp
     src/image/image.cpp
     src/image/hdr.cpp
     src/gltf/json.cpp
@@ -167,6 +172,7 @@ if(OPENRAST_BUILD_TESTS)
     add_executable(openrast_tests
         tests/test_main.cpp
         tests/test_image.cpp
+        tests/test_webp.cpp
         tests/test_texture.cpp
         tests/test_samplers.cpp
         tests/test_lighting.cpp

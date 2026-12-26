@@ -29,7 +29,7 @@ The C++ names are in namespace `openrast`, which the tables and the text here le
 | A sky with a sun | `sky_build()` and `sky_t` in `render/sky.hpp` |
 | Panoramas | `hdr_load()` in `image/image.hpp`; `panorama_build()`, `panorama_take_sun()`, `panorama_add_disc()`, `panorama_blur()` in `render/panorama.hpp` |
 | Something behind the meshes | `renderer_t::render_background()`, `renderer_t::render_plain_background()`, `ground_t` in `render/renderer.hpp` |
-| Pictures with alpha | `picture_with_alpha()` in `image/alpha.hpp`, `PNG_WITH_ALPHA` |
+| Pictures with alpha | `picture_with_alpha()` in `image/alpha.hpp`, `IMAGE_WITH_ALPHA` |
 | A glow around very bright things | `render_settings_t::glow`, `renderer_t::render_glow()` |
 | Metallic and roughness maps | `surface_t::surface_map`, `surface_map_build()`, `metallic_from_specular()` in `render/surface_map.hpp` |
 | Normal maps | `material_t::normal_image`, `normal_map_from_heights()`, `normal_map_from_normals()` in `render/normal_map.hpp`, `mesh_t::tangents`, `render_settings_t::normal_maps` |
@@ -377,24 +377,32 @@ pictures.on_white = on_white.data();
 pictures.shadows = shadows.data(); // leave out what the scene doesn't have
 pictures.glowing = fb->buffer;
 openrast::picture_with_alpha(pictures, size_t{width} * height, fb->buffer);
-if (!openrast::png_write("model.png", fb->buffer, width, height, &error, openrast::PNG_WITH_ALPHA)) return false;
+if (!openrast::png_write("model.png", fb->buffer, width, height, &error, openrast::IMAGE_WITH_ALPHA)) return false;
+```
+
+`webp_write()` makes much smaller files. It wants to know how good they have to look, from 0 to 100, which is lossless:
+
+```cpp
+if (!openrast::webp_write("model.webp", fb->buffer, width, height, 85, &error, openrast::IMAGE_WITH_ALPHA)) return false;
 ```
 
 ### Animated ones
 
-`png_animation_t` writes a picture that moves, frame by frame. Browsers play it on and on, programs that only know single pictures
-show the first frame. This one goes once around the model:
+`webp_animation_t` writes a picture that moves, frame by frame, and browsers play it on and on. This one goes once around the model:
 
 ```cpp
-openrast::png_animation_t png;
-if (!png.open("model.png", width, height, 25, &error)) return false; // 25 frames per second
+openrast::webp_animation_t webp;
+if (!webp.open("model.webp", width, height, 25, 85, &error)) return false; // 25 frames per second, quality 85
 for (int i = 0; i < 100; ++i) {
     camera.yaw = 6.2831853f * static_cast<float>(i) / 100.0f; // the first frame fits behind the last one
     renderer.render_mesh(fb, db, &mesh, &model_matrix, &camera, &settings, &white);
-    if (!png.add(fb->buffer, &error)) return false;
+    if (!webp.add(fb->buffer, &error)) return false;
 }
-return png.close(&error);
+return webp.close(&error);
 ```
+
+`png_animation_t` does the same with animated PNGs, only without a quality. They keep every pixel and are often 10 times as big.
+Programs that only know single pictures show their first frame.
 
 `add()` copies the pixels and compresses a few frames at once on all cores. Only the part of a frame that isn't the same as in the
 one before gets into the file.

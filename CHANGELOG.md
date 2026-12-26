@@ -23,13 +23,13 @@ Each version's section is also the text of its GitHub release.
   library, on by default with `-env`. With `-floor` the model stands on the ground of the sky or the photo and throws
   its shadow onto it. It is only drawn where no mesh is, smooth outlines with MSAA included, and adds about 1 ms to a
   frame of 1280 × 720 on 4 cores
-- Pictures for any page: `-background transparent` writes a `-png` with alpha. Smooth edges, glass, the shadows on the floor and
+- Pictures for any page: `-background transparent` writes a `-png` or `-webp` with alpha. Smooth edges, glass, the shadows on the floor and
   the glow let through as much of what is behind them as they should. `-background white`, `black` or a color like `ff8800` puts
   the model on a page of that color, in the window too, and of its floor only the shadows can be seen there. They fade away
   toward the borders, so that nobody sees where the picture ends (`ground_t::fade`). In the library
   `picture_with_alpha()` makes such a picture out of the ones in front of black and white, `png_write()` writes it with
-  `PNG_WITH_ALPHA`, and `renderer_t::render_plain_background()` draws the shadows on a page
-- Turntables: `-turntable [seconds]` makes the `-png` an animated one that goes on and on. The camera goes once around the model
+  `IMAGE_WITH_ALPHA`, and `renderer_t::render_plain_background()` draws the shadows on a page
+- Turntables: `-turntable [seconds]` makes the `-png` or `-webp` an animated one that goes on and on. The camera goes once around the model
   meanwhile (`-turns`, `-fps`) and an animation plays a whole number of times, so there is no jump at the end. It works with a
   transparent background too. In the library `png_animation_t` writes animated PNGs, compressed on all cores
 - A sun in an `.hdr` panorama is found and becomes a directional light (`panorama_take_sun()`), so photos give shadows that lie
@@ -63,6 +63,11 @@ Each version's section is also the text of its GitHub release.
   example, it said how many of them there were, `2 fps`
 - WebP images, lossy, lossless and with alpha: as textures of OBJ and of glTF models (`EXT_texture_webp`) and with `image_load()`
   in the library. The pixels are exactly those of libwebp and take about as long: 20 to 70 ms for 2048 × 2048 on one core
+- WebP output: `-webp <path>` writes the frame as a WebP, with alpha too, and `-turntable` an animated one. `-quality <0-100>` says how
+  good it has to look (default 85), 100 is lossless. The encoder is written from scratch: at the same quality its lossy files are
+  on average 6 to 12 % smaller than libwebp's, the lossless ones about 2 % smaller than libwebp's and 30 % smaller than the PNGs.
+  A turntable of 480 × 300 with 75 frames under the sky has 0.5 MB instead of 5.3 MB. In the library `webp_encode()`, `webp_write()` and
+  `webp_animation_t` write them
 - PNG output: `-png <path>` writes the frame as a PNG, `png_write()` and `png_encode()` do it in the library. The
   encoder and its deflate are written from scratch; on rendered frames the files are about as small as with libpng and
   zlib's default level, and a 1080p frame takes about 100 ms

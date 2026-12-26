@@ -100,6 +100,7 @@ constexpr float PAGE_FADE = 0.15f; // see ground_t::fade
 
 constexpr double TURNTABLE_SECONDS = 6.0; // about how long an animated picture is when nobody says it
 constexpr uint32_t TURNTABLE_FPS = 25;
+constexpr float WEBP_QUALITY = 85.0f;
 
 /**
  * @brief -turntable: an animated picture for which the camera goes around the model, and an animation goes on meanwhile
@@ -124,8 +125,10 @@ struct application_t {
     bool use_gtk_ = false;
     bool write_ppm = false;
     char ppm_file_name[256];
-    const char *png_file_path = nullptr; // -png, points into argv
-    turntable_t turntable;               // that becomes an animated one
+    const char *png_file_path = nullptr;  // -png, points into argv
+    const char *webp_file_path = nullptr; // -webp, the same
+    float webp_quality = WEBP_QUALITY;    // -quality
+    turntable_t turntable;                // those become animated ones
     bool use_depth_buffer = false;
     size_t width = WIDTH;
     size_t height = HEIGHT;
@@ -151,7 +154,7 @@ struct application_t {
     float sun_height = 35.0f;               // -sun, in degrees
     background_t background = BACKGROUND_OFF; // -background sets this and the next two
     color_t page = BLACK;                     // what is behind the model without a background, in every shading mode
-    bool transparent = false;                 // nobody knows that yet, for -png: see rasterize_transparent()
+    bool transparent = false;                 // nobody knows that yet, for -png and -webp: see rasterize_transparent()
     // load_environment() makes these, they are empty for the studio, which is built in
     environment_t environment;     // without the sun
     hdr_image_t panorama;          // the picture of it
@@ -1086,14 +1089,20 @@ inline uint32_t turntable_frames(const application_t *state) {
 }
 
 /**
- * @brief draws all frames of an animated picture into the file of -png. after the last one the first can follow, so it can go on
- *        forever: for that the animation is a bit faster or slower, when it doesn't fit in a whole number of times
- * @param bytes how big the file is
+ * @brief how big the files of an animated picture are
+ */
+struct turntable_bytes_t {
+    uint64_t png = 0, webp = 0;
+};
+
+/**
+ * @brief draws all frames of an animated picture into the files of -png and -webp. after the last one the first can follow, so it can
+ *        go on forever: for that the animation is a bit faster or slower, when it doesn't fit in a whole number of times
  * @param progress called with the number of every frame, from 1
  * @note the camera and the animation are where they were afterwards
  */
 template <typename Progress>
-bool write_turntable(application_t *state, uint64_t *bytes, std::string *error, Progress &&progress) {
+bool write_turntable(application_t *state, turntable_bytes_t *bytes, std::string *error, Progress &&progress) {
     constexpr double TWO_PI = 6.283185307179586;
     const turntable_t &turntable = state->turntable;
     const uint32_t frames = turntable_frames(state);
@@ -1102,20 +1111,26 @@ bool write_turntable(application_t *state, uint64_t *bytes, std::string *error, 
     const double length = state->plays.empty() ? 0.0 : play_length(state);
     const double played = length > 0.0 ? length * std::max(1.0, std::round(turntable_seconds(state) / length)) : 0.0;
 
+    const image_alpha_t alpha = state->transparent ? IMAGE_WITH_ALPHA : IMAGE_WITHOUT_ALPHA;
+    const FB2 *fb = state->frame_buffer_;
     png_animation_t png;
-    bool ok = png.open(state->png_file_path, state->frame_buffer_->width, state->frame_buffer_->height, turntable.frames_per_second, error,
-                       state->transparent ? PNG_WITH_ALPHA : PNG_WITHOUT_ALPHA);
+    webp_animation_t webp;
+    std::vector<animated_image_t *> files;
+    if (state->png_file_path) files.push_back(&png);
+    if (state->webp_file_path) files.push_back(&webp);
+    bool ok = (!state->png_file_path || png.open(state->png_file_path, fb->width, fb->height, turntable.frames_per_second, error, alpha)) &&
+              (!state->webp_file_path || webp.open(state->webp_file_path, fb->width, fb->height, turntable.frames_per_second, state->webp_quality, error, alpha));
     for (uint32_t i = 0; i < frames && ok; ++i) {
         const double share = static_cast<double>(i) / frames;
         state->camera.yaw = start_yaw + static_cast<float>(TWO_PI * static_cast<double>(turntable.turns) * share);
         state->animation_time = start_time + played * share;
         if (state->transparent) rasterize_transparent(state);
         else rasterize_frame(state);
-        ok = png.add(state->frame_buffer_->buffer, error);
+        for (animated_image_t *file : files) ok = ok && file->add(fb->buffer, error);
         progress(i + 1);
     }
-    ok = ok && png.close(error);
-    *bytes = png.size();
+    for (animated_image_t *file : files) ok = ok && file->close(error);
+    *bytes = {png.size(), webp.size()};
     state->camera.yaw = start_yaw;
     state->animation_time = start_time;
     return ok;
