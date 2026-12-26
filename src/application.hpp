@@ -109,8 +109,8 @@ struct application_t {
     char ppm_file_name[256];
     const char *png_file_path = nullptr; // -png, points into argv
     bool use_depth_buffer = false;
-    uint64_t width = WIDTH;
-    uint64_t height = HEIGHT;
+    size_t width = WIDTH;
+    size_t height = HEIGHT;
 
     const char *model_path = nullptr; // -model (or -obj), points into argv
     mesh_t mesh{};
@@ -184,7 +184,7 @@ struct application_t {
     uint32_t stats_in_a_row = 0; // frames that came right after another one, and how long after it all together
     int64_t stats_in_a_row_us = 0;
     bool rendered_before = false; // the last time there was something to draw too
-    uint64_t realtime_frames = 0;
+    size_t realtime_frames = 0;
     double realtime_raster_ms = 0.0;
 
     int8_t exit_code{0};
@@ -956,7 +956,7 @@ inline void run_benchmark(application_t *state) {
     state->playing = true;
 
     log_bench(ANSI_BOLD "%u" ANSI_RESET " frames" ANSI_GRAY " (+%u warmup) · " ANSI_RESET
-              ANSI_BOLD "%lu × %lu" ANSI_RESET ANSI_GRAY " · " ANSI_RESET "%s" ANSI_GRAY " shading · culling " ANSI_RESET "%s"
+              ANSI_BOLD "%zu × %zu" ANSI_RESET ANSI_GRAY " · " ANSI_RESET "%s" ANSI_GRAY " shading · culling " ANSI_RESET "%s"
               ANSI_GRAY " · msaa " ANSI_RESET "%s" ANSI_GRAY " · lights " ANSI_RESET "%s" ANSI_GRAY " · shadows " ANSI_RESET "%s%s%s%s%s%s"
               ANSI_GRAY " · " ANSI_RESET ANSI_BOLD "%u" ANSI_RESET ANSI_GRAY " threads · " ANSI_RESET
               ANSI_BOLD "%zu" ANSI_RESET ANSI_GRAY " triangles per frame" ANSI_RESET,

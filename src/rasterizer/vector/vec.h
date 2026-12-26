@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <immintrin.h>
+#include "../always_inline.h"
 #include "../colors.h"
 #include <math.h>
 

@@ -7,6 +7,8 @@
 
 #include <immintrin.h>
 
+#include "../rasterizer/always_inline.h"
+
 namespace openrast {
 
 /**

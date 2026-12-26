@@ -14,6 +14,7 @@
 #include <memory>
 #include <new>
 #include <stdexcept>
+#include "../always_inline.h"
 
 namespace openrast {
 

@@ -14,8 +14,9 @@ simpler implementation that is easy to believe, or with the same picture made in
 somebody once looked at and found right are not used.
 
 GitHub Actions (`.github/workflows/ci.yml`) builds with GCC and Clang and runs the tests on every push, again under
-AddressSanitizer and UBSan without GTK, fuzzes the three targets for a minute each, builds the API reference, installs the
-library and builds the example against it, and checks that OpenRast draws the same images as Mesa's llvmpipe (see
+AddressSanitizer and UBSan without GTK, and once more with musl and libc++ in place of glibc and libstdc++, which give the
+random scenes of the tests other shapes too. It fuzzes the three targets for a minute each, builds the API reference, installs
+the library and builds the example against it, and checks that OpenRast draws the same images as Mesa's llvmpipe (see
 [bench/RESULTS.md](../bench/RESULTS.md)).
 
 ## Drawing

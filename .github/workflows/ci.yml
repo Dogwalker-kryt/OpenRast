@@ -105,6 +105,27 @@ jobs:
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: ./build-asan/openrast_tests
 
+  # another C library than everywhere else, the one of Alpine Linux, and another C++ library. zig brings both along
+  musl:
+    name: musl and libc++
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y cmake ninja-build python3-venv
+          python3 -m venv zig
+          zig/bin/pip install ziglang==0.14.1
+      # zig has a name of its own for x86-64-v3
+      - name: build
+        run: |
+          ZIG=$(ls "$PWD"/zig/lib/python3*/site-packages/ziglang/zig)
+          export CC="$ZIG cc -target x86_64-linux-musl" CXX="$ZIG c++ -target x86_64-linux-musl"
+          cmake -S . -B build-musl -G Ninja -DOPENRAST_BUILD_APP=OFF -DOPENRAST_BUILD_EXAMPLES=OFF -DOPENRAST_ARCH=x86_64_v3
+          cmake --build build-musl
+      - name: test
+        run: ./build-musl/openrast_tests
+
   llvmpipe:
     name: same images as Mesa llvmpipe
     runs-on: ubuntu-24.04

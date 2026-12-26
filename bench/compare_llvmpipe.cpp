@@ -41,8 +41,8 @@ constexpr double CHECK_MAX_COVERAGE_DIFF = 0.5; // % of pixels only one of them 
 
 struct options_t {
     const char *model = nullptr;
-    uint64_t width = 0;
-    uint64_t height = 0;
+    size_t width = 0;
+    size_t height = 0;
     uint32_t frames = 100;
     unsigned threads = 0;
     shade_mode_t shade = SHADE_SMOOTH;
@@ -51,10 +51,10 @@ struct options_t {
     const char *ppm_prefix = nullptr;
 };
 
-bool write_ppm(const std::string &path, const std::vector<uint32_t> &argb, const uint64_t width, const uint64_t height) {
+bool write_ppm(const std::string &path, const std::vector<uint32_t> &argb, const size_t width, const size_t height) {
     FILE *file = fopen(path.c_str(), "wb");
     if (!file) return false;
-    fprintf(file, "P6\n%lu %lu\n255\n", width, height);
+    fprintf(file, "P6\n%zu %zu\n255\n", width, height);
     std::vector<uint8_t> rgb(argb.size() * 3);
     for (size_t i = 0; i < argb.size(); ++i) {
         rgb[i * 3 + 0] = static_cast<uint8_t>(argb[i] >> 16);
@@ -475,7 +475,7 @@ int run_bench(application_t *state, const options_t &options, const bool use_llv
     std::sort(times.begin(), times.end());
 
     // readback_ms is not part of the frame times: OpenRast draws straight into memory the caller can read
-    printf("RESULT engine=%s threads=%u model=%s size=%lux%lu shade=%s zoom=%.2f triangles=%zu frames=%u "
+    printf("RESULT engine=%s threads=%u model=%s size=%zux%zu shade=%s zoom=%.2f triangles=%zu frames=%u "
            "avg_ms=%.3f median_ms=%.3f min_ms=%.3f max_ms=%.3f readback_ms=%.3f gl_renderer=\"%s\" gl_version=\"%s\"\n",
            use_llvmpipe ? "llvmpipe" : "openrast", threads, model_name(options.model), state->width, state->height,
            shade_name(state->settings.shade), options.zoom, state->mesh.triangle_count(), options.frames,
@@ -528,7 +528,7 @@ int run_check(application_t *state, const options_t &options) {
                       only_one_percent <= CHECK_MAX_COVERAGE_DIFF;
 
     // percentages of the drawn pixels
-    printf("CHECK %s model=%s size=%lux%lu shade=%s zoom=%.2f drawn=%.1f%%_of_the_image mean_diff=%.3f "
+    printf("CHECK %s model=%s size=%zux%zu shade=%s zoom=%.2f drawn=%.1f%%_of_the_image mean_diff=%.3f "
            "off_by_more_than_16=%.3f%% drawn_by_only_one=%.3f%% (limits %.1f, %.1f%%, %.1f%%) gl_renderer=\"%s\"\n",
            pass ? "pass" : "FAIL", model_name(options.model), state->width, state->height, shade_name(state->settings.shade),
            options.zoom, 100.0 * static_cast<double>(drawn_by_any) / static_cast<double>(pixels.size()), mean_diff, bad_percent,

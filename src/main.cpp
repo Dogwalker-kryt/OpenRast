@@ -456,7 +456,7 @@ int run(application_t *state, const int argc, char **argv) {
     const size_t pixels = static_cast<size_t>(state->width) * state->height;
     state->frame_buffer_ = openrast::create_FB2(state->width, state->height);
     openrast::clear_buf_FB2(state->frame_buffer_, BLACK);
-    log_info("framebuffer   " ANSI_BOLD "%lu × %lu" ANSI_RESET ANSI_GRAY "   %zu px · %.1f MiB" ANSI_RESET,
+    log_info("framebuffer   " ANSI_BOLD "%zu × %zu" ANSI_RESET ANSI_GRAY "   %zu px · %.1f MiB" ANSI_RESET,
              state->width, state->height, pixels, pixels * sizeof(uint32_t) / (1024.0 * 1024.0));
 
     if (state->has_model || state->use_depth_buffer) {

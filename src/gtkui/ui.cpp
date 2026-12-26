@@ -100,8 +100,8 @@ void on_resize(GtkDrawingArea *area, const int width, const int height, gpointer
         state->depth_buffer = openrast::create_DB(static_cast<uint32_t>(width), static_cast<uint32_t>(height));
     }
 
-    state->width = static_cast<uint64_t>(width);
-    state->height = static_cast<uint64_t>(height);
+    state->width = static_cast<size_t>(width);
+    state->height = static_cast<size_t>(height);
 
     // render right away, the area gets drawn before the next tick
     rasterize_frame(state);
@@ -612,7 +612,7 @@ void print_realtime_stats(const application_t *state) {
     if (state->realtime_frames == 0) return;
 
     const double avg_raster_ms = state->realtime_raster_ms / state->realtime_frames;
-    log_gtk(ANSI_BOLD "%lu" ANSI_RESET " frames rendered" ANSI_GRAY " · avg raster " ANSI_RESET ANSI_BOLD "%.3f ms" ANSI_RESET
+    log_gtk(ANSI_BOLD "%zu" ANSI_RESET " frames rendered" ANSI_GRAY " · avg raster " ANSI_RESET ANSI_BOLD "%.3f ms" ANSI_RESET
             ANSI_GRAY " (%.0f fps max) · " ANSI_RESET ANSI_BOLD "%zu" ANSI_RESET ANSI_GRAY " triangles" ANSI_RESET,
             state->realtime_frames, avg_raster_ms, 1000.0 / avg_raster_ms, frame_triangle_count(state));
 }

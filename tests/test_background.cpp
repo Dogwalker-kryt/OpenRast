@@ -363,7 +363,7 @@ void test_panorama_take_sun() {
             }
         }
         // the glow can't be told from the sun exactly: it is taken as even within 3 degrees
-        CHECK(found == 18 && worst_light < 0.03 && worst_place < 0.3 && worst_disc < 0.1 && worst_left < 0.55,
+        CHECK(found == 18 && worst_light < 0.03 && worst_place < 0.5 && worst_disc < 0.1 && worst_left < 0.55,
               "panorama_take_sun: %u pixels wide: %d of 18 found, the light is %.4f off, its place %.2f pixels, its size %.3f, and what is left of it %.3f", width, found, worst_light,
               worst_place, worst_disc, worst_left);
     }

@@ -6,6 +6,7 @@
  */
 
 #include <stdint.h>
+#include "../always_inline.h"
 
 __always_inline int8_t absolute_i8(int8_t x) {
     return (x < 0 ? -x : x);   

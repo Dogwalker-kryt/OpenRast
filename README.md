@@ -453,7 +453,7 @@ make test
 
 More than 18,000 checks compare OpenRast with formulas, with simpler second versions of its code in double precision, with rays and paths followed one by one, and with the same picture made in another way: that triangles sharing an edge never leave a gap or draw a pixel twice, that every thread count gives the same picture to the last bit, that white things in white surroundings can't be seen, that a room whose walls all glow is as bright as a formula says, that JPEG images decode to exactly the pixels of libjpeg-turbo, that broken files fail with the right reason. Three fuzzers feed random input to everything that reads files. [docs/testing.md](docs/testing.md) has all of it.
 
-GitHub Actions (`.github/workflows/ci.yml`) runs the tests with GCC and Clang on every push, again under AddressSanitizer and UBSan, and the fuzzers for a minute each. It also installs the library and builds the example against it, builds the API reference, checks that OpenRast draws the same images as Mesa's llvmpipe, and measures whether a change makes it faster or slower.
+GitHub Actions (`.github/workflows/ci.yml`) runs the tests with GCC and Clang on every push, again under AddressSanitizer and UBSan and with other C and C++ libraries (musl and libc++), and the fuzzers for a minute each. It also installs the library and builds the example against it, builds the API reference, checks that OpenRast draws the same images as Mesa's llvmpipe, and measures whether a change makes it faster or slower.
 
 ## Project layout
 

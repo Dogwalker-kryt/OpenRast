@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "../rasterizer/always_inline.h"
 #include "../rasterizer/colors.h"
 
 namespace openrast {

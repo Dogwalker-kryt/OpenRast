@@ -10,6 +10,7 @@
 
 #include <immintrin.h>
 #include <cstdint>
+#include "../always_inline.h"
 
 namespace openrast::simd {
 

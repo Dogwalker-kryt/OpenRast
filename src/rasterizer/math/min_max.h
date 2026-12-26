@@ -6,6 +6,7 @@
  */
 
 #include <stdint.h>
+#include "../always_inline.h"
 
 __always_inline int32_t min_i32_inline(const int32_t a, const int32_t b) {
     return (a > b) ? b : a;

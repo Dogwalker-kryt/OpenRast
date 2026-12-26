@@ -123,8 +123,8 @@ struct program_t {
         return now.ready && now.points == soft.points && now.bounced == soft.bounced && now.ground_light == soft.ground_light && now.ground_bounced == soft.ground_bounced;
     }
 
-    uint64_t brightness() const {
-        uint64_t sum = 0;
+    size_t brightness() const {
+        size_t sum = 0;
         for (size_t i = 0; i < state.width * state.height; ++i) sum += state.frame_buffer_->buffer[i] >> 8 & 0xFF;
         return sum;
     }
@@ -147,12 +147,12 @@ void test_moving() {
             program.frame(0.0);
             CHECK(state.soft_shadows.points[0] == 0.125f, "a model that moves: the same soft shadows once more in frame %d", i);
         }
-        const uint64_t with = program.brightness();
+        const size_t with = program.brightness();
         // they make the picture darker, and without them there are none
         state.soft = false;
         program.frame(0.0);
-        const uint64_t without = program.brightness();
-        CHECK(with < without, "a model that moves: %lu of brightness with soft shadows, %lu without", with, without);
+        const size_t without = program.brightness();
+        CHECK(with < without, "a model that moves: %zu of brightness with soft shadows, %zu without", with, without);
         program.frame(0.07);
         CHECK(!state.soft_shadows.ready, "a model that moves: there are old soft shadows");
         state.soft = true;
