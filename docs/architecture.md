@@ -1151,6 +1151,10 @@ nothing where they don't. Meshes put together without `mesh_build()` have no sam
 
 - **`-png`**: `png_write()` encodes the framebuffer as an 8 bit RGB PNG, see [Image encoder](#image-encoder) below, or as RGBA after
   `-background transparent`.
+- **`-turntable`**: `write_turntable()` draws the frames of an animated PNG for `png_animation_t`. The camera goes around the model, not
+  the model around itself: so the light, the shadow map and the soft shadows stay the same, and one frame takes a few milliseconds.
+  The frame after the last one would be the first again. For that the animation plays a whole number of times, a bit faster or slower
+  when it doesn't fit otherwise.
 - **`-ppm`**: `write_ppm_FB2()` writes a binary P6 file.
 - **`-gtk`**: `realtime_tick()` runs once per monitor refresh. It turns the camera while the model spins, renders
   when something changed and updates the statistics in the title twice a second. `draw()` wraps the framebuffer in a
@@ -1197,6 +1201,11 @@ small numbers compress best. The filter loop has no branches, so the compiler ve
   from its symbol counts. Image data changes from part to part, and a block's codes can follow it.
 - **Codes**: each block gets whichever is smallest of its own Huffman code (lengths limited to 15 bits the way
   miniz does it), the fixed code and storing the bytes.
+
+`png_animation_t` writes animated PNGs. Its frames are pictures of their own, but of one that isn't the first only the smallest
+rectangle with all pixels that changed gets into the file. It waits until there is a frame for every core and compresses them side
+by side, which takes most of the time of a turntable. `acTL`, the chunk with the number of frames, has to be at the beginning, so
+that is written once more at the end.
 
 On rendered frames the files come out about the same size as with libpng and zlib's default level, and
 encoding takes about as long. The tests check the output with the decoder of this project, and when it was written it

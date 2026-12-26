@@ -28,6 +28,9 @@ Each version's section is also the text of its GitHub release.
   the model on a page of that color, in the window too, and of its floor only the shadows can be seen there. In the library
   `picture_with_alpha()` makes such a picture out of the ones in front of black and white, `png_write()` writes it with
   `PNG_WITH_ALPHA`, and `renderer_t::render_plain_background()` draws the shadows on a page
+- Turntables: `-turntable [seconds]` makes the `-png` an animated one that goes on and on. The camera goes once around the model
+  meanwhile (`-turns`, `-fps`) and an animation plays a whole number of times, so there is no jump at the end. It works with a
+  transparent background too. In the library `png_animation_t` writes animated PNGs, compressed on all cores
 - A sun in an `.hdr` panorama is found and becomes a directional light (`panorama_take_sun()`), so photos give shadows that lie
   like the real ones in the picture and have edges as soft as those
 - The edges of shadows get softer the farther away what casts them is, as in the light of the real sun: sharp at the foot of a

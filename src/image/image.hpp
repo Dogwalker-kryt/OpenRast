@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -98,5 +99,58 @@ bool png_encode(const uint32_t *pixels, uint32_t width, uint32_t height, std::ve
  * @brief png_encode() into a file, for example png_write("frame.png", fb->buffer, fb->width, fb->height, &error)
  */
 bool png_write(const char *path, const uint32_t *pixels, uint32_t width, uint32_t height, std::string *error, png_alpha_t alpha = PNG_WITHOUT_ALPHA);
+
+/**
+ * @brief writes an animated png, frame by frame. every browser plays it on and on, programs that only know single pictures show the
+ *        first frame
+ */
+class png_animation_t {
+public:
+    png_animation_t() = default;
+    ~png_animation_t(); // without close() before that the file isn't complete
+    png_animation_t(const png_animation_t &) = delete;
+    png_animation_t &operator=(const png_animation_t &) = delete;
+
+    /**
+     * @brief begins a new file
+     * @param width, height of all frames, from 1 to IMAGE_MAX_SIDE
+     * @param frames_per_second from 1 to 65535
+     */
+    bool open(const char *path, uint32_t width, uint32_t height, uint32_t frames_per_second, std::string *error, png_alpha_t alpha = PNG_WITHOUT_ALPHA);
+
+    /**
+     * @brief the next frame, pixels like for png_encode(). they are copied, and compressed on all threads when there is one frame for
+     *        each of them
+     * @return false when a frame couldn't be written, this one or one before
+     */
+    bool add(const uint32_t *pixels, std::string *error);
+
+    /**
+     * @brief writes the frames that are left and the end of the file
+     */
+    bool close(std::string *error);
+
+    /**
+     * @return bytes in the file so far
+     */
+    uint64_t size() const { return size_; }
+
+private:
+    bool write_waiting(std::string *error); // all that aren't in the file yet, there can be none
+    bool write(const std::vector<uint8_t> &bytes, std::string *error);
+
+    std::string path_;
+    std::FILE *file_ = nullptr;
+    uint64_t size_ = 0;
+    uint32_t width_ = 0;
+    uint32_t height_ = 0;
+    uint32_t frames_per_second_ = 0;
+    png_alpha_t alpha_ = PNG_WITHOUT_ALPHA;
+    unsigned threads_ = 1;
+    uint32_t frames_ = 0;   // in the file
+    uint32_t sequence_ = 0; // the number of the next chunk that belongs to the animation
+    std::vector<std::vector<uint32_t>> waiting_; // frames that aren't written yet. the first one is, when there is one: the others may
+                                                 // only have what changed since then
+};
 
 } // namespace openrast

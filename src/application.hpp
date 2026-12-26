@@ -10,6 +10,7 @@
 #include "obj_parser/obj_parser.h"
 #include "gltf/gltf.hpp"
 #include "image/alpha.hpp"
+#include "image/image.hpp"
 #include "render/animation.hpp"
 #include "render/camera.hpp"
 #include "render/environment.hpp"
@@ -95,6 +96,19 @@ struct soft_scene_t {
     }
 };
 
+constexpr double TURNTABLE_SECONDS = 6.0; // about how long an animated picture is when nobody says it
+constexpr uint32_t TURNTABLE_FPS = 25;
+
+/**
+ * @brief -turntable: an animated picture for which the camera goes around the model, and an animation goes on meanwhile
+ */
+struct turntable_t {
+    bool wanted = false;
+    double seconds = 0.0;                       // 0 = see turntable_seconds()
+    uint32_t frames_per_second = TURNTABLE_FPS; // -fps
+    float turns = 1.0f;                         // -turns: 0 = the camera stands still, less = the other way around
+};
+
 struct application_t {
     openrast::FB2 *frame_buffer_ = nullptr;
     openrast::DB *depth_buffer = nullptr;
@@ -109,6 +123,7 @@ struct application_t {
     bool write_ppm = false;
     char ppm_file_name[256];
     const char *png_file_path = nullptr; // -png, points into argv
+    turntable_t turntable;               // that becomes an animated one
     bool use_depth_buffer = false;
     size_t width = WIDTH;
     size_t height = HEIGHT;
@@ -159,6 +174,7 @@ struct application_t {
     soft_shadows_t soft_shadows, next_soft_shadows; // the frames use the first until the next are done
     soft_scene_t soft_scene, next_soft_scene;       // and what they are for
     uint32_t soft_slow_frames = 0;                  // in a row, in which those for a model that moves took too long for the window
+    bool soft_said = false;                         // how long they take. in an animated picture every frame can need others
     unsigned threads = 0; // 0 = one per cpu core
     std::unique_ptr<renderer_t> renderer;
 
@@ -912,8 +928,11 @@ inline void update_soft_shadows(application_t *state, render_settings_t *setting
             aim_next(); // the light can have changed since they were begun
         }
         if (!in_window) {
-            log_info("soft shadows  " ANSI_BOLD "%u" ANSI_RESET ANSI_GRAY " directions · " ANSI_RESET ANSI_BOLD "%u" ANSI_RESET ANSI_GRAY " bounces of light · computed in %.0f ms" ANSI_RESET,
-                     scene.directions, scene.bounces, ms);
+            if (!state->soft_said) {
+                log_info("soft shadows  " ANSI_BOLD "%u" ANSI_RESET ANSI_GRAY " directions · " ANSI_RESET ANSI_BOLD "%u" ANSI_RESET ANSI_GRAY " bounces of light · computed in %.0f ms" ANSI_RESET,
+                         scene.directions, scene.bounces, ms);
+            }
+            state->soft_said = true;
         } else {
             // as much as fits into every frame without anyone noticing, but something for every thread
             const uint32_t threads = state->renderer->threads();
@@ -1045,6 +1064,58 @@ inline double rasterize_frame_timed(application_t *state) {
 
 inline size_t frame_triangle_count(const application_t *state) {
     return state->has_model ? state->mesh.triangle_count() : 4;
+}
+
+/**
+ * @brief how long an animated picture takes: as -turntable says, or as often as the animation fits into TURNTABLE_SECONDS, at least once.
+ *        when the camera stands still once is enough, the rest would look the same
+ */
+inline double turntable_seconds(const application_t *state) {
+    if (state->turntable.seconds > 0.0) return state->turntable.seconds;
+    const double length = state->plays.empty() ? 0.0 : play_length(state);
+    if (!(length > 0.0)) return TURNTABLE_SECONDS;
+    return state->turntable.turns == 0.0f ? length : length * std::max(1.0, std::round(TURNTABLE_SECONDS / length));
+}
+
+inline uint32_t turntable_frames(const application_t *state) {
+    if (state->turntable.turns == 0.0f && state->plays.empty()) return 1; // nothing moves
+    return static_cast<uint32_t>(std::max(1L, std::lround(turntable_seconds(state) * state->turntable.frames_per_second)));
+}
+
+/**
+ * @brief draws all frames of an animated picture into the file of -png. after the last one the first can follow, so it can go on
+ *        forever: for that the animation is a bit faster or slower, when it doesn't fit in a whole number of times
+ * @param bytes how big the file is
+ * @param progress called with the number of every frame, from 1
+ * @note the camera and the animation are where they were afterwards
+ */
+template <typename Progress>
+bool write_turntable(application_t *state, uint64_t *bytes, std::string *error, Progress &&progress) {
+    constexpr double TWO_PI = 6.283185307179586;
+    const turntable_t &turntable = state->turntable;
+    const uint32_t frames = turntable_frames(state);
+    const float start_yaw = state->camera.yaw;
+    const double start_time = state->animation_time;
+    const double length = state->plays.empty() ? 0.0 : play_length(state);
+    const double played = length > 0.0 ? length * std::max(1.0, std::round(turntable_seconds(state) / length)) : 0.0;
+
+    png_animation_t png;
+    bool ok = png.open(state->png_file_path, state->frame_buffer_->width, state->frame_buffer_->height, turntable.frames_per_second, error,
+                       state->transparent ? PNG_WITH_ALPHA : PNG_WITHOUT_ALPHA);
+    for (uint32_t i = 0; i < frames && ok; ++i) {
+        const double share = static_cast<double>(i) / frames;
+        state->camera.yaw = start_yaw + static_cast<float>(TWO_PI * static_cast<double>(turntable.turns) * share);
+        state->animation_time = start_time + played * share;
+        if (state->transparent) rasterize_transparent(state);
+        else rasterize_frame(state);
+        ok = png.add(state->frame_buffer_->buffer, error);
+        progress(i + 1);
+    }
+    ok = ok && png.close(error);
+    *bytes = png.size();
+    state->camera.yaw = start_yaw;
+    state->animation_time = start_time;
+    return ok;
 }
 
 /**

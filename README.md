@@ -137,13 +137,14 @@ All of these are OpenRast's own pixels, at up to twice the size they are shown a
 - **Animations** from glTF files: nodes that turn, move and scale, skins whose vertices follow up to 8 bones each, and morph targets, with keys that jump, go straight or follow a curve. Several clips play at once when they move different things. All threads put the model into its next pose, 0.1 ms for a robot with 34,000 vertices, and normals, tangents, culling and shadows go along. The viewer plays them, and `-time` picks a moment for a picture. In a program a pose is a few numbers per bone, which it can mix or change itself.
 - **Wavefront OBJ** (`v`, `vt`, `vn`, `f` with `v`, `v/vt`, `v//vn`, `v/vt/vn` and negative indices, `mtllib`, `usemtl`), including vertex colors (`v x y z r g b`), and MTL materials with `Kd`, `d` or `Tr`, `map_Kd` and its options `-s`, `-o` and `-clamp`. Paths written on Windows (backslashes, different upper/lower case) are still found.
 - **Images**: PNG (every color type and bit depth, interlaced, own inflate), JPEG (baseline and progressive, any whole-number chroma subsampling, CMYK; pixels identical to libjpeg-turbo; AVX2 inverse DCT and color conversion), TGA (raw and RLE; true color, gray and color mapped), PNM (P2, P3, P5, P6) and Radiance `.hdr` for environments. The images of a model are loaded on all cores.
-- **Output** as PNG, with or without alpha, or PPM: the PNG encoder has its own deflate, and its files are about as small as zlib's default level makes them.
+- **Output** as PNG, with or without alpha, animated, or PPM: the PNG encoder has its own deflate, and its files are about as small as zlib's default level makes them.
 - Mesh preparation: fan triangulation of polygons, smooth normals with a 60° crease angle when the file has none, consistent winding (inconsistently wound faces get flipped to match their neighbours), vertex deduplication
 
 ### Program and library
 
 - Interactive GTK4 viewer: orbit, pan, zoom, switch shading, lights, sky, culling, texture filtering and MSAA live, drop another model or a panorama onto it
 - Headless rendering into a file, and a benchmark mode
+- **Turntables** (`-turntable`): an animated picture for which the camera goes once around the model while its animation plays, and that goes on and on without a jump
 - **Usable as a library** (`openrast::core`): one header, `add_subdirectory()`/`FetchContent`, `find_package(openrast)` or pkg-config; see [Use as a library](#use-as-a-library)
 
 ## Current limitations
@@ -322,6 +323,7 @@ With `-png` it writes a picture instead, without a window:
 ```sh
 build/openrast model.obj -w 1920 -h 1080 -shade flat -png model.png
 build/openrast model.obj -shadows -floor -msaa 4 -background transparent -png model.png  # for any page
+build/openrast model.glb -shadows -floor -msaa 4 -w 480 -h 300 -turntable -png model.png  # animated, the camera goes around it
 ```
 
 Benchmark without a window. This renders N frames during one full camera turn and prints average, median, min, max and p99 frame times plus triangles per second:
@@ -340,6 +342,9 @@ build/openrast model.obj -w 1920 -h 1080 -threads 1 -bench 100
 | `-gtk` | — | Open the window, whatever else there is to do. |
 | `-png <path>` | — | Write the rendered framebuffer to a PNG file (after the window closes, with `-gtk`). |
 | `-ppm <path>` | — | The same as a binary PPM (P6) file. |
+| `-turntable [seconds]` | — | The `-png` is an animated one that goes on and on: the camera goes around the model, and an animation plays. Without a number it takes about 6 seconds, as long as a whole number of rounds of the animation. Another length makes that a bit faster or slower, so that the end fits the beginning. |
+| `-fps <n>` | — | Frames per second of a turntable, up to 60 (default 25). |
+| `-turns <n>` | — | How often the camera of a turntable goes around the model, below 0 the other way (default 1). With 0 it stands still, and only an animation plays. |
 | `-width <pixels>` | `-w <pixels>` | Framebuffer width (default 1000). |
 | `-height <pixels>` | `-h <pixels>` | Framebuffer height (default 500). |
 | `-shade <mode>` | — | `flat`, `smooth`, `normals` or `pbr` (default `smooth`, or `pbr` with one of the next ten options). |

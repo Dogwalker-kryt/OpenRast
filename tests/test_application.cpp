@@ -1,10 +1,11 @@
 /**
  * Tests for what the program keeps track of between its frames: which soft shadows a model has while it moves, when it stops, when
- * the light changes, and when they take too long. For the files that get opened while it runs. And for what is behind the model:
- * colors, and pictures with alpha that look on every page like the ones drawn for it.
+ * the light changes, and when they take too long. For the files that get opened while it runs. For what is behind the model:
+ * colors, and pictures with alpha that look on every page like the ones drawn for it. And for animated pictures.
  */
 
 #include "../src/application.hpp"
+#include "animated_png.hpp"
 #include "test_common.hpp"
 #include <algorithm>
 #include <chrono>
@@ -709,6 +710,97 @@ void test_transparent() {
     free_state(&state);
 }
 
+/**
+ * @brief how long animated pictures are, and that their frames are the ones the program draws for these moments
+ */
+void test_turntable() {
+    const struct {
+        double said, clip; // seconds of -turntable, and of the animation. 0 = none
+        float turns;
+        uint32_t per_second;
+        double seconds;
+        uint32_t frames;
+    } lengths[] = {{0.0, 0.0, 1.0f, 25, 6.0, 150},  {2.0, 0.0, 1.0f, 25, 2.0, 50},  {0.0, 0.0, -0.5f, 10, 6.0, 60}, {0.1, 0.0, 1.0f, 1, 0.1, 1},
+                   {0.0, 0.0, 0.0f, 25, 6.0, 1}, // nothing moves
+                   // an animation plays a whole number of times, and only once when nothing else moves
+                   {0.0, 1.0, 1.0f, 25, 6.0, 150},  {0.0, 3.5, 1.0f, 20, 7.0, 140}, {0.0, 5.0, 1.0f, 10, 5.0, 50}, {0.0, 20.0, 1.0f, 10, 20.0, 200},
+                   {0.0, 1.25, 0.0f, 20, 1.25, 25}, {3.0, 1.25, 0.0f, 10, 3.0, 30}, {0.0, 0.01, 0.0f, 25, 0.01, 1}};
+    for (const auto &length : lengths) {
+        program_t program(false);
+        application_t &state = program.state;
+        if (length.clip > 0.0) state.animation.clips[0].duration = static_cast<float>(length.clip);
+        else state.plays.clear();
+        state.turntable.seconds = length.said;
+        state.turntable.turns = length.turns;
+        state.turntable.frames_per_second = length.per_second;
+        CHECK(std::fabs(turntable_seconds(&state) - length.seconds) < 1e-6 && turntable_frames(&state) == length.frames,
+              "turntable: %g s with an animation of %g s and %g turns: %g s, %u frames", length.said, length.clip, static_cast<double>(length.turns), turntable_seconds(&state), turntable_frames(&state));
+    }
+
+    char directory[] = "/tmp/openrast_turntable_XXXXXX";
+    CHECK(mkdtemp(directory) != nullptr, "turntable: no temporary directory");
+    const std::string path = std::string(directory) + "/turntable.png", nowhere = std::string(directory) + "/gone/turntable.png";
+    const struct {
+        const char *name;
+        bool transparent;
+        bool animated;
+        float turns;
+        double seconds;
+        uint32_t per_second, frames;
+        double played; // of the animation, which takes a second
+    } kinds[] = {{"around it", false, false, 1.0f, 0.5, 10, 5, 0.0},
+                 {"twice the other way", false, false, -2.0f, 0.7, 10, 7, 0.0},
+                 {"transparent", true, false, 1.0f, 0.5, 10, 5, 0.0},
+                 {"with an animation", false, true, 1.0f, 0.6, 5, 3, 1.0}, // that plays faster
+                 {"only the animation", false, true, 0.0f, 1.7, 3, 5, 2.0}};
+    for (const auto &kind : kinds) {
+        program_t program(false);
+        application_t &state = program.state;
+        if (!kind.animated) state.plays.clear();
+        state.settings.msaa = 4;
+        state.soft_directions = SOFT_SHADOWS_MIN_DIRECTIONS;
+        state.transparent = kind.transparent;
+        state.png_file_path = path.c_str();
+        state.turntable.seconds = kind.seconds;
+        state.turntable.turns = kind.turns;
+        state.turntable.frames_per_second = kind.per_second;
+        state.camera.yaw = 0.3f;
+        state.animation_time = 0.2;
+        uint64_t bytes = 0;
+        uint32_t calls = 0;
+        bool in_order = true;
+        std::string error;
+        const bool written = write_turntable(&state, &bytes, &error, [&](const uint32_t done) { in_order &= done == ++calls; });
+        CHECK(written && in_order && calls == kind.frames, "turntable, %s: %u frames: %s", kind.name, calls, error.c_str());
+        CHECK(state.camera.yaw == 0.3f && state.animation_time == 0.2, "turntable, %s: the camera or the animation is somewhere else afterwards", kind.name);
+        const std::vector<uint8_t> file = bytes_of(path);
+        animated_png_t png;
+        CHECK(animated_png_read(file, &png, &error) && bytes == file.size() && png.width == state.width && png.height == state.height && png.frames_per_second == kind.per_second && png.plays == 0 &&
+                  png.frames.size() == kind.frames,
+              "turntable, %s: %zu frames in %zu bytes: %s", kind.name, png.frames.size(), file.size(), error.c_str());
+
+        size_t wrong = 0, moved = 0;
+        for (size_t i = 0; i < png.frames.size(); ++i) {
+            const double share = static_cast<double>(i) / kind.frames;
+            state.camera.yaw = 0.3f + static_cast<float>(6.283185307179586 * static_cast<double>(kind.turns) * share);
+            state.animation_time = 0.2 + kind.played * share;
+            if (kind.transparent) rasterize_transparent(&state);
+            else rasterize_frame(&state);
+            const uint32_t *pixels = state.frame_buffer_->buffer;
+            for (size_t p = 0; p < state.width * state.height; ++p) wrong += png.frames[i].pixels[p] != (kind.transparent ? pixels[p] : pixels[p] | 0xFF000000u);
+            moved += i > 0 && png.frames[i].pixels != png.frames[i - 1].pixels;
+        }
+        CHECK(wrong == 0 && moved + 1 == kind.frames, "turntable, %s: %zu pixels are different, only %zu frames show something new", kind.name, wrong, moved);
+
+        state.camera.yaw = 0.3f;
+        state.png_file_path = nowhere.c_str();
+        CHECK(!write_turntable(&state, &bytes, &error, [](uint32_t) {}) && error.find("could not create") != std::string::npos && state.camera.yaw == 0.3f, "turntable, %s: nowhere to write: %s",
+              kind.name, error.c_str());
+    }
+    unlink(path.c_str());
+    rmdir(directory);
+}
+
 } // namespace
 
 void run_application_tests() {
@@ -723,4 +815,5 @@ void run_application_tests() {
     test_open_in_demo();
     test_background_names();
     test_transparent();
+    test_turntable();
 }

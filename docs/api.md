@@ -377,6 +377,25 @@ openrast::picture_with_alpha(pictures, size_t{width} * height, fb->buffer);
 if (!openrast::png_write("model.png", fb->buffer, width, height, &error, openrast::PNG_WITH_ALPHA)) return false;
 ```
 
+### Animated ones
+
+`png_animation_t` writes a picture that moves, frame by frame. Browsers play it on and on, programs that only know single pictures
+show the first frame. This one goes once around the model:
+
+```cpp
+openrast::png_animation_t png;
+if (!png.open("model.png", width, height, 25, &error)) return false; // 25 frames per second
+for (int i = 0; i < 100; ++i) {
+    camera.yaw = 6.2831853f * static_cast<float>(i) / 100.0f; // the first frame fits behind the last one
+    renderer.render_mesh(fb, db, &mesh, &model_matrix, &camera, &settings, &white);
+    if (!png.add(fb->buffer, &error)) return false;
+}
+return png.close(&error);
+```
+
+`add()` copies the pixels and compresses a few frames at once on all cores. Only the part of a frame that isn't the same as in the
+one before gets into the file.
+
 ## Normal maps
 
 Bump and normal maps come with the materials: `materials_load()` reads `norm`, `map_Bump` and `bump` and turns them

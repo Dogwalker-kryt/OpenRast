@@ -1,13 +1,16 @@
 /**
  * Image decoder tests: the fixtures in tests/data/images come from scripts/gen_image_fixtures.py,
- * which also wrote the pixels every one of them has to decode to. And tests for the png encoder and for pictures with alpha.
+ * which also wrote the pixels every one of them has to decode to. And tests for the png encoder, for animated pngs and for
+ * pictures with alpha.
  */
 
+#include "animated_png.hpp"
 #include "test_common.hpp"
 #include "../src/image/alpha.hpp"
 #include "../src/image/deflate.hpp"
 #include "../src/image/image.hpp"
 #include "../src/image/inflate.hpp"
+#include "../src/render/thread_pool.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -510,6 +513,130 @@ static void test_png_encode() {
           "png write: a missing directory has to fail with a reason, got \"%s\"", error.c_str());
 }
 
+/**
+ * @brief the frames of an animated png are the ones that went into it, no matter how many and on how many threads, and only what
+ *        changed is in the file
+ */
+static void test_png_animation() {
+    constexpr uint32_t WIDE = 53, HIGH = 37;
+    char directory[] = "/tmp/openrast_animation_XXXXXX";
+    CHECK(mkdtemp(directory) != nullptr, "png animation: no temporary directory");
+    const std::string path = std::string(directory) + "/frames.png";
+    std::mt19937 rng(7);
+
+    // every frame changes a part of the one before: anything, one pixel in a corner, nothing, only A, everything
+    struct part_t {
+        uint32_t x, y, width, height;
+    };
+    std::vector<part_t> changed = {{0, 0, WIDE, HIGH}};
+    std::vector<std::vector<uint32_t>> frames(1, std::vector<uint32_t>(size_t{WIDE} * HIGH));
+    for (uint32_t &p : frames[0]) p = static_cast<uint32_t>(rng());
+    const auto change = [&](const part_t part, const uint32_t bits) {
+        frames.push_back(frames.back());
+        for (uint32_t y = part.y; y < part.y + part.height; ++y) {
+            for (uint32_t x = part.x; x < part.x + part.width; ++x) frames.back()[size_t{y} * WIDE + x] ^= bits;
+        }
+        changed.push_back(part);
+    };
+    change({5, 9, 20, 11}, 0x00010000u);
+    change({0, 0, 1, 1}, 0x00000001u);
+    change({WIDE - 1, 0, 1, 1}, 0x00000100u);
+    change({0, HIGH - 1, 1, 1}, 0x00000080u);
+    change({WIDE - 1, HIGH - 1, 1, 1}, 0x00800000u);
+    const size_t same = frames.size();
+    frames.push_back(frames.back());
+    changed.push_back({0, 0, 1, 1}); // a frame can't be empty
+    const size_t only_alpha = frames.size();
+    change({30, 2, 3, 30}, 0x80000000u);
+    change({0, 0, WIDE, HIGH}, 0x00FFFFFFu);
+    // two pixels far apart are in the same part
+    change({3, 30, 1, 1}, 0x00000001u);
+    frames.back()[size_t{4} * WIDE + 50] ^= 1;
+    changed.back() = {3, 4, 48, 27};
+    change({3, 4, 1, 1}, 0x00000001u);
+    frames.back()[size_t{30} * WIDE + 50] ^= 1;
+    changed.back() = {3, 4, 48, 27};
+
+    for (const png_alpha_t alpha : {PNG_WITHOUT_ALPHA, PNG_WITH_ALPHA}) {
+        const char *kind = alpha == PNG_WITH_ALPHA ? "rgba" : "rgb";
+        const uint32_t opaque = alpha == PNG_WITH_ALPHA ? 0u : 0xFF000000u;
+        // it writes some frames together, so any number of them can be left at the end
+        for (size_t count = 1; count <= frames.size(); ++count) {
+            std::string error;
+            png_animation_t png;
+            bool ok = png.open(path.c_str(), WIDE, HIGH, 24, &error, alpha);
+            for (size_t i = 0; i < count && ok; ++i) {
+                std::vector<uint32_t> pixels = frames[i];
+                ok = png.add(pixels.data(), &error);
+                std::fill(pixels.begin(), pixels.end(), 0x12345678u); // it doesn't need them anymore
+            }
+            ok = ok && png.close(&error);
+            const std::vector<uint8_t> bytes = bytes_of(path);
+            animated_png_t got;
+            CHECK(ok && png.size() == bytes.size() && animated_png_read(bytes, &got, &error), "png animation: %zu %s frames, %zu bytes: %s", count, kind, bytes.size(), error.c_str());
+            CHECK(got.width == WIDE && got.height == HIGH && got.plays == 0 && got.frames_per_second == 24 && got.frames.size() == count,
+                  "png animation: %u x %u, %zu frames, %u per second, played %u times", got.width, got.height, got.frames.size(), got.frames_per_second, got.plays);
+            for (size_t i = 0; i < got.frames.size(); ++i) {
+                const shown_frame_t &frame = got.frames[i];
+                size_t wrong = 0;
+                for (size_t p = 0; p < frame.pixels.size(); ++p) wrong += frame.pixels[p] != (frames[i][p] | opaque);
+                CHECK(wrong == 0, "png animation: %zu pixels of %s frame %zu of %zu are different", wrong, kind, i, count);
+                const part_t part = i == same || (i == only_alpha && alpha == PNG_WITHOUT_ALPHA) ? part_t{0, 0, 1, 1} : changed[i];
+                CHECK(frame.x == part.x && frame.y == part.y && frame.width == part.width && frame.height == part.height,
+                      "png animation: %s frame %zu has %u x %u pixels at %u %u in the file", kind, i, frame.width, frame.height, frame.x, frame.y);
+            }
+            // programs that don't know about animations show the first one
+            image_t first;
+            CHECK(png_decode(bytes.data(), bytes.size(), &first, &error) && !got.frames.empty() && first.pixels == got.frames[0].pixels, "png animation: the first frame isn't the picture: %s",
+                  error.c_str());
+        }
+    }
+
+    // the data of big frames is in several chunks, and the same object can write another file. one that is there gets replaced
+    std::string error;
+    std::vector<uint32_t> big[2];
+    png_animation_t png;
+    CHECK(png.open(path.c_str(), 1100, 400, 60, &error), "png animation: %s", error.c_str());
+    for (std::vector<uint32_t> &pixels : big) {
+        for (int i = 0; i < 1100 * 400; ++i) pixels.push_back(static_cast<uint32_t>(rng()) | 0xFF000000u);
+        CHECK(png.add(pixels.data(), &error), "png animation: %s", error.c_str());
+    }
+    CHECK(png.close(&error), "png animation: %s", error.c_str());
+    animated_png_t got;
+    CHECK(animated_png_read(bytes_of(path), &got, &error) && got.frames.size() == 2 && got.frames[0].pixels == big[0] && got.frames[1].pixels == big[1] && got.frames[0].chunks == 2 &&
+              got.frames[1].chunks == 2,
+          "png animation: big frames, %zu of them, with %u chunks: %s", got.frames.size(), got.frames.empty() ? 0 : got.frames[0].chunks, error.c_str());
+    CHECK(png.open(path.c_str(), 2, 1, 65535, &error) && png.add(big[0].data(), &error) && png.close(&error) && animated_png_read(bytes_of(path), &got, &error) && got.frames.size() == 1 &&
+              got.frames_per_second == 65535 && png.size() == bytes_of(path).size(),
+          "png animation: a second file: %s", error.c_str());
+
+    // what can't work says why
+    const auto fails = [&error](const bool ok, const char *reason) { return !ok && error.find(reason) != std::string::npos; };
+    const uint32_t *pixels = big[0].data();
+    CHECK(fails(png.add(pixels, &error), "is open") && fails(png.close(&error), "is open"), "png animation: a closed one: %s", error.c_str());
+    CHECK(fails(png.open(nullptr, 2, 2, 25, &error), "file name"), "png animation: no file: %s", error.c_str());
+    CHECK(fails(png.open(path.c_str(), 0, 2, 25, &error), "width") && fails(png.open(path.c_str(), 2, IMAGE_MAX_SIDE + 1, 25, &error), "width"), "png animation: a wrong size: %s", error.c_str());
+    CHECK(fails(png.open(path.c_str(), 2, 2, 0, &error), "per second") && fails(png.open(path.c_str(), 2, 2, 65536, &error), "per second"), "png animation: a wrong speed: %s", error.c_str());
+    CHECK(fails(png.open((std::string(directory) + "/gone/frames.png").c_str(), 2, 2, 25, &error), "could not create"), "png animation: a missing directory: %s", error.c_str());
+    CHECK(png.open(path.c_str(), 2, 2, 25, &error) && fails(png.open(path.c_str(), 2, 2, 25, &error), "isn't closed"), "png animation: two at once: %s", error.c_str());
+    CHECK(fails(png.close(&error), "needs a frame") && fails(png.add(nullptr, &error), "no pixels"), "png animation: no frames: %s", error.c_str());
+    CHECK(png.add(pixels, &error) && png.close(&error), "png animation: a frame after that: %s", error.c_str());
+    // a disk that is full is noticed as soon as something has to be written, and then nothing goes on. the next file is a new one
+    if (png.open("/dev/full", 200, 200, 25, &error)) {
+        bool ok = true;
+        for (unsigned i = 0; i < 2 * thread_pool_t::physical_cores() && ok; ++i) ok = png.add(big[i % 2].data(), &error);
+        CHECK(fails(ok, "could not write /dev/full"), "png animation: a full disk: %s", error.c_str());
+        CHECK(!png.add(pixels, &error) && !png.close(&error), "png animation: goes on after an error");
+        CHECK(png.open(path.c_str(), 200, 200, 25, &error) && png.add(big[1].data(), &error) && png.close(&error) && animated_png_read(bytes_of(path), &got, &error) && got.frames.size() == 1 &&
+                  std::equal(got.frames[0].pixels.begin(), got.frames[0].pixels.end(), big[1].begin()),
+              "png animation: a file after an error, with %zu frames: %s", got.frames.size(), error.c_str());
+        // little gets written at the end only
+        CHECK(png.open("/dev/full", 2, 2, 25, &error) && png.add(pixels, &error) && fails(png.close(&error), "could not write /dev/full"), "png animation: a full disk at the end: %s", error.c_str());
+    }
+    unlink(path.c_str());
+    rmdir(directory);
+}
+
 // ---- pictures with alpha ----
 
 using channels_t = std::array<double, 3>; // from 0 to 255
@@ -671,6 +798,7 @@ void run_image_tests() {
     test_zlib_edge_cases();
     test_deflate();
     test_png_encode();
+    test_png_animation();
     test_alpha_of_edges();
     test_alpha_of_light();
 }

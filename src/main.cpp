@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <algorithm>
 #include <cmath>
 #include <exception>
@@ -28,6 +29,8 @@ namespace {
 
 constexpr unsigned long MAX_FRAMEBUFFER_SIDE = 16384;
 constexpr unsigned long MAX_THREADS = 256;
+constexpr float TURNTABLE_MIN_SECONDS = 0.1f, TURNTABLE_MAX_SECONDS = 600.0f;
+constexpr unsigned long TURNTABLE_MAX_FPS = 60; // browsers slow down what is much faster
 
 void print_usage() {
     printf(
@@ -40,6 +43,10 @@ void print_usage() {
         "  -gtk               open the window, whatever else there is to do\n"
         "  -png <path>        write the rendered frame as a png image\n"
         "  -ppm <path>        write the rendered frame as a binary ppm image\n"
+        "  -turntable [seconds]  the -png is an animated one that goes on and on: the camera goes around the model, and an\n"
+        "                     animation plays (default %.0f seconds, or about as many when that fits the animation)\n"
+        "  -fps <n>           its frames per second (default %u)\n"
+        "  -turns <n>         how often the camera goes around it, 0 = it stands still, < 0 = the other way (default 1)\n"
         "  -w, -width <px>    framebuffer width (default %d)\n"
         "  -h, -height <px>   framebuffer height (default %d)\n"
         "  -shade <mode>      flat, smooth, normals or pbr, the physically based one (default smooth)\n"
@@ -96,7 +103,7 @@ void print_usage() {
         "  + -        exposure                         o   soft shadows on / off\n"
         "  i          bounced light on / off           g   glow on / off\n"
         "\n",
-        WIDTH, HEIGHT, SOFT_SHADOWS_MIN_DIRECTIONS, SOFT_SHADOWS_MAX_DIRECTIONS, SOFT_SHADOWS_MAX_BOUNCES, SOFT_SHADOWS_BOUNCES, static_cast<double>(GLOW));
+        TURNTABLE_SECONDS, TURNTABLE_FPS, WIDTH, HEIGHT, SOFT_SHADOWS_MIN_DIRECTIONS, SOFT_SHADOWS_MAX_DIRECTIONS, SOFT_SHADOWS_MAX_BOUNCES, SOFT_SHADOWS_BOUNCES, static_cast<double>(GLOW));
 }
 
 /**
@@ -136,6 +143,7 @@ bool parse_float(const char *text, const float min, const float max, float *out)
  */
 bool parse_args(const int argc, char **argv, application_t *state, bool *show_help, bool *show_window) {
     bool shade_given = false, pbr_wanted = false, no_lights = false, env_given = false, sun_given = false, background_given = false;
+    const char *only_for_turntables = nullptr; // an option that is
     for (int i = 1; i < argc; ++i) {
         const char *arg = argv[i];
         const char *value = i + 1 < argc ? argv[i + 1] : nullptr;
@@ -173,6 +181,38 @@ bool parse_args(const int argc, char **argv, application_t *state, bool *show_he
         } else if (is("-png")) {
             if (!need_value("a file name")) return false;
             state->png_file_path = value;
+            ++i;
+        } else if (is("-turntable")) {
+            float seconds = 0.0f;
+            state->turntable.wanted = true;
+            // what isn't a number is something else
+            if (parse_float(value, -INFINITY, INFINITY, &seconds)) {
+                if (seconds < TURNTABLE_MIN_SECONDS || seconds > TURNTABLE_MAX_SECONDS) {
+                    log_error(ANSI_BOLD "-turntable" ANSI_RESET " needs between " ANSI_BOLD "%g" ANSI_RESET " and " ANSI_BOLD "%g" ANSI_RESET " seconds, or none, got "
+                              ANSI_BOLD "%s" ANSI_RESET, TURNTABLE_MIN_SECONDS, TURNTABLE_MAX_SECONDS, value);
+                    return false;
+                }
+                ++i;
+            }
+            state->turntable.seconds = static_cast<double>(seconds);
+        } else if (is("-fps")) {
+            unsigned long frames = 0;
+            if (!need_value("a number")) return false;
+            if (!parse_uint(value, 1, TURNTABLE_MAX_FPS, &frames)) {
+                log_error(ANSI_BOLD "-fps" ANSI_RESET " needs a number between " ANSI_BOLD "1" ANSI_RESET " and " ANSI_BOLD "%lu" ANSI_RESET ", got " ANSI_BOLD "%s" ANSI_RESET,
+                          TURNTABLE_MAX_FPS, value);
+                return false;
+            }
+            state->turntable.frames_per_second = static_cast<uint32_t>(frames);
+            only_for_turntables = "-fps";
+            ++i;
+        } else if (is("-turns")) {
+            if (!need_value("a number")) return false;
+            if (!parse_float(value, -100.0f, 100.0f, &state->turntable.turns)) {
+                log_error(ANSI_BOLD "-turns" ANSI_RESET " needs a number between " ANSI_BOLD "-100" ANSI_RESET " and " ANSI_BOLD "100" ANSI_RESET ", got " ANSI_BOLD "%s" ANSI_RESET, value);
+                return false;
+            }
+            only_for_turntables = "-turns";
             ++i;
         } else if (is("-ppm")) {
             if (!need_value("a file name")) return false;
@@ -404,6 +444,18 @@ bool parse_args(const int argc, char **argv, application_t *state, bool *show_he
     }
     if (sun_given) state->environment_kind = ENVIRONMENT_SKY;
     if (!background_given && (env_given || sun_given)) state->background = BACKGROUND_SHARP;
+    if (state->turntable.wanted && (!state->png_file_path || state->write_ppm || state->use_gtk_ || state->bench_frames)) {
+        log_error(ANSI_BOLD "-turntable" ANSI_RESET " needs a " ANSI_BOLD "-png" ANSI_RESET " to write, and nothing else to do");
+        return false;
+    }
+    if (state->turntable.wanted && !state->model_path) {
+        log_error(ANSI_BOLD "-turntable" ANSI_RESET " needs a model");
+        return false;
+    }
+    if (only_for_turntables && !state->turntable.wanted) {
+        log_error(ANSI_BOLD "%s" ANSI_RESET " is only for a " ANSI_BOLD "-turntable" ANSI_RESET, only_for_turntables);
+        return false;
+    }
     if (state->transparent && (!state->png_file_path || state->write_ppm || state->use_gtk_)) {
         log_error(ANSI_BOLD "-background transparent" ANSI_RESET " is only for " ANSI_BOLD "-png" ANSI_RESET ", a window or a ppm image can't be see-through");
         return false;
@@ -485,6 +537,25 @@ int run(application_t *state, const int argc, char **argv) {
                  state->settings.shade == SHADE_PBR ? (state->glow > 0.0f ? "on" : "off") : "");
         log_info("threads       " ANSI_BOLD "%u" ANSI_RESET "%s", state->renderer->threads(),
                  state->renderer->threads() > 1 ? ANSI_GRAY " · screen split into 32 or 64 px tiles" ANSI_RESET : "");
+    }
+
+    if (state->turntable.wanted) {
+        const uint32_t frames = turntable_frames(state);
+        const auto progress = [frames](const uint32_t done) {
+            // only for somebody who watches
+            if (!isatty(STDOUT_FILENO)) return;
+            printf(done < frames ? "\r  frame %u of %u" : "\r\033[K", done, frames);
+            fflush(stdout);
+        };
+        std::string error;
+        uint64_t bytes = 0;
+        if (!write_turntable(state, &bytes, &error, progress)) {
+            log_error("%s", error.c_str());
+            return -1;
+        }
+        log_ok("wrote animated png " ANSI_BOLD "%s" ANSI_RESET ANSI_GRAY " (%u × %u · %u frames, %u per second · %.1f MB)" ANSI_RESET, state->png_file_path,
+               state->frame_buffer_->width, state->frame_buffer_->height, frames, state->turntable.frames_per_second, static_cast<double>(bytes) / 1e6);
+        return 0;
     }
 
     if (state->bench_frames) run_benchmark(state);

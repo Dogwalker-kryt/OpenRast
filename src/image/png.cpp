@@ -1,9 +1,10 @@
 /**
  * @file
  * @brief png decoder: every color type and bit depth, all five filters and adam7 interlacing; and the encoder
- *        for 8 bit RGB and RGBA
+ *        for 8 bit RGB and RGBA, single pictures and animated ones
  */
 
+#include "../render/thread_pool.hpp"
 #include "deflate.hpp"
 #include "image.hpp"
 #include "inflate.hpp"
@@ -425,16 +426,17 @@ uint8_t filter_row(const uint8_t *row, const uint8_t *prior, const size_t length
 /**
  * @brief every row as a filter type byte and its filtered bytes, compressed: what is in the IDAT chunks
  * @tparam BYTES of a pixel, 3 for RGB or 4 for RGBA
+ * @param stride from a row to the next one, in pixels
  */
 template <size_t BYTES>
-std::vector<uint8_t> compress_rows(const uint32_t *pixels, const uint32_t width, const uint32_t height) {
+std::vector<uint8_t> compress_rows(const uint32_t *pixels, const size_t stride, const uint32_t width, const uint32_t height) {
     const size_t length = static_cast<size_t>(width) * BYTES;
     std::vector<uint8_t> filtered((length + 1) * height);
     std::vector<uint8_t> row(length);
     std::vector<uint8_t> prior(length, 0); // the row before, without a filter
     std::vector<uint8_t> candidates(4 * length);
     for (uint32_t y = 0; y < height; ++y) {
-        const uint32_t *source = pixels + static_cast<size_t>(y) * width;
+        const uint32_t *source = pixels + y * stride;
         for (uint32_t x = 0; x < width; ++x) {
             row[BYTES * x] = static_cast<uint8_t>(source[x] >> 16);
             row[BYTES * x + 1] = static_cast<uint8_t>(source[x] >> 8);
@@ -448,18 +450,23 @@ std::vector<uint8_t> compress_rows(const uint32_t *pixels, const uint32_t width,
     return zlib_compress(filtered.data(), filtered.size());
 }
 
-} // namespace
+std::vector<uint8_t> compress_rows(const uint32_t *pixels, const size_t stride, const uint32_t width, const uint32_t height, const png_alpha_t alpha) {
+    return alpha == PNG_WITH_ALPHA ? compress_rows<4>(pixels, stride, width, height) : compress_rows<3>(pixels, stride, width, height);
+}
 
-bool png_encode(const uint32_t *pixels, const uint32_t width, const uint32_t height, std::vector<uint8_t> *out, std::string *error, const png_alpha_t alpha) try {
-    if (pixels == nullptr || out == nullptr) return fail(error, "no pixels to encode");
+bool size_fits(const uint32_t width, const uint32_t height, std::string *error) {
     static_assert(IMAGE_MAX_SIDE == 16384, "the message below names the limit");
     if (width == 0 || height == 0 || width > IMAGE_MAX_SIDE || height > IMAGE_MAX_SIDE) {
         return fail(error, "png width and height have to be from 1 to 16384");
     }
+    return true;
+}
 
-    const std::vector<uint8_t> compressed = alpha == PNG_WITH_ALPHA ? compress_rows<4>(pixels, width, height) : compress_rows<3>(pixels, width, height);
+/**
+ * @return the signature and the IHDR chunk, what every png begins with
+ */
+std::vector<uint8_t> begin_png(const uint32_t width, const uint32_t height, const png_alpha_t alpha) {
     std::vector<uint8_t> png(SIGNATURE, SIGNATURE + 8);
-    png.reserve(compressed.size() + 64);
     uint8_t header[13] = {};
     put_u32(header, width);
     put_u32(header + 4, height);
@@ -467,6 +474,18 @@ bool png_encode(const uint32_t *pixels, const uint32_t width, const uint32_t hei
     header[9] = alpha == PNG_WITH_ALPHA ? PNG_RGBA : PNG_RGB;
     // compression, filter method and interlacing stay 0: deflate, the five filters, no interlacing
     put_chunk(&png, "IHDR", header, sizeof(header));
+    return png;
+}
+
+} // namespace
+
+bool png_encode(const uint32_t *pixels, const uint32_t width, const uint32_t height, std::vector<uint8_t> *out, std::string *error, const png_alpha_t alpha) try {
+    if (pixels == nullptr || out == nullptr) return fail(error, "no pixels to encode");
+    if (!size_fits(width, height, error)) return false;
+
+    const std::vector<uint8_t> compressed = compress_rows(pixels, width, width, height, alpha);
+    std::vector<uint8_t> png = begin_png(width, height, alpha);
+    png.reserve(png.size() + compressed.size() + 64);
     for (size_t pos = 0; pos < compressed.size(); pos += IDAT_BYTES) {
         put_chunk(&png, "IDAT", compressed.data() + pos, std::min(IDAT_BYTES, compressed.size() - pos));
     }
@@ -494,6 +513,165 @@ bool png_write(const char *path, const uint32_t *pixels, const uint32_t width, c
         return false;
     }
     return true;
+}
+
+// ---- animated pngs ----
+
+namespace {
+
+/**
+ * @brief a part of a frame
+ */
+struct part_t {
+    uint32_t x, y, width, height;
+};
+
+/**
+ * @brief the smallest part of a frame that has everything in it that isn't like in the one before
+ */
+part_t find_changes(const std::vector<uint32_t> &before, const std::vector<uint32_t> &now, const uint32_t width, const uint32_t height, const png_alpha_t alpha) {
+    const uint32_t counts = alpha == PNG_WITH_ALPHA ? 0xFFFFFFFFu : 0xFFFFFFu;
+    uint32_t left = width, right = 0, top = height, bottom = 0;
+    for (uint32_t y = 0; y < height; ++y) {
+        const size_t row = static_cast<size_t>(y) * width;
+        const auto same = [&](const uint32_t x) { return ((before[row + x] ^ now[row + x]) & counts) == 0; };
+        uint32_t first = 0, last = width - 1;
+        while (first < width && same(first)) ++first;
+        if (first == width) continue;
+        while (same(last)) --last;
+        left = std::min(left, first);
+        right = std::max(right, last);
+        top = std::min(top, y);
+        bottom = y;
+    }
+    if (top == height) return {0, 0, 1, 1}; // it needs at least one pixel
+    return {left, top, right - left + 1, bottom - top + 1};
+}
+
+std::vector<uint8_t> animation_control(const uint32_t frames) {
+    std::vector<uint8_t> chunk;
+    uint8_t data[8] = {};
+    put_u32(data, frames);
+    // the other number is how often it plays, 0 = on and on
+    put_chunk(&chunk, "acTL", data, sizeof(data));
+    return chunk;
+}
+
+} // namespace
+
+png_animation_t::~png_animation_t() {
+    if (file_) std::fclose(file_);
+}
+
+bool png_animation_t::open(const char *path, const uint32_t width, const uint32_t height, const uint32_t frames_per_second, std::string *error, const png_alpha_t alpha) {
+    if (path == nullptr) return fail(error, "no png file name");
+    if (file_) return fail(error, "the png before isn't closed");
+    if (!size_fits(width, height, error)) return false;
+    if (frames_per_second == 0 || frames_per_second > 65535) return fail(error, "an animated png needs 1 to 65535 frames per second");
+    file_ = std::fopen(path, "wb");
+    if (file_ == nullptr) {
+        if (error) *error = std::string("could not create ") + path + ": " + std::strerror(errno);
+        return false;
+    }
+    path_ = path;
+    size_ = 0;
+    width_ = width;
+    height_ = height;
+    frames_per_second_ = frames_per_second;
+    alpha_ = alpha;
+    frames_ = sequence_ = 0;
+    threads_ = thread_pool_t::physical_cores();
+    waiting_.clear();
+    // close() writes the number of frames
+    return write(begin_png(width, height, alpha), error) && write(animation_control(0), error);
+}
+
+bool png_animation_t::write(const std::vector<uint8_t> &bytes, std::string *error) {
+    if (file_ == nullptr) return fail(error, "no animated png is open");
+    size_ += bytes.size();
+    if (std::fwrite(bytes.data(), 1, bytes.size(), file_) == bytes.size()) return true;
+    // nothing more can come after a hole
+    std::fclose(file_);
+    file_ = nullptr;
+    if (error) *error = "could not write " + path_;
+    return false;
+}
+
+bool png_animation_t::add(const uint32_t *pixels, std::string *error) try {
+    if (file_ == nullptr) return fail(error, "no animated png is open");
+    if (pixels == nullptr) return fail(error, "no pixels to encode");
+    waiting_.emplace_back(pixels, pixels + static_cast<size_t>(width_) * height_);
+    const size_t written = frames_ > 0 ? 1 : 0;
+    return waiting_.size() - written < threads_ || write_waiting(error);
+
+} catch (const std::bad_alloc &) {
+    return fail(error, "out of memory while encoding png");
+}
+
+bool png_animation_t::write_waiting(std::string *error) {
+    const size_t written = frames_ > 0 ? 1 : 0;
+    const size_t count = waiting_.size() - written;
+    std::vector<part_t> parts(count);
+    std::vector<std::vector<uint8_t>> compressed(count);
+    parallel_for(count, threads_, [&](const size_t i) {
+        const size_t frame = i + written;
+        const std::vector<uint32_t> &pixels = waiting_[frame];
+        parts[i] = frame > 0 ? find_changes(waiting_[frame - 1], pixels, width_, height_, alpha_) : part_t{0, 0, width_, height_};
+        compressed[i] = compress_rows(pixels.data() + static_cast<size_t>(parts[i].y) * width_ + parts[i].x, width_, parts[i].width, parts[i].height, alpha_);
+    });
+    for (size_t i = 0; i < count; ++i) {
+        std::vector<uint8_t> chunks;
+        chunks.reserve(compressed[i].size() + 64);
+        uint8_t control[26] = {};
+        put_u32(control, sequence_++);
+        put_u32(control + 4, parts[i].width);
+        put_u32(control + 8, parts[i].height);
+        put_u32(control + 12, parts[i].x);
+        put_u32(control + 16, parts[i].y);
+        control[21] = 1; // it is shown for 1 / frames_per_second
+        control[22] = static_cast<uint8_t>(frames_per_second_ >> 8);
+        control[23] = static_cast<uint8_t>(frames_per_second_);
+        // the last two stay 0: it stays there for the next one, and replaces what was there
+        put_chunk(&chunks, "fcTL", control, sizeof(control));
+        for (size_t pos = 0; pos < compressed[i].size(); pos += IDAT_BYTES) {
+            const uint8_t *data = compressed[i].data() + pos;
+            const size_t size = std::min(IDAT_BYTES, compressed[i].size() - pos);
+            if (frames_ == 0) {
+                put_chunk(&chunks, "IDAT", data, size);
+                continue;
+            }
+            std::vector<uint8_t> numbered(4 + size);
+            put_u32(numbered.data(), sequence_++);
+            std::copy_n(data, size, numbered.data() + 4);
+            put_chunk(&chunks, "fdAT", numbered.data(), numbered.size());
+        }
+        if (!write(chunks, error)) return false;
+        ++frames_;
+    }
+    // the next ones are compared with the last one
+    waiting_.erase(waiting_.begin(), waiting_.end() - 1);
+    return true;
+}
+
+bool png_animation_t::close(std::string *error) try {
+    if (file_ == nullptr) return fail(error, "no animated png is open");
+    if (waiting_.empty()) return fail(error, "an animated png needs a frame");
+    if (!write_waiting(error)) return false;
+    waiting_.clear();
+    std::vector<uint8_t> end;
+    put_chunk(&end, "IEND", nullptr, 0);
+    if (!write(end, error)) return false;
+    const std::vector<uint8_t> control = animation_control(frames_);
+    const long after_header = static_cast<long>(begin_png(width_, height_, alpha_).size());
+    const bool counted = std::fseek(file_, after_header, SEEK_SET) == 0 && std::fwrite(control.data(), 1, control.size(), file_) == control.size();
+    const bool closed = std::fclose(file_) == 0;
+    file_ = nullptr;
+    if (counted && closed) return true;
+    if (error) *error = "could not write " + path_;
+    return false;
+
+} catch (const std::bad_alloc &) {
+    return fail(error, "out of memory while encoding png");
 }
 
 } // namespace openrast

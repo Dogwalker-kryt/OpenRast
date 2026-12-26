@@ -195,6 +195,9 @@ the library and builds the example against it, and checks that OpenRast draws th
 - Deflate gives back data that takes every path of the compressor (long runs, matches at the far end of the window, stored
   block limits, blocks of different kinds after each other) and compresses it to about what zlib does. Encoded PNGs have
   well-formed chunks, decode to the same pixels and between them use all five row filters, with alpha and without.
+- Animated PNGs are taken apart by a reader that is as strict as the specification: the order of the chunks, the numbers that count
+  them, sizes and durations. Every frame has to look like the one that went in, for any number of them, and only the part that
+  changed may be in the file. A disk that is full is an error, not a broken file.
 - Pictures with alpha are put on random pages and compared with what should be there: edges that cover any part of a pixel, with
   gray shadows behind them on every page and colored ones on white, and a glow on black, at most 2 of 255 off each.
 - The OBJ parser reads 50,000 numbers to exactly the float `strtof()` gives (random ones, what exporters write, and decimals
@@ -237,6 +240,8 @@ the library and builds the example against it, and checks that OpenRast draws th
   of its animation. A panorama is seen at once, and the next one takes its place.
 - What is behind the model: the names of `-background`, and pictures with a transparent one. Put on a white, a blue and a black page
   they look like the ones the program draws for these pages, with MSAA, glass, shadows and glow, in every shading mode.
+- Turntables have as many frames as their length and an animation ask for, and each one is the picture the program draws for that
+  moment, whether or not anything else moves. The camera and the animation are where they were afterwards.
 
 ## Fuzzing
 
