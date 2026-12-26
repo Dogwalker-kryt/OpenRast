@@ -216,14 +216,17 @@ std::vector<sample_t> make_samples() {
     // stripes that come back somewhere else, but not next to where they were
     std::vector<std::vector<uint32_t>> stripes(12);
     for (std::vector<uint32_t> &row : stripes) {
-        while (row.size() < 600) row.insert(row.end(), 8 + rng() % 52, 0xFF000000u | static_cast<uint32_t>(rng()));
+        while (row.size() < 600) {
+            const uint32_t length = 8 + rng() % 52, color = 0xFF000000u | static_cast<uint32_t>(rng());
+            row.insert(row.end(), length, color);
+        }
     }
     picture_t moved = make_picture("moved stripes", 160, 128, [](uint32_t, uint32_t) { return 0u; });
     for (uint32_t y = 0; y < 128; ++y) {
         const std::vector<uint32_t> &row = stripes[rng() % 12];
         std::copy_n(row.begin() + static_cast<long>(rng() % 400), 160, moved.pixels.begin() + y * 160);
     }
-    out.push_back({moved, {1534, 1534}});
+    out.push_back({moved, {1582, 1582}});
 
     // fewer colors than a palette can have, but they are easier to guess than to number, and the other way around
     const auto shade = [](const uint32_t i) { return 0xFF000000u | (40 + i * 4 / 5) << 16 | (60 + i * 3 / 5) << 8 | (90 + i * 2 / 5); };
@@ -239,7 +242,7 @@ std::vector<sample_t> make_samples() {
         const uint32_t left_at = static_cast<uint32_t>(rng()) % 382, top = static_cast<uint32_t>(rng()) % 286;
         for (uint32_t y = 0; y < 14; ++y) std::copy_n(sprite.begin() + y * 18, 18, page.pixels.begin() + (top + y) * 400 + left_at);
     }
-    out.push_back({page, {4180, 4180}});
+    out.push_back({page, {4138, 4138}});
 
     out.push_back({make_scene(220, 160), {12088, 12088}});
     return out;
