@@ -51,7 +51,8 @@ void print_usage() {
         "  -lights <preset>   camera (one light moving with the camera), sun, studio (three colored lights) or none\n"
         "  -shadows           the first light casts shadows\n"
         "  -softshadows <on|off|directions>  pbr: soft shadows in the light from all around, looked at from 128 directions\n"
-        "                     or as many as you say, %u to %u (default on)\n"
+        "                     or as many as you say, %u to %u (default on). a model that moves has quicker ones, from a\n"
+        "                     quarter as many\n"
         "  -bounces <n>       pbr: how often light goes on from one surface to the next, up to %u, 0 = never (default %u).\n"
         "                     only together with soft shadows\n"
         "  -floor             a floor under the model, catches the shadows. with a background its ground does that\n"
@@ -484,6 +485,7 @@ int run(application_t *state, const int argc, char **argv) {
     }
 
     if (state->bench_frames) run_benchmark(state);
+    const bool draws_picture = !state->bench_frames || state->png_file_path != nullptr || state->write_ppm; // after the benchmark only for a file
 
 #if OPENRAST_HAVE_GTK
     if (state->use_gtk_) {
@@ -496,11 +498,11 @@ int run(application_t *state, const int argc, char **argv) {
 
         g_object_unref(state->gtk_app_);
         state->gtk_app_ = nullptr;
-    } else {
+    } else if (draws_picture) {
         rasterize_frame(state);
     }
 #else
-    rasterize_frame(state);
+    if (draws_picture) rasterize_frame(state);
 #endif
 
     if (state->png_file_path != nullptr) {

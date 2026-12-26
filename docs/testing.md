@@ -150,6 +150,9 @@ library and builds the example against it, and checks that OpenRast draws the sa
   plates that lie anywhere, some of them mirrored, with every kind of side that is never drawn.
 - In a closed room whose walls all glow, every place on them is as bright as a formula says, and looks like a room without
   walls in light of that brightness.
+- The quick ones for models that move go through the same comparisons with rays and with the simple versions. Their guess of the
+  bounced light is right in a closed room whose walls all look the same, and in other scenes about as much as the light that is
+  followed, on surfaces and on the ground.
 - Nothing changes where nothing is in the way. A floor looks the same whether it is a mesh of its own, a part of the model
   or the ground of a panorama. All of it comes out bit for bit the same with any number of threads, however the work is split
   up.
@@ -213,6 +216,13 @@ library and builds the example against it, and checks that OpenRast draws the sa
 - What a file hides by giving it no size stays finite and has no normals, tangents point somewhere at right angles to theirs even
   when a morph target turns those onto them, and mirrored twice is still mirrored once.
 - Closed boxes that move may leave out their back faces and ones that bend may not, in poses that mirror them too.
+
+`test_application.cpp`
+
+- What the window and the benchmark keep from frame to frame: a model that moves has the soft shadows of its pose in every frame,
+  the same to the bit as the ones the library computes for it. When it stops, fine ones take their place after a few frames. When
+  the light changes again before they are done, those for the last light win. And when they take too long the window goes without
+  them until the model stops, but never the benchmark.
 
 ## Fuzzing
 

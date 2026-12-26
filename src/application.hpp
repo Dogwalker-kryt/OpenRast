@@ -60,6 +60,10 @@ constexpr float BACKGROUND_BLUR = 0.052f;
 // ground around something about 1 m big
 constexpr float PANORAMA_EYE = 3.0f;
 
+// soft shadows of a model that moves may take this many milliseconds in the window, and longer only in fewer frames in a row than this
+constexpr double SOFT_MOST_MS = 1000.0 / 30.0;
+constexpr uint32_t SOFT_SLOW_FRAMES = 5;
+
 // where the light from all around comes from in pbr shading
 enum environment_kind_t : uint8_t { ENVIRONMENT_STUDIO, ENVIRONMENT_SKY, ENVIRONMENT_FILE, ENVIRONMENT_KIND_COUNT };
 // how it looks behind the model
@@ -70,6 +74,7 @@ enum background_t : uint8_t { BACKGROUND_OFF, BACKGROUND_SHARP, BACKGROUND_BLURR
  */
 struct soft_scene_t {
     uint32_t directions = 0;  // 0 = there is no scene
+    bool quick = false;       // see SOFT_SHADOWS_QUICK. they make do with a quarter of the directions
     uint32_t pose = 0;        // application_t::pose_number
     uint32_t bounces = 0;
     uint32_t environment = 0; // application_t::environment_number
@@ -81,7 +86,7 @@ struct soft_scene_t {
     culling_t culling = CULLING_AUTO;
 
     bool operator==(const soft_scene_t &other) const {
-        return directions == other.directions && pose == other.pose && bounces == other.bounces && environment == other.environment && turn == other.turn &&
+        return directions == other.directions && quick == other.quick && pose == other.pose && bounces == other.bounces && environment == other.environment && turn == other.turn &&
                ground == other.ground && shadows == other.shadows && sun == other.sun && lights == other.lights && culling == other.culling;
     }
 };
@@ -147,6 +152,7 @@ struct application_t {
     uint32_t soft_per_frame = UINT32_MAX;    // see render_soft_shadows(). the window spreads the work over frames
     soft_shadows_t soft_shadows, next_soft_shadows; // the frames use the first until the next are done
     soft_scene_t soft_scene, next_soft_scene;       // and what they are for
+    uint32_t soft_slow_frames = 0;                  // in a row, in which those for a model that moves took too long for the window
     unsigned threads = 0; // 0 = one per cpu core
     std::unique_ptr<renderer_t> renderer;
 
@@ -264,10 +270,10 @@ inline bool model_moves(const application_t *state) {
 }
 
 /**
- * @note they take longer than a frame, so a model has none as long as it moves
+ * @brief a model that moves needs new ones for every frame. when that takes too long it has none in the window until it stops
  */
 inline bool soft_shadows_visible(const application_t *state) {
-    return state->settings.shade == SHADE_PBR && state->soft && !model_moves(state);
+    return state->settings.shade == SHADE_PBR && state->soft && !(model_moves(state) && state->soft_slow_frames >= SOFT_SLOW_FRAMES);
 }
 
 inline bool glow_visible(const application_t *state) {
@@ -665,17 +671,21 @@ inline void forget_soft_shadows(application_t *state) {
 }
 
 /**
- * @brief hands settings the soft shadows, and brings them up to date. until that is done the old ones stay
+ * @brief hands settings the soft shadows, and brings them up to date. until that is done the old ones stay. only a model in a new
+ *        pose can't wait for that: it gets quick ones at once, and fine ones when it stands still
  * @param settings everything else is there already, the shadow map too
  */
 inline void update_soft_shadows(application_t *state, render_settings_t *settings) {
+    const bool moves = model_moves(state), in_window = state->soft_per_frame != UINT32_MAX;
+    if (!moves) state->soft_slow_frames = 0;
     if (!soft_shadows_visible(state)) {
         // the model has moved on when they are wanted again
-        if (model_moves(state)) forget_soft_shadows(state);
+        if (moves) forget_soft_shadows(state);
         return;
     }
     soft_scene_t scene;
     scene.directions = state->soft_directions;
+    scene.quick = moves;
     scene.pose = state->pose_number;
     scene.bounces = state->bounces;
     scene.environment = state->environment_number;
@@ -685,23 +695,41 @@ inline void update_soft_shadows(application_t *state, render_settings_t *setting
     scene.sun = sun_shines(state);
     scene.lights = current_lights(state);
     scene.culling = settings->culling;
+    const auto aim = [&](soft_shadows_t *soft, const bool quick) {
+        const placed_mesh_t mesh = {&state->mesh, state->model_matrix};
+        const uint32_t directions = quick ? std::max(scene.directions / 4, SOFT_SHADOWS_MIN_DIRECTIONS) : scene.directions;
+        soft_shadows_aim(soft, &mesh, 1, scene.ground ? state->ground_height : -INFINITY, *settings, directions, scene.bounces, quick ? SOFT_SHADOWS_QUICK : SOFT_SHADOWS_FINE);
+    };
 
     const auto start = std::chrono::steady_clock::now();
     if (state->next_soft_scene.pose != scene.pose) state->next_soft_scene = {}; // the model isn't what they looked at so far
-    if (state->next_soft_scene.directions == 0 && !(scene == state->soft_scene)) {
-        const placed_mesh_t mesh = {&state->mesh, state->model_matrix};
-        soft_shadows_aim(&state->next_soft_shadows, &mesh, 1, scene.ground ? state->ground_height : -INFINITY, *settings, scene.directions, scene.bounces);
-        state->next_soft_scene = scene;
+    const bool other_pose = state->soft_scene.directions == 0 || state->soft_scene.pose != scene.pose;
+    const bool hurry = moves ? !(scene == state->soft_scene) : in_window && other_pose;
+    if (hurry) {
+        aim(&state->soft_shadows, true);
+        state->renderer->render_soft_shadows(&state->soft_shadows);
+        state->soft_scene = scene;
+        state->soft_scene.quick = true;
+        const double ms = elapsed_ms(start);
+        state->soft_slow_frames = moves && in_window && ms > SOFT_MOST_MS ? state->soft_slow_frames + 1 : 0;
+        if (state->soft_slow_frames == SOFT_SLOW_FRAMES) log_info("no soft shadows while the model moves" ANSI_GRAY " · they take " ANSI_RESET ANSI_BOLD "%.0f ms" ANSI_RESET, ms);
     }
-    if (state->next_soft_scene.directions != 0) {
+    const auto aim_next = [&] {
+        if (moves || state->next_soft_scene.directions != 0 || scene == state->soft_scene) return;
+        aim(&state->next_soft_shadows, false);
+        state->next_soft_scene = scene;
+    };
+    aim_next();
+    if (state->next_soft_scene.directions != 0 && !hurry) {
         const bool done = state->renderer->render_soft_shadows(&state->next_soft_shadows, state->soft_per_frame);
         const double ms = elapsed_ms(start);
         if (done) {
             std::swap(state->soft_shadows, state->next_soft_shadows);
             state->soft_scene = state->next_soft_scene;
             state->next_soft_scene = {};
+            aim_next(); // the light can have changed since they were begun
         }
-        if (state->soft_per_frame == UINT32_MAX) {
+        if (!in_window) {
             log_info("soft shadows  " ANSI_BOLD "%u" ANSI_RESET ANSI_GRAY " directions · " ANSI_RESET ANSI_BOLD "%u" ANSI_RESET ANSI_GRAY " bounces of light · computed in %.0f ms" ANSI_RESET,
                      scene.directions, scene.bounces, ms);
         } else {

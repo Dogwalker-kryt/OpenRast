@@ -1569,6 +1569,7 @@ constexpr test_group_t GROUPS[] = {
     {"obj", run_obj_tests},
     {"gltf", run_gltf_tests},
     {"animation", run_animation_tests},
+    {"application", run_application_tests},
 };
 constexpr size_t GROUP_COUNT = std::size(GROUPS);
 

@@ -748,7 +748,8 @@ places don't see all of it: not the inside of a fold, not the ground below the m
 surface, which sends some light of its own color. Both stay the same however the camera moves, so `soft_shadows_t` has
 them for the whole scene, and they are only computed again when a mesh or the light moves. `soft_shadows_aim()` prepares
 that, `renderer_t::render_soft_shadows()` does it, all at once or a part per frame: while the sun of the viewer moves, the
-pictures keep coming, with the soft shadows of a moment ago.
+pictures keep coming, with the soft shadows of a moment ago. A model that moves gets [quick ones](#quick-soft-shadows) for every
+frame, and fine ones when it stops.
 
 Five stages (`soft_stage_t`) come one after the other. The first two are in `src/render/soft_shadows.cpp`, with the
 directions in `soft_directions.cpp` and the ground in `soft_ground.cpp`, those for the bounced light in `soft_bounces.cpp`:
@@ -841,6 +842,29 @@ that is only half as wide as a cell can be a fifth too bright there. Folds much 
 shadow, that is what occlusion maps are for. Where walls without any thickness meet, a little light gets around their edges,
 because the light is tested some way off the surface. Deep in a building, where less than a hundredth of the light gets to,
 that can be half as much again. A floor on the ground gives back light in the color of the ground, not in its own.
+
+#### Quick soft shadows
+
+What a model needs for every frame of its animation may only take some milliseconds. With `SOFT_SHADOWS_QUICK` the grid has 40
+points along the longest side of the scene instead of 64, the depth maps have 128 × 128 texels, the squares of the ground a quarter
+of the values, and 32 directions are enough. The parts of the meshes that the threads take in the first stage are smaller, so that
+none of them has to wait for another one.
+
+Following the bounced light would take longer than everything else, so there is a guess instead (`soft_guess_bounces()`). It
+doesn't ask which surface is in the way at a place, only how much of the view surfaces fill there, which the second stage finds out
+on its way. About 1024 pieces, spread evenly over all surfaces, stand for the whole model: their colors, the lamps among them and
+the light they get. A surface sees all others as much as they see it, so the average of the light the pieces give back, weighted by
+their area and by how much of their view others fill, is what a surface in the way gives on average. The share of it that goes on to
+the next bounce is an average of the same kind. Then the light at a place is that average times what is in the way there. The ground
+gets the light of the pieces that face down, where they are in its way.
+
+In a closed room whose walls all look the same this is exact. Elsewhere it is about as bright as it should be in folds and below
+things, but the light has the same color everywhere. All in all the light on the surfaces of animated models is 7 % off then instead
+of 5 %, and that on the ground 2 % instead of 0.8 % (the root of the mean square, compared with rays).
+
+The window and the benchmark compute them for every new pose (`update_soft_shadows()` in `src/application.hpp`). A model that has
+stopped keeps the quick ones until the fine ones are done, over several frames. When they take longer than 33 ms for 5 frames in a
+row, the window leaves them out as long as the model moves: an animation that stutters would be worse.
 
 ### The background
 

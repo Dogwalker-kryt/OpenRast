@@ -21,13 +21,10 @@
 
 namespace openrast::render_detail {
 
-constexpr int SOFT_MAP_SIZE = 256; // texels per side of the depth map every direction draws
-
 // besides their normal the places try 4 tilted by this angle, to know what light a bump there gets
 constexpr float SOFT_TILT_COS = 0.76604444f, SOFT_TILT_SIN = 0.64278761f; // 40 degrees
 constexpr size_t SOFT_NORMALS = 5;
 constexpr size_t SOFT_PLACE_FLOATS = 9 * 8; // a group of soft_shadows_work_t::places
-constexpr size_t SOFT_PLACE_SUMS = 2 * SOFT_NORMALS * 8; // and of soft_shadows_work_t::blocked: weighted by the light, then evenly
 constexpr size_t SOFT_GROUPS = 3;           // so many places a point can have, see soft_shadows_work_t::places
 
 constexpr size_t SOFT_PARTS = 3; // so many parts of the triangles take about as long as a direction, see soft_go_on()
@@ -109,6 +106,7 @@ inline soft_fit_t soft_join(const soft_fit_t *fits, const vec3f_t *normals, cons
  * @brief how the light from one direction sees the box around the meshes
  */
 struct soft_view_t {
+    int size;                // texels per side of the depth map
     mat4f_t view_projection; // world space -> clip space, orthographic
     mat4f_t world_to_texel;  // world space -> texel x and y, and depth from -1 (closest to the light) to 1
     float spread;            // how many texels the radius of the cone grows by per unit of depth
@@ -131,7 +129,7 @@ struct soft_direction_t {
  * @brief what a thread needs to look at the meshes from one direction after the other
  */
 struct soft_looker_t {
-    std::vector<float> depth;  // what the light sees, SOFT_MAP_SIZE * SOFT_MAP_SIZE, infinity where nothing is
+    std::vector<float> depth;  // what the light sees, soft_view_t::size squared, infinity where nothing is
     std::vector<float> shadow; // on the ground, see soft_shade_ground()
     render_scratch_t scratch;  // for meshes with cutouts
 };
@@ -275,6 +273,20 @@ struct soft_ray_t {
 };
 
 /**
+ * @brief a piece of a triangle, smaller than a step of the grid
+ */
+struct soft_piece_t {
+    size_t mesh;      // its number
+    size_t triangle;
+    float share;      // how much of the triangle it is
+    float weights[3]; // of the corners in its middle
+    vec3f_t place;    // the middle, in points of the grid from the first one
+    vec3f_t normal;   // world space, unit
+    vec3f_t flat;     // that of the triangle itself, unit
+    float area;       // in squares of the grid
+};
+
+/**
  * @brief what there is to do, one after the other
  */
 enum soft_stage_t : uint8_t {
@@ -292,6 +304,8 @@ enum soft_stage_t : uint8_t {
 struct soft_shadows_work_t {
     soft_stage_t stage = SOFT_PLACES;
     size_t done = 0; // how many of the parts, directions or places of the stage
+    soft_shadows_quality_t quality = SOFT_SHADOWS_FINE;
+    int map_size = 0; // texels per side of the depth map that every direction draws, a power of 2 up to 256
 
     std::vector<placed_mesh_t> meshes;
     // per mesh its indexes, without the triangles that are a part of the ground: their corners are all the same. empty = every
@@ -314,9 +328,12 @@ struct soft_shadows_work_t {
     std::vector<std::vector<soft_found_t<soft_users_t>>> users; // those of a layer of points after the other, along z
 
     std::vector<soft_looker_t> lookers; // of the threads
-    // the light that doesn't get there so far: 10 times 8 numbers per group, then the squares of the ground. every thread has
-    // its own, all of them together are what counts
+    // the light that doesn't get there so far: kinds times 5 (SOFT_NORMALS) times 8 numbers per group, then those of
+    // soft_shade_ground(). every thread has its own, all of them together are what counts
     std::vector<std::vector<int32_t>> blocked;
+    // weighted by the light, then as if it came evenly from everywhere. for soft_guess_bounces() a third time: evenly, but without
+    // what is missing because the ground gives back less
+    size_t kinds = 2;
     std::vector<uint16_t> sun; // like soft_shadows_t::ground_light, for the light with the shadow map. empty = no such light
     float sun_share = 0.0f;    // of the light on level ground
     float around_share = 1.0f;
@@ -330,6 +347,10 @@ struct soft_shadows_work_t {
     std::vector<float> sun_depth;   // and what it sees, like soft_looker_t::depth
     std::vector<float> shares;      // how much of the light from everywhere is blocked, 5 times 8 numbers per group of places
     vec3f_t ground_color = {};      // how much of its light the ground gives back
+    bool guess = false;             // it isn't followed, see soft_guess_bounces()
+    size_t sample_step = 1;         // for that one of so many pieces of the surfaces is a sample
+    std::vector<soft_piece_t> samples; // their normals are on the side that gets drawn
+    std::vector<uint16_t> ground_open; // like soft_shadows_t::ground_light, but as if the light came evenly from everywhere
 
     // the cells between the points, and one more on every side of the grid: x goes first
     std::vector<uint32_t> first_found; // see soft_find()
@@ -429,9 +450,26 @@ inline __m256i soft_sum(const std::vector<std::vector<int32_t>> &blocked, const 
 }
 
 /**
+ * @return how many values the squares of the ground have together, 0 = there is none
+ */
+inline size_t soft_ground_values(const soft_shadows_t &soft) {
+    size_t all = 0;
+    for (const soft_square_t &square : soft.squares) all += size_t{square.size} * square.size;
+    return all;
+}
+
+/**
+ * @return how many numbers the places have in soft_shadows_work_t::blocked, those of the ground come after them
+ */
+inline size_t soft_place_sums(const soft_shadows_work_t &work) {
+    return work.places.size() / SOFT_PLACE_FLOATS * work.kinds * SOFT_NORMALS * 8;
+}
+
+/**
  * @brief adds the light from a direction that doesn't get to the ground. there is none when it comes from below, or without a ground
  * @param looker after soft_look()
- * @param values SOFT_GROUND_VALUES of them
+ * @param values soft_ground_values() of them. with soft_shadows_work_t::guess there are as many again behind them, for the same as if
+ *        the light came evenly from everywhere
  */
 void soft_shade_ground(const soft_shadows_t &soft, const soft_view_t &view, const soft_direction_t &direction, soft_looker_t *looker, int32_t *values);
 
@@ -471,20 +509,6 @@ void soft_for_points(const soft_shadows_work_t &work, thread_pool_t *pool, const
 inline const uint32_t *soft_indexes(const soft_shadows_work_t &work, const size_t mesh) {
     return work.indexes[mesh].empty() ? work.meshes[mesh].mesh->indexes.data() : work.indexes[mesh].data();
 }
-
-/**
- * @brief a piece of a triangle, smaller than a step of the grid
- */
-struct soft_piece_t {
-    size_t mesh;      // its number
-    size_t triangle;
-    float share;      // how much of the triangle it is
-    float weights[3]; // of the corners in its middle
-    vec3f_t place;    // the middle, in points of the grid from the first one
-    vec3f_t normal;   // world space, unit
-    vec3f_t flat;     // that of the triangle itself, unit
-    float area;       // in squares of the grid
-};
 
 /**
  * @brief the corners of a triangle in points of the grid, and how it gets cut into pieces
@@ -624,6 +648,12 @@ size_t soft_find_hits(soft_shadows_t *soft, thread_pool_t *pool, size_t most);
  * @brief lets the light bounce once more: from the sides, with all the light they have so far, to the places
  */
 size_t soft_bounce(soft_shadows_t *soft, thread_pool_t *pool);
+
+/**
+ * @brief guesses the light that surfaces give each other: where some are in the way of the light from all around there is what all
+ *        of them give back on average instead. it needs the points of the grid and the light on the ground
+ */
+void soft_guess_bounces(soft_shadows_t *soft, thread_pool_t *pool);
 
 /**
  * @brief goes on with soft, whatever stage it is in

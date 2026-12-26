@@ -50,6 +50,7 @@ struct soft_lookup_t {
     float height = 0.0f;         // of the ground
     struct {
         float scale, x, z; // the value for the place p is at p * scale + (x, z)
+        float size;        // values per side
     } squares[SOFT_SQUARES] = {};
     soft_spread_t spread[2] = {}; // along x and z
 };
@@ -197,13 +198,12 @@ __always_inline __m256 soft_shadows_on_ground(const soft_lookup_t &soft, const u
     const __m256 fine_z = place(z, soft.squares[0].scale, soft.squares[0].z);
     const __m256 wide_x = place(x, soft.squares[1].scale, soft.squares[1].x);
     const __m256 wide_z = place(z, soft.squares[1].scale, soft.squares[1].z);
-    constexpr float FINE = static_cast<float>(SOFT_SQUARE_SIZES[0]), WIDE = static_cast<float>(SOFT_SQUARE_SIZES[1]);
+    const __m256 one = _mm256_set1_ps(1.0f), fine_size = _mm256_set1_ps(soft.squares[0].size);
     const __m256 is_fine = _mm256_and_ps(_mm256_cmp_ps(_mm256_min_ps(fine_x, fine_z), _mm256_setzero_ps(), _CMP_GE_OQ),
-                                         _mm256_cmp_ps(_mm256_max_ps(fine_x, fine_z), _mm256_set1_ps(FINE - 1.0f), _CMP_LE_OQ));
+                                         _mm256_cmp_ps(_mm256_max_ps(fine_x, fine_z), _mm256_sub_ps(fine_size, one), _CMP_LE_OQ));
 
     // the border of the wide square has all the light, so everything beyond it can count as on the border
-    const __m256 size = _mm256_blendv_ps(_mm256_set1_ps(WIDE), _mm256_set1_ps(FINE), is_fine);
-    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 size = _mm256_blendv_ps(_mm256_set1_ps(soft.squares[1].size), fine_size, is_fine);
     const auto cell = [&](const __m256 v, __m256 *first) {
         const __m256 end = _mm256_sub_ps(size, one);
         const __m256 inside = _mm256_min_ps(_mm256_max_ps(v, _mm256_setzero_ps()), end);
@@ -213,7 +213,7 @@ __always_inline __m256 soft_shadows_on_ground(const soft_lookup_t &soft, const u
     __m256 x0, z0;
     const __m256 fx = cell(_mm256_blendv_ps(wide_x, fine_x, is_fine), &x0);
     const __m256 fz = cell(_mm256_blendv_ps(wide_z, fine_z, is_fine), &z0);
-    const __m256 start = _mm256_andnot_ps(is_fine, _mm256_set1_ps(FINE * FINE));
+    const __m256 start = _mm256_andnot_ps(is_fine, _mm256_mul_ps(fine_size, fine_size));
     const __m256i first = _mm256_cvttps_epi32(_mm256_add_ps(_mm256_fmadd_ps(z0, size, x0), start));
 
     // two values next to each other are 32 bits

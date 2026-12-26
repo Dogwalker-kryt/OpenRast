@@ -100,6 +100,10 @@ Each version's section is also the text of its GitHub release.
   moment for a picture. In the library `mesh_load()` fills an `animation_t`, `animation_sample()` gives a `pose_t` for any moment,
   and `renderer_t::pose_mesh()` puts the mesh into it on all threads, which takes 0.1 ms for a robot with 34,000 vertices.
   Without them models used to show unbent, some in pieces; now they are at least in the pose the file has them in
+- Models that move have soft shadows and bounced light in every frame, `SOFT_SHADOWS_QUICK` for `soft_shadows_aim()` in the
+  library. That takes 2 to 15 ms on 4 cores for models with up to 170,000 triangles: they are looked at from 32 directions, the
+  grid is coarser, and how much light surfaces give each other is a guess, the same everywhere on the model. When the model stops
+  in the window the fine ones take over. If quick ones take longer than 33 ms too it has none there until it stops
 - Textures that end at their edges or get mirrored there instead of repeating, and pixel art whose texels stay squares up
   close, with smooth edges between them: the samplers of glTF files (`wrapS`, `wrapT`, and `magFilter` `NEAREST`) and
   `-clamp on` in MTL files. In the library every texture of a `material_t` has its `texture_sampler_t`

@@ -184,6 +184,7 @@ if(OPENRAST_BUILD_TESTS)
         tests/test_blended.cpp
         tests/test_unlit.cpp
         tests/test_tile_shares.cpp
+        tests/test_application.cpp
     )
     target_compile_options(openrast_tests PRIVATE ${OPENRAST_COMPILE_OPTIONS})
     target_link_libraries(openrast_tests PRIVATE openrast::core)

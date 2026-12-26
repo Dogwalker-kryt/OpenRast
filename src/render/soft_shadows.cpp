@@ -24,9 +24,21 @@ void soft_shadows_work_deleter_t::operator()(soft_shadows_work_t *work) const {
 
 namespace {
 
-// the grid has this many points along the longest side of the box, and a few around it: surfaces look up the points next to
-// them on their side
-constexpr int GRID_SIZE = 64;
+/**
+ * @brief how finely everything gets computed
+ */
+struct sizes_t {
+    int grid;                       // points along the longest side of the box, with those around it
+    int map;                        // see soft_shadows_work_t::map_size
+    uint32_t squares[SOFT_SQUARES]; // values per side of the squares of the ground, multiples of 8
+    size_t triangles, pieces;       // a part of the meshes has at most so many triangles, and not many more pieces of them
+};
+constexpr sizes_t sizes_of(const soft_shadows_quality_t quality) {
+    if (quality == SOFT_SHADOWS_QUICK) return {40, 128, {128, 64}, 1024, 1024};
+    return {64, 256, {256, 128}, 4096, 8192};
+}
+
+// the grid has a few points around the box: surfaces look up the points next to them on their side
 constexpr int GRID_ROOM = 2;
 // how far the squares of the ground go beyond the box, in longest sides of it
 constexpr float SQUARE_ROOM[SOFT_SQUARES] = {0.175f, 1.5f};
@@ -50,7 +62,10 @@ constexpr float MAP_ROOM = 2.0f;
 constexpr int TAPS = 6;
 
 constexpr float TILT_COS = SOFT_TILT_COS, TILT_SIN = SOFT_TILT_SIN;
-constexpr size_t NORMALS = SOFT_NORMALS, PLACE_FLOATS = SOFT_PLACE_FLOATS, PLACE_SUMS = SOFT_PLACE_SUMS;
+constexpr size_t NORMALS = SOFT_NORMALS, PLACE_FLOATS = SOFT_PLACE_FLOATS;
+
+// about so many pieces of the surfaces say how much light they give back on average, see soft_guess_bounces()
+constexpr size_t SAMPLES = 1024;
 
 bool finite(const vec3f_t v) {
     return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
@@ -60,11 +75,13 @@ bool finite(const vec3f_t v) {
  * @brief draws the triangles of a mesh without cutouts into the depth map of a direction, 8 at a time
  * @param count how many of them
  * @param to_texel world space -> texel x and y, and depth
+ * @param depth map_size * map_size
  * @note most triangles are about as big as a texel here. those with up to SMALL x SMALL texel centers in the box around them
  *       get tested right away, only the others go through the rasterizer. nothing has to be clipped, the map shows all there is
  */
-void draw_opaque(const mesh_t &mesh, const uint32_t *indexes, const size_t count, const mat4f_t &to_texel, const mat4f_t &model_matrix, float *depth) {
-    constexpr float SMALL = 5.0f, SIZE = static_cast<float>(SOFT_MAP_SIZE);
+void draw_opaque(const mesh_t &mesh, const uint32_t *indexes, const size_t count, const mat4f_t &to_texel, const mat4f_t &model_matrix, float *depth, const int map_size) {
+    constexpr float SMALL = 5.0f;
+    const float size = static_cast<float>(map_size);
     const vec3f_t *positions = mesh.positions.data();
     const __m128i three = _mm_setr_epi32(-1, -1, -1, 0);
     const __m256 zero = _mm256_setzero_ps(), one = _mm256_set1_ps(1.0f), half = _mm256_set1_ps(0.5f);
@@ -118,7 +135,7 @@ void draw_opaque(const mesh_t &mesh, const uint32_t *indexes, const size_t count
         if (any == 0) continue;
 
         const __m256 width = _mm256_sub_ps(right, left), height = _mm256_sub_ps(bottom, top);
-        const __m256 in_map = _mm256_and_ps(_mm256_cmp_ps(_mm256_min_ps(left, top), zero, _CMP_GE_OQ), _mm256_cmp_ps(_mm256_max_ps(right, bottom), _mm256_set1_ps(SIZE - 1.0f), _CMP_LE_OQ));
+        const __m256 in_map = _mm256_and_ps(_mm256_cmp_ps(_mm256_min_ps(left, top), zero, _CMP_GE_OQ), _mm256_cmp_ps(_mm256_max_ps(right, bottom), _mm256_set1_ps(size - 1.0f), _CMP_LE_OQ));
         const __m256 small = _mm256_and_ps(_mm256_and_ps(seen, in_map), _mm256_cmp_ps(_mm256_max_ps(width, height), _mm256_set1_ps(SMALL - 1.0f), _CMP_LE_OQ));
         const int few = _mm256_movemask_ps(small);
         if (few != 0) {
@@ -127,7 +144,7 @@ void draw_opaque(const mesh_t &mesh, const uint32_t *indexes, const size_t count
             const __m256 z1 = _mm256_mul_ps(_mm256_sub_ps(z[1], z[0]), per_area), z2 = _mm256_mul_ps(_mm256_sub_ps(z[2], z[0]), per_area);
             const __m256 negative = _mm256_and_ps(area, _mm256_set1_ps(-0.0f));
             const __m256 first_x = _mm256_sub_ps(_mm256_add_ps(left, half), x[0]), first_y = _mm256_sub_ps(_mm256_add_ps(top, half), y[0]);
-            const __m256 corner = _mm256_fmadd_ps(top, _mm256_set1_ps(SIZE), left);
+            const __m256 corner = _mm256_fmadd_ps(top, _mm256_set1_ps(size), left);
             alignas(32) float sizes[2][8];
             _mm256_store_ps(sizes[0], _mm256_and_ps(width, small));
             _mm256_store_ps(sizes[1], _mm256_and_ps(height, small));
@@ -146,7 +163,7 @@ void draw_opaque(const mesh_t &mesh, const uint32_t *indexes, const size_t count
                     alignas(32) float depths[8];
                     alignas(32) int32_t texels[8];
                     _mm256_store_ps(depths, _mm256_fmadd_ps(e20, z1, _mm256_fmadd_ps(e01, z2, z[0])));
-                    _mm256_store_si256(reinterpret_cast<__m256i *>(texels), _mm256_cvttps_epi32(_mm256_add_ps(corner, _mm256_set1_ps(row * SIZE + column))));
+                    _mm256_store_si256(reinterpret_cast<__m256i *>(texels), _mm256_cvttps_epi32(_mm256_add_ps(corner, _mm256_set1_ps(row * size + column))));
                     for (; inside != 0; inside &= inside - 1) {
                         const int lane = __builtin_ctz(static_cast<unsigned>(inside));
                         float &stored = depth[texels[lane]];
@@ -169,12 +186,12 @@ void draw_opaque(const mesh_t &mesh, const uint32_t *indexes, const size_t count
             raster_triangle_t<0> tri;
             for (int k = 0; k < 3; ++k) set_raster_vertex(tri, k, {corners[k][0][lane], corners[k][1][lane], corners[k][2][lane], 1.0f});
             const double exact = openrast::simd::triangle_area_exact(tri.x[0], tri.y[0], tri.x[1], tri.y[1], tri.x[2], tri.y[2]);
-            constexpr pixel_rect_t MAP = {0, 0, SOFT_MAP_SIZE - 1, SOFT_MAP_SIZE - 1};
+            const pixel_rect_t map = {0, 0, map_size - 1, map_size - 1};
             pixel_rect_t bounds;
-            if (!(std::fabs(exact) > 0.0) || !openrast::simd::triangle_pixel_bounds(tri.x[0], tri.y[0], tri.x[1], tri.y[1], tri.x[2], tri.y[2], MAP, &bounds, 0.0f)) {
+            if (!(std::fabs(exact) > 0.0) || !openrast::simd::triangle_pixel_bounds(tri.x[0], tri.y[0], tri.x[1], tri.y[1], tri.x[2], tri.y[2], map, &bounds, 0.0f)) {
                 continue;
             }
-            openrast::simd::fill_triangle_shaded<1>({nullptr, depth, SOFT_MAP_SIZE, 0}, tri, static_cast<float>(exact), bounds, MAP, depth_only_shader_t{});
+            openrast::simd::fill_triangle_shaded<1>({nullptr, depth, static_cast<size_t>(map_size), 0}, tri, static_cast<float>(exact), bounds, map, depth_only_shader_t{});
         }
     }
 }
@@ -254,7 +271,8 @@ struct cone_t {
         const __m256 front = _mm256_cmp_ps(plane.along, zero, _CMP_GT_OQ);
         const __m256 far = coordinate(to_texel[2], -view.bias);
         const __m256 spreads = _mm256_set1_ps(view.spread);
-        const __m256 end = _mm256_set1_ps(static_cast<float>(SOFT_MAP_SIZE - 1));
+        const __m256 end = _mm256_set1_ps(static_cast<float>(view.size - 1));
+        const __m128i row_bits = _mm_cvtsi32_si128(__builtin_ctz(static_cast<unsigned>(view.size)));
         const auto texel = [&](const __m256 at) { return _mm256_cvttps_epi32(_mm256_min_ps(_mm256_max_ps(at, zero), end)); }; // max(nan, 0) is 0
 
         // the cone is this wide where the meshes begin
@@ -278,10 +296,9 @@ struct cone_t {
 
         // what is in the way at one tap, and how far it is from the place. there is nothing in the texels of the border
         const auto look = [&](const tap_t &tap, const __m256 radius, __m256 *distance) {
-            static_assert(SOFT_MAP_SIZE == 1 << 8, "a row is 8 bits");
             const __m256i column = texel(_mm256_fmadd_ps(radius, _mm256_set1_ps(tap.x), u));
             const __m256i row = texel(_mm256_fmadd_ps(radius, _mm256_set1_ps(tap.y), v));
-            *distance = _mm256_sub_ps(far, _mm256_castsi256_ps(openrast::simd::load8(depth, _mm256_add_epi32(_mm256_slli_epi32(row, 8), column))));
+            *distance = _mm256_sub_ps(far, _mm256_castsi256_ps(openrast::simd::load8(depth, _mm256_add_epi32(_mm256_sll_epi32(row, row_bits), column))));
             const __m256 in_front = _mm256_cmp_ps(*distance, zero, _CMP_GT_OQ);
             const __m256 height = _mm256_fmadd_ps(h[0], _mm256_cvtepi32_ps(column), _mm256_fmadd_ps(h[1], _mm256_cvtepi32_ps(row), _mm256_fmadd_ps(h[2], *distance, h[3])));
             // only what lies in the cone at its distance (or not far beside it), else a surface the light grazes would find
@@ -352,16 +369,18 @@ std::vector<uint32_t> without_ground(const soft_shadows_t &soft, const placed_me
 
 /**
  * @brief cuts the triangles of the meshes into parts that take about the same time: with a few big ones or many small ones
+ * @param all_pieces how many pieces they all have together
  */
-std::vector<soft_part_t> cut_parts(const soft_shadows_t &soft, thread_pool_t *pool) {
-    constexpr size_t TRIANGLES = 4096, PIECES = 8192;
+std::vector<soft_part_t> cut_parts(const soft_shadows_t &soft, thread_pool_t *pool, size_t *all_pieces) {
     const soft_shadows_work_t &work = *soft.work;
+    const size_t TRIANGLES = sizes_of(work.quality).triangles, PIECES = sizes_of(work.quality).pieces;
     std::vector<soft_part_t> all;
     for (size_t m = 0; m < work.meshes.size(); ++m) {
         const size_t count = work.meshes[m].mesh->triangle_count();
         for (size_t first = 0; first < count; first += TRIANGLES) all.push_back({m, first, std::min(first + TRIANGLES, count)});
     }
     std::vector<std::vector<soft_part_t>> cut(all.size());
+    std::vector<size_t> counts(all.size(), 0);
     pool->parallel_for(all.size(), [&](const size_t i, unsigned) {
         soft_part_t part = all[i];
         const uint32_t *indexes = soft_indexes(work, part.mesh);
@@ -371,12 +390,18 @@ std::vector<soft_part_t> cut_parts(const soft_shadows_t &soft, thread_pool_t *po
             if (pieces < PIECES) continue;
             cut[i].push_back({part.mesh, part.first, t + 1});
             part.first = t + 1;
+            counts[i] += pieces;
             pieces = 0;
         }
+        counts[i] += pieces;
         if (part.first < part.last) cut[i].push_back(part);
     });
     std::vector<soft_part_t> parts;
-    for (const std::vector<soft_part_t> &some : cut) parts.insert(parts.end(), some.begin(), some.end());
+    *all_pieces = 0;
+    for (size_t i = 0; i < all.size(); ++i) {
+        parts.insert(parts.end(), cut[i].begin(), cut[i].end());
+        *all_pieces += counts[i];
+    }
     return parts;
 }
 
@@ -394,6 +419,7 @@ struct cell_users_t {
 struct part_users_t {
     std::vector<soft_found_t<soft_users_t>> users; // one layer of points after the other, along z
     std::vector<uint32_t> ends;                    // of the layers
+    std::vector<soft_piece_t> samples;             // see soft_shadows_work_t
 };
 
 /**
@@ -450,10 +476,11 @@ size_t join_users(soft_users_t *users, size_t count) {
 } // namespace
 
 bool soft_shadows_aim(soft_shadows_t *soft, const placed_mesh_t *meshes, const size_t mesh_count, const float ground, const render_settings_t &settings,
-                      const uint32_t directions, const uint32_t bounces) {
+                      const uint32_t directions, const uint32_t bounces, const soft_shadows_quality_t quality) {
     *soft = {};
     soft->work.reset(new soft_shadows_work_t);
     soft_shadows_work_t &work = *soft->work;
+    const sizes_t sizes = sizes_of(quality);
     constexpr float FAR = std::numeric_limits<float>::max();
     vec3f_t low = {FAR, FAR, FAR}, high = {-FAR, -FAR, -FAR};
     for (size_t i = 0; i < mesh_count; ++i) {
@@ -476,7 +503,7 @@ bool soft_shadows_aim(soft_shadows_t *soft, const placed_mesh_t *meshes, const s
     work.half = {(high.x - low.x) * 0.5f, (high.y - low.y) * 0.5f, (high.z - low.z) * 0.5f};
 
     constexpr float ROOM = static_cast<float>(GRID_ROOM);
-    soft->step = longest / static_cast<float>(GRID_SIZE - 1 - 2 * GRID_ROOM);
+    soft->step = longest / static_cast<float>(sizes.grid - 1 - 2 * GRID_ROOM);
     soft->low = {low.x - ROOM * soft->step, low.y - ROOM * soft->step, low.z - ROOM * soft->step};
     const auto points = [&](const float side) { return static_cast<uint32_t>(std::ceil(side / soft->step)) + 1 + 2 * GRID_ROOM; };
     soft->size[0] = points(high.x - low.x);
@@ -488,7 +515,11 @@ bool soft_shadows_aim(soft_shadows_t *soft, const placed_mesh_t *meshes, const s
     work.directions = soft_pick_directions(environment, turn, std::clamp(directions, SOFT_SHADOWS_MIN_DIRECTIONS, SOFT_SHADOWS_MAX_DIRECTIONS));
     work.from_above = work.directions.size();
     work.culling = settings.culling;
+    work.quality = quality;
+    work.map_size = sizes.map;
     work.bounces = std::min(bounces, SOFT_SHADOWS_MAX_BOUNCES);
+    work.guess = quality == SOFT_SHADOWS_QUICK && work.bounces > 0;
+    work.kinds = work.guess ? 3 : 2;
     if (work.bounces > 0) {
         work.environment.irradiance = environment.irradiance;
         work.brightness = settings.environment_brightness;
@@ -511,7 +542,7 @@ bool soft_shadows_aim(soft_shadows_t *soft, const placed_mesh_t *meshes, const s
     for (int i = 0; i < SOFT_SQUARES; ++i) {
         soft_square_t &square = soft->squares[i];
         const float half = std::max(work.half.x, work.half.z) + SQUARE_ROOM[i] * reach;
-        square = {work.center.x - half, work.center.z - half, 2.0f * half / static_cast<float>(SOFT_SQUARE_SIZES[i] - 1)};
+        square = {work.center.x - half, work.center.z - half, 2.0f * half / static_cast<float>(sizes.squares[i] - 1), sizes.squares[i]};
     }
 
     // the light from below is what level ground makes of all the light that there is for it
@@ -532,16 +563,14 @@ bool soft_shadows_aim(soft_shadows_t *soft, const placed_mesh_t *meshes, const s
     if (!(sun > 0.0f) || !std::isfinite(all)) return true;
     work.sun_share = std::min(sun / all, 1.0f);
     work.around_share = std::clamp(gray(level.around) / all, 0.0f, 1.0f);
-    work.sun.resize(SOFT_GROUND_VALUES);
+    work.sun.resize(soft_ground_values(*soft));
     const shadow8_t shadow = shadow_lookup(*map, mat4f_identity(), nullptr, nullptr);
     const mat4f_t &m = map->world_to_texel;
     uint16_t *values = work.sun.data();
-    for (int i = 0; i < SOFT_SQUARES; ++i) {
-        const soft_square_t &square = soft->squares[i];
-        const uint32_t size = SOFT_SQUARE_SIZES[i];
-        for (uint32_t row = 0; row < size; ++row) {
+    for (const soft_square_t &square : soft->squares) {
+        for (uint32_t row = 0; row < square.size; ++row) {
             const float z = square.z + square.step * static_cast<float>(row);
-            for (uint32_t column = 0; column < size; column += 8, values += 8) {
+            for (uint32_t column = 0; column < square.size; column += 8, values += 8) {
                 const __m256 x = _mm256_fmadd_ps(_mm256_add_ps(_mm256_set1_ps(static_cast<float>(column)), _mm256_setr_ps(0, 1, 2, 3, 4, 5, 6, 7)),
                                                  _mm256_set1_ps(square.step), _mm256_set1_ps(square.x));
                 const auto coordinate = [&](const int r) { return _mm256_fmadd_ps(x, _mm256_set1_ps(m.m[r][0]), _mm256_set1_ps(m.m[r][1] * ground + m.m[r][2] * z + m.m[r][3])); };
@@ -563,11 +592,12 @@ soft_view_t soft_view(const soft_shadows_work_t &work, const vec3f_t direction, 
     const auto reach = [&work](const vec3f_t axis) { return std::fabs(axis.x) * work.half.x + std::fabs(axis.y) * work.half.y + std::fabs(axis.z) * work.half.z; };
     // a box can be flat, but not the view
     const float least = 1e-3f * std::max({work.half.x, work.half.y, work.half.z});
-    constexpr float SIZE = static_cast<float>(SOFT_MAP_SIZE);
-    const float side = std::max({reach(x), reach(y), least}) * (SIZE / (SIZE - 2.0f * MAP_ROOM));
+    const float size = static_cast<float>(work.map_size);
+    const float side = std::max({reach(x), reach(y), least}) * (size / (size - 2.0f * MAP_ROOM));
     const float deep = std::max(reach(z), least) * 1.01f;
 
     soft_view_t view{};
+    view.size = work.map_size;
     const auto row = [&work](float *out, const vec3f_t axis, const float scale) {
         out[0] = axis.x * scale;
         out[1] = axis.y * scale;
@@ -582,12 +612,12 @@ soft_view_t soft_view(const soft_shadows_work_t &work, const vec3f_t direction, 
     // texels as the rasterizer counts pixels: x to the right, y down
     for (int c = 0; c < 4; ++c) {
         const float one = c == 3 ? 1.0f : 0.0f;
-        view.world_to_texel.m[0][c] = (view.view_projection.m[0][c] + one) * (SIZE * 0.5f);
-        view.world_to_texel.m[1][c] = (one - view.view_projection.m[1][c]) * (SIZE * 0.5f);
+        view.world_to_texel.m[0][c] = (view.view_projection.m[0][c] + one) * (size * 0.5f);
+        view.world_to_texel.m[1][c] = (one - view.view_projection.m[1][c]) * (size * 0.5f);
         view.world_to_texel.m[2][c] = view.view_projection.m[2][c];
         view.world_to_texel.m[3][c] = one;
     }
-    const float texel = 2.0f * side / SIZE;
+    const float texel = 2.0f * side / size;
     view.spread = radius * deep / texel;
     view.bias = 0.5f * texel / deep;
     view.reach_x = reach(x) / texel;
@@ -612,6 +642,7 @@ void find_users(const soft_shadows_t &soft, const soft_part_t &part, std::vector
     hide_sides(frame, work.culling, false);
     const uint32_t row = soft.size[0], layer = row * soft.size[1], layers = soft.size[2];
 
+    size_t to_sample = work.sample_step / 2; // so many more pieces until the next one
     // close pieces of the surfaces look up the same cells, so what they add to its 8 corners gets collected first
     std::vector<soft_found_t<cell_users_t>> cells;
     struct {
@@ -624,6 +655,11 @@ void find_users(const soft_shadows_t &soft, const soft_part_t &part, std::vector
         const vec3f_t n = piece.normal;
         const float off = std::fabs(n.x) + std::fabs(n.y) + std::fabs(n.z);
         const uint8_t sides = frame.sides ? frame.sides[piece.triangle] : frame.common_sides;
+        if (work.guess && to_sample-- == 0) {
+            to_sample = work.sample_step - 1;
+            out->samples.push_back(piece);
+            if (sides & frame.hidden[0]) out->samples.back().normal = scaled(n, -1.0f);
+        }
         for (size_t s = 0; s < 2; ++s) {
             if (sides & frame.hidden[s]) continue;
             const vec3f_t facing = s == 0 ? n : scaled(n, -1.0f), flat = s == 0 ? piece.flat : scaled(piece.flat, -1.0f);
@@ -684,7 +720,9 @@ size_t soft_find_places(soft_shadows_t *soft, thread_pool_t *pool, const size_t 
     const size_t layers = soft->size[2], layer = size_t{soft->size[0]} * soft->size[1], count = layer * layers;
     if (work.done == 0) {
         for (const placed_mesh_t &m : work.meshes) work.indexes.push_back(std::isfinite(soft->ground) ? without_ground(*soft, m) : std::vector<uint32_t>());
-        work.parts = cut_parts(*soft, pool);
+        size_t pieces = 0;
+        work.parts = cut_parts(*soft, pool, &pieces);
+        work.sample_step = std::max<size_t>(pieces / SAMPLES, 1);
         work.first_users.assign(count, SOFT_NOTHING);
         work.users.resize(layers);
     }
@@ -707,6 +745,7 @@ size_t soft_find_places(soft_shadows_t *soft, thread_pool_t *pool, const size_t 
             }
         }
     });
+    for (const part_users_t &part : found) work.samples.insert(work.samples.end(), part.samples.begin(), part.samples.end());
     work.done += parts;
     if (work.done < work.parts.size()) return most;
 
@@ -766,7 +805,7 @@ size_t soft_find_places(soft_shadows_t *soft, thread_pool_t *pool, const size_t 
 }
 
 void soft_look(const soft_shadows_work_t &work, const soft_view_t &view, soft_looker_t *looker) {
-    looker->depth.assign(static_cast<size_t>(SOFT_MAP_SIZE) * SOFT_MAP_SIZE, INFINITY);
+    looker->depth.assign(static_cast<size_t>(view.size) * static_cast<size_t>(view.size), INFINITY);
     for (size_t i = 0; i < work.meshes.size(); ++i) {
         const mesh_t &mesh = *work.meshes[i].mesh;
         const uint32_t *indexes = soft_indexes(work, i);
@@ -775,18 +814,18 @@ void soft_look(const soft_shadows_work_t &work, const soft_view_t &view, soft_lo
         size_t first = 0;
         if (!cutouts) {
             first = mesh.solid_triangles();
-            draw_opaque(mesh, indexes, first, view.world_to_texel, work.meshes[i].model_matrix, looker->depth.data());
+            draw_opaque(mesh, indexes, first, view.world_to_texel, work.meshes[i].model_matrix, looker->depth.data(), view.size);
             while (first < mesh.triangle_count() && first < mesh.triangle_sides.size() && mesh.triangle_sides[first] & SIDE_NO_SHADOW) ++first;
             if (first == mesh.triangle_count()) continue;
         }
         render_scratch_t &scratch = looker->scratch;
         scratch.screen.resize(mesh.vertex_count());
         scratch.outcodes.resize(mesh.vertex_count());
-        frame_t frame = make_depth_frame(mesh, view.view_projection, work.meshes[i].model_matrix, looker->depth.data(), SOFT_MAP_SIZE, &scratch);
+        frame_t frame = make_depth_frame(mesh, view.view_projection, work.meshes[i].model_matrix, looker->depth.data(), static_cast<uint32_t>(view.size), &scratch);
         frame.indexes = indexes;
         scratch.all_outcodes = transform_vertices(frame, false, &scratch, 0, mesh.vertex_count());
         const auto draw = [&](const auto &policy) {
-            direct_sink_t<std::decay_t<decltype(policy)>> sink{frame, policy, {0, 0, SOFT_MAP_SIZE - 1, SOFT_MAP_SIZE - 1}, scratch.screen.data()};
+            direct_sink_t<std::decay_t<decltype(policy)>> sink{frame, policy, {0, 0, view.size - 1, view.size - 1}, scratch.screen.data()};
             walk_triangles(frame, policy, first, mesh.triangle_count(), sink);
         };
         if (cutouts) {
@@ -802,7 +841,7 @@ namespace {
 /**
  * @brief adds the light from a direction that doesn't get to the places
  * @param looker after soft_look()
- * @param sums PLACE_SUMS for each group of soft_shadows_work_t::places
+ * @param sums those of all groups of soft_shadows_work_t::places
  */
 void shade_places(const soft_shadows_t &soft, const soft_view_t &view, const soft_direction_t &direction, const soft_looker_t &looker, int32_t *sums) {
     const soft_shadows_work_t &work = *soft.work;
@@ -815,7 +854,7 @@ void shade_places(const soft_shadows_t &soft, const soft_view_t &view, const sof
     const __m256 light = _mm256_set1_ps(direction.light * whole.light);
     const __m256 size = _mm256_set1_ps(direction.size * whole.size);
     const __m256 zero = _mm256_setzero_ps(), sign = _mm256_set1_ps(-0.0f);
-    for (size_t i = 0; i < work.places.size() / PLACE_FLOATS; ++i, sums += PLACE_SUMS) {
+    for (size_t i = 0; i < work.places.size() / PLACE_FLOATS; ++i, sums += work.kinds * NORMALS * 8) {
         const float *group = &work.places[i * PLACE_FLOATS];
         const __m256 normal[3] = {_mm256_loadu_ps(group + 24), _mm256_loadu_ps(group + 32), _mm256_loadu_ps(group + 40)};
         const __m256 along = _mm256_fmadd_ps(normal[0], _mm256_set1_ps(d.x), _mm256_fmadd_ps(normal[1], _mm256_set1_ps(d.y), _mm256_mul_ps(normal[2], _mm256_set1_ps(d.z))));
@@ -834,6 +873,7 @@ void shade_places(const soft_shadows_t &soft, const soft_view_t &view, const sof
         const __m256 x = _mm256_fnmadd_ps(back, normal[0], _mm256_loadu_ps(group)), y = _mm256_fnmadd_ps(back, normal[1], _mm256_loadu_ps(group + 8)),
                      z = _mm256_fnmadd_ps(back, normal[2], _mm256_loadu_ps(group + 16));
         __m256 blocked = cone.blocked(x, y, z, plane);
+        const __m256 by_surfaces = blocked;
         if (from_ground) {
             // where the direction meets the ground. a place below it is looked up by surfaces that face down right above it
             const __m256 above = _mm256_max_ps(_mm256_sub_ps(y, _mm256_set1_ps(soft.ground)), zero);
@@ -855,6 +895,8 @@ void shade_places(const soft_shadows_t &soft, const soft_view_t &view, const sof
             soft_add(sums + n * 8, _mm256_mul_ps(missing, light));
             soft_add(sums + (NORMALS + n) * 8, _mm256_mul_ps(missing, size));
         }
+        if (!work.guess) continue;
+        for (size_t n = 0; n < NORMALS; ++n) soft_add(sums + (2 * NORMALS + n) * 8, _mm256_mul_ps(_mm256_mul_ps(by_surfaces, cosines[n]), size));
     }
 }
 
@@ -864,11 +906,15 @@ void shade_places(const soft_shadows_t &soft, const soft_view_t &view, const sof
 void finish_points(soft_shadows_t *soft, thread_pool_t *pool) {
     soft_shadows_work_t &work = *soft->work;
     const soft_whole_t whole = soft_whole(work);
-    const size_t groups = work.places.size() / PLACE_FLOATS;
-    soft->points.assign(size_t{soft->size[0]} * soft->size[1] * soft->size[2] * SOFT_POINT_NUMBERS, 0.0f);
+    const size_t groups = work.places.size() / PLACE_FLOATS, points = size_t{soft->size[0]} * soft->size[1] * soft->size[2];
+    soft->points.assign(points * SOFT_POINT_NUMBERS, 0.0f);
     for (size_t i = 0; i < soft->points.size(); i += 4) soft->points[i] = 1.0f; // all the light
-    if (work.bounces > 0) work.shares.resize(groups * NORMALS * 8);
-    std::vector<soft_fit_t> fits(2 * groups * 8); // of all places by the light, then evenly
+    if (work.guess) {
+        soft->bounced.assign(points * SOFT_BOUNCED_NUMBERS, 0.0f);
+    } else if (work.bounces > 0) {
+        work.shares.resize(groups * NORMALS * 8);
+    }
+    std::vector<soft_fit_t> fits(work.kinds * groups * 8); // the first kind of all places, then the second one
 
     constexpr size_t BLOCK = 64;
     pool->parallel_for((groups + BLOCK - 1) / BLOCK, [&](const size_t block, unsigned) {
@@ -887,15 +933,15 @@ void finish_points(soft_shadows_t *soft, thread_pool_t *pool) {
                 }
             }
 
-            alignas(32) float share[2][NORMALS][8];
-            for (size_t part = 0; part < 2; ++part) {
+            alignas(32) float share[3][NORMALS][8];
+            for (size_t kind = 0; kind < work.kinds; ++kind) {
                 for (size_t n = 0; n < NORMALS; ++n) {
-                    const __m256 blocked = _mm256_cvtepi32_ps(soft_sum(work.blocked, g * PLACE_SUMS + (part * NORMALS + n) * 8));
-                    const __m256 missing = _mm256_div_ps(blocked, _mm256_max_ps(all[part][n], _mm256_set1_ps(1.0f)));
-                    _mm256_store_ps(share[part][n], _mm256_max_ps(_mm256_sub_ps(_mm256_set1_ps(1.0f), missing), _mm256_setzero_ps()));
+                    const __m256 blocked = _mm256_cvtepi32_ps(soft_sum(work.blocked, ((g * work.kinds + kind) * NORMALS + n) * 8));
+                    const __m256 missing = _mm256_div_ps(blocked, _mm256_max_ps(all[std::min<size_t>(kind, 1)][n], _mm256_set1_ps(1.0f)));
+                    _mm256_store_ps(share[kind][n], _mm256_max_ps(_mm256_sub_ps(_mm256_set1_ps(1.0f), missing), _mm256_setzero_ps()));
                 }
             }
-            if (work.bounces > 0) {
+            if (!work.shares.empty()) {
                 for (size_t n = 0; n < NORMALS; ++n) {
                     for (size_t lane = 0; lane < 8; ++lane) work.shares[(g * NORMALS + n) * 8 + lane] = 1.0f - share[1][n][lane];
                 }
@@ -903,10 +949,10 @@ void finish_points(soft_shadows_t *soft, thread_pool_t *pool) {
             for (size_t lane = 0; lane < 8; ++lane) {
                 const size_t place = g * 8 + lane;
                 if (work.place_points[place] == SOFT_NOTHING) continue;
-                for (size_t part = 0; part < 2; ++part) {
+                for (size_t kind = 0; kind < work.kinds; ++kind) {
                     float v[NORMALS];
-                    for (size_t n = 0; n < NORMALS; ++n) v[n] = share[part][n][lane];
-                    fits[part * groups * 8 + place] = soft_fit(soft_normal(work, place), v, -1.0f, std::min(v[0] + 0.2f, 1.0f));
+                    for (size_t n = 0; n < NORMALS; ++n) v[n] = share[kind][n][lane];
+                    fits[kind * groups * 8 + place] = soft_fit(soft_normal(work, place), v, -1.0f, std::min(v[0] + 0.2f, 1.0f));
                 }
             }
         }
@@ -914,19 +960,25 @@ void finish_points(soft_shadows_t *soft, thread_pool_t *pool) {
     soft_for_points(work, pool, [&](const size_t first, const size_t count) {
         vec3f_t normals[SOFT_GROUPS];
         for (size_t i = 0; i < count; ++i) normals[i] = soft_normal(work, first + i);
-        for (size_t part = 0; part < 2; ++part) {
-            const soft_fit_t *some = &fits[part * groups * 8 + first];
+        for (size_t kind = 0; kind < work.kinds; ++kind) {
+            const soft_fit_t *some = &fits[kind * groups * 8 + first];
             const soft_fit_t fit = soft_join(some, normals, &work.place_weights[first], count);
             float least = 1.0f;
             for (size_t i = 0; i < count; ++i) least = std::min(least, some[i].start + vec3f_dot(some[i].slope, normals[i]));
             // where nothing is in the way surfaces that face a few degrees elsewhere have to keep all the light too
             const float start = fit.start + (least < 0.99999f ? 0.0f : 0.01f * std::sqrt(vec3f_dot(fit.slope, fit.slope)));
             const float numbers[4] = {start, fit.slope.x, fit.slope.y, fit.slope.z};
-            std::copy(numbers, numbers + 4, &soft->points[work.place_points[first] * SOFT_POINT_NUMBERS + part * 4]);
+            if (kind < 2) {
+                std::copy(numbers, numbers + 4, &soft->points[work.place_points[first] * SOFT_POINT_NUMBERS + kind * 4]);
+                continue;
+            }
+            // how much surfaces are in the way, until soft_guess_bounces() knows what light they give instead
+            for (size_t i = 0; i < SOFT_BOUNCED_NUMBERS; ++i) soft->bounced[work.place_points[first] * SOFT_BOUNCED_NUMBERS + i] = (i % 4 == 0 ? 1.0f : 0.0f) - numbers[i % 4];
         }
     });
 
     soft_fill_points<SOFT_POINT_NUMBERS>(*soft, &soft->points, pool);
+    if (work.guess) soft_fill_points<SOFT_BOUNCED_NUMBERS>(*soft, &soft->bounced, pool);
 }
 
 } // namespace
@@ -942,8 +994,8 @@ size_t soft_add_directions(soft_shadows_t *soft, thread_pool_t *pool, const size
         const soft_direction_t &direction = work.directions[work.done + item];
         soft_looker_t &looker = work.lookers[thread];
         std::vector<int32_t> &sums = work.blocked[thread];
-        const size_t on_places = work.places.size() / PLACE_FLOATS * PLACE_SUMS;
-        if (sums.empty()) sums.assign(on_places + (std::isfinite(soft->ground) ? SOFT_GROUND_VALUES : 0), 0);
+        const size_t on_places = soft_place_sums(work);
+        if (sums.empty()) sums.assign(on_places + soft_ground_values(*soft) * (work.guess ? 2 : 1), 0);
         const soft_view_t view = soft_view(work, direction.direction, direction.radius);
         soft_look(work, view, &looker);
         shade_places(*soft, view, direction, looker, sums.data());
@@ -956,7 +1008,8 @@ size_t soft_add_directions(soft_shadows_t *soft, thread_pool_t *pool, const size
     finish_points(soft, pool);
     work.lookers = {};
     work.blocked = {};
-    work.stage = work.bounces > 0 ? SOFT_SIDES : SOFT_DONE;
+    if (work.guess) soft_guess_bounces(soft, pool);
+    work.stage = work.bounces > 0 && !work.guess ? SOFT_SIDES : SOFT_DONE;
     work.done = 0;
     return count;
 }
@@ -1000,7 +1053,7 @@ level_light_t light_on_level(const environment_t &environment, const float brigh
 bool soft_shadows_ready(const soft_shadows_t &soft) {
     const size_t points = static_cast<size_t>(soft.size[0]) * soft.size[1] * soft.size[2];
     return soft.ready && soft.step > 0.0f && std::min({soft.size[0], soft.size[1], soft.size[2]}) >= 2 && soft.points.size() == points * SOFT_POINT_NUMBERS &&
-           (soft.ground_light.empty() || soft.ground_light.size() == SOFT_GROUND_VALUES);
+           (soft.ground_light.empty() || (std::min(soft.squares[0].size, soft.squares[1].size) >= 2 && soft.ground_light.size() == soft_ground_values(soft)));
 }
 
 soft_lookup_t soft_lookup(const soft_shadows_t &soft, const float turn) {
@@ -1018,7 +1071,7 @@ soft_lookup_t soft_lookup(const soft_shadows_t &soft, const float turn) {
     out.height = (soft.ground - soft.low.y) / soft.step;
     for (int i = 0; i < SOFT_SQUARES; ++i) {
         const soft_square_t &square = soft.squares[i];
-        out.squares[i] = {soft.step / square.step, (soft.low.x - square.x) / square.step, (soft.low.z - square.z) / square.step};
+        out.squares[i] = {soft.step / square.step, (soft.low.x - square.x) / square.step, (soft.low.z - square.z) / square.step, static_cast<float>(square.size)};
     }
     for (int i = 0; i < 2; ++i) {
         // some more steps than the grid has, so that the light changes slowly where the values get farther apart

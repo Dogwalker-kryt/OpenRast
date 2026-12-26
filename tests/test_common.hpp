@@ -119,3 +119,4 @@ void run_thread_pool_tests();
 void run_eights_tests();
 void run_visible_first_tests();
 void run_tile_share_tests();
+void run_application_tests();

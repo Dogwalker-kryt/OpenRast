@@ -60,7 +60,8 @@ inline void fuzz_render(const openrast::mesh_t &mesh, const uint8_t flags) {
             return triangle;
         }();
         const placed_mesh_t placed[] = {{&mesh, matrix}, {&far_away, mat4f_identity()}};
-        soft_shadows_aim(&soft, placed, 2, on_ground ? GROUND : -INFINITY, settings, SOFT_SHADOWS_MIN_DIRECTIONS, (flags >> 4) & 3);
+        soft_shadows_aim(&soft, placed, 2, on_ground ? GROUND : -INFINITY, settings, SOFT_SHADOWS_MIN_DIRECTIONS, (flags >> 4) & 3,
+                         (flags & 4) ? SOFT_SHADOWS_QUICK : SOFT_SHADOWS_FINE);
         while (!renderer.render_soft_shadows(&soft, 1 + flags % 7)) {}
         settings.soft_shadows = &soft;
     }

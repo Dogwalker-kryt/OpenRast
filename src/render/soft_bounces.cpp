@@ -336,8 +336,9 @@ vec3f_t direct_light(const soft_shadows_t &soft, const vec3f_t place, const vec3
             const float *x = work.sun_view.world_to_texel.m[0];
             const float off = 1.5f / std::sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]); // texels in world units
             const vec3f_t at = place_of(work.sun_view.world_to_texel, vec3f_add3(soft.low, scaled(place, soft.step), scaled(normal, off)));
-            const auto texel = [](const float v) { return static_cast<size_t>(std::clamp(v, 0.0f, static_cast<float>(SOFT_MAP_SIZE - 1))); };
-            if (work.sun_depth[texel(at.y) * SOFT_MAP_SIZE + texel(at.x)] < at.z - 2.0f * work.sun_view.bias) continue;
+            const int size = work.sun_view.size;
+            const auto texel = [size](const float v) { return static_cast<size_t>(std::clamp(v, 0.0f, static_cast<float>(size - 1))); };
+            if (work.sun_depth[texel(at.y) * static_cast<size_t>(size) + texel(at.x)] < at.z - 2.0f * work.sun_view.bias) continue;
         }
         sum = vec3f_add(sum, scaled(light.color, along));
     }
@@ -1416,6 +1417,110 @@ size_t soft_bounce(soft_shadows_t *soft, thread_pool_t *pool) {
     work.given.swap(given);
     if (--work.bounces == 0) work.stage = SOFT_DONE;
     return 1 + places / 4096;
+}
+
+void soft_guess_bounces(soft_shadows_t *soft, thread_pool_t *pool) {
+    soft_shadows_work_t &work = *soft->work;
+    constexpr size_t BLOCK = 64;
+    draw_sun(&work);
+    work.sides.assign(work.samples.size(), {});
+    const size_t blocks = (work.sides.size() + BLOCK - 1) / BLOCK;
+    pool->parallel_for(blocks, [&](const size_t block, unsigned) {
+        std::unique_ptr<look_t> look;
+        for (size_t i = block * BLOCK; i < std::min((block + 1) * BLOCK, work.sides.size()); ++i) {
+            const soft_piece_t &piece = work.samples[i];
+            const mesh_t &mesh = *work.meshes[piece.mesh].mesh;
+            if (!look || &look->mesh != &mesh) look.reset(new look_t(mesh));
+            vec3f_t color, glow;
+            if (!look->at(piece, &color, &glow)) continue;
+            work.sides[i] = {piece.area, piece.place, piece.normal, color, vec3f_add(glow, vec3f_mul(color, direct_light(*soft, piece.place, piece.normal))), 1.0f};
+        }
+    });
+    // what soft->bounced has so far isn't light, it says how much surfaces are in the way
+    std::vector<float> in_way;
+    in_way.swap(soft->bounced);
+    const std::vector<float> given = light_of_sides(*soft, pool);
+    in_way.swap(soft->bounced);
+
+    // a surface is seen by all others as much as it sees them. so what is in the way of the light is on average what all of them
+    // give back, each as much as others are in its own way, and of that light the same part goes on to the next ones every time.
+    // the ground sees the rest of them, if they face down
+    struct sums_t {
+        float seen = 0.0f, from_ground = 0.0f;
+        vec3f_t light = {}, goes_on = {}, light_down = {};
+    };
+    std::vector<sums_t> sums(blocks + 1); // and all of them
+    const soft_lookup_t lookup = soft_lookup(*soft, 0.0f);
+    pool->parallel_for(blocks, [&](const size_t block, unsigned) {
+        sums_t &sum = sums[block];
+        for (size_t first = block * BLOCK; first < std::min((block + 1) * BLOCK, work.sides.size()); first += 8) {
+            const size_t lanes = std::min<size_t>(work.sides.size() - first, 8);
+            alignas(32) float in[6][8] = {}, out[8];
+            for (size_t i = 0; i < lanes; ++i) {
+                const vec3f_t p = work.sides[first + i].place, n = work.sides[first + i].normal;
+                const float off = std::fabs(n.x) + std::fabs(n.y) + std::fabs(n.z); // like pbr_shade()
+                const float numbers[6] = {p.x + n.x * off, p.y + n.y * off, p.z + n.z * off, n.x, n.y, n.z};
+                for (size_t k = 0; k < 6; ++k) in[k][i] = numbers[k];
+            }
+            const soft_bounced8_t at = soft_bounced_at(lookup, soft_places(lookup, _mm256_load_ps(in[0]), _mm256_load_ps(in[1]), _mm256_load_ps(in[2])));
+            const __m256 *b = at.colors[0]; // all three are the same
+            const __m256 share = _mm256_fmadd_ps(b[1], _mm256_load_ps(in[3]), _mm256_fmadd_ps(b[2], _mm256_load_ps(in[4]), _mm256_fmadd_ps(b[3], _mm256_load_ps(in[5]), b[0])));
+            _mm256_store_ps(out, _mm256_min_ps(_mm256_max_ps(share, _mm256_setzero_ps()), _mm256_set1_ps(1.0f)));
+            for (size_t i = 0; i < lanes; ++i) {
+                const soft_side_t &side = work.sides[first + i];
+                const float *g = &given[(first + i) * 4];
+                const vec3f_t light = {g[0], g[1], g[2]};
+                const float seen = side.area * out[i], from_ground = side.area * (1.0f - out[i]) * 0.5f * (1.0f - side.normal.y);
+                sum.seen += seen;
+                sum.light = vec3f_add(sum.light, scaled(light, seen));
+                sum.goes_on = vec3f_add(sum.goes_on, scaled(side.color, seen * out[i]));
+                sum.from_ground += from_ground;
+                sum.light_down = vec3f_add(sum.light_down, scaled(light, from_ground));
+            }
+        }
+    });
+    sums_t &all = sums[blocks];
+    for (size_t i = 0; i < blocks; ++i) {
+        all.seen += sums[i].seen;
+        all.light = vec3f_add(all.light, sums[i].light);
+        all.goes_on = vec3f_add(all.goes_on, sums[i].goes_on);
+        all.from_ground += sums[i].from_ground;
+        all.light_down = vec3f_add(all.light_down, sums[i].light_down);
+    }
+    // the light of all bounces together, if the first one brings 1
+    const auto bounces = [&](const float goes_on) {
+        const float share = all.seen > 0.0f ? goes_on / all.seen : 0.0f;
+        float sum = 0.0f, light = 1.0f;
+        for (uint32_t i = 0; i < work.bounces; ++i, light *= share) sum += light;
+        return sum;
+    };
+    const vec3f_t factor = {bounces(all.goes_on.x), bounces(all.goes_on.y), bounces(all.goes_on.z)};
+
+    const vec3f_t mean = all.seen > 0.0f ? vec3f_mul(scaled(all.light, 1.0f / all.seen), factor) : vec3f_t{};
+    const __m256 red_green = _mm256_setr_ps(mean.x, mean.x, mean.x, mean.x, mean.y, mean.y, mean.y, mean.y);
+    pool->parallel_for(soft->size[2], [&](const size_t z, unsigned) {
+        const size_t layer = soft->bounced.size() / soft->size[2];
+        for (float *point = &soft->bounced[z * layer], *end = point + layer; point < end; point += SOFT_BOUNCED_NUMBERS) {
+            _mm256_storeu_ps(point, _mm256_mul_ps(_mm256_loadu_ps(point), red_green));
+            _mm_storeu_ps(point + 8, _mm_mul_ps(_mm_loadu_ps(point + 8), _mm_set1_ps(mean.z)));
+        }
+    });
+
+    if (!lookup.ground) return;
+    const vec3f_t below = all.from_ground > 0.0f ? vec3f_mul(scaled(all.light_down, 1.0f / all.from_ground), factor) : vec3f_t{};
+    soft->ground_bounced.resize(GROUND_PLACES * 4);
+    pool->parallel_for(GROUND_SIZE, [&](const size_t row, unsigned) {
+        const __m256 z = _mm256_set1_ps(ground_place(lookup.spread[1], row)), one = _mm256_set1_ps(1.0f);
+        float *out = &soft->ground_bounced[row * GROUND_SIZE * 4];
+        for (size_t first = 0; first < GROUND_SIZE; first += 8) {
+            alignas(32) float x[8], share[8];
+            for (size_t i = 0; i < 8; ++i) x[i] = ground_place(lookup.spread[0], first + i);
+            // where hardly any light gets to there is hardly any for the surfaces above it either
+            const __m256 open = soft_shadows_on_ground(lookup, work.ground_open.data(), _mm256_load_ps(x), z);
+            _mm256_store_ps(share, _mm256_mul_ps(_mm256_sub_ps(one, open), open));
+            for (size_t i = 0; i < 8; ++i, out += 4) _mm_storeu_ps(out, _mm_mul_ps(_mm_setr_ps(below.x, below.y, below.z, 0.0f), _mm_set1_ps(share[i])));
+        }
+    });
 }
 
 } // namespace render_detail

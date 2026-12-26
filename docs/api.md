@@ -124,7 +124,8 @@ renderer.render_mesh(fb, db, &mesh, &model_matrix, &camera, &settings, &backgrou
 - A model without anything that moves leaves the animation empty (`animation_t::empty()`), then `pose_mesh()` changes nothing.
 - Fit the camera once, not to every pose, or the model seems to stand still while everything else moves.
   `fit_model_matrix()` takes the pose the mesh is in at that moment.
-- Shadow maps and soft shadows show the pose they were made with. Draw a shadow map again after `pose_mesh()`.
+- Shadow maps and soft shadows show the pose they were made with. Do both again after `pose_mesh()`, soft shadows with
+  `SOFT_SHADOWS_QUICK`, see below.
 - To see a model twice in different poses, pose it, draw it, and do both again: `render_mesh()` is done with the mesh when it
   returns. A copy of the mesh works with the same `animation_t` too.
 
@@ -252,6 +253,21 @@ often light goes on from surface to surface (4, 0 for soft shadows alone).
 It takes a fraction of a second. A window can do a part of it per frame instead, `render_soft_shadows(&soft, 8)` for
 example, until that returns true; before that they don't show. To keep the old ones in the meantime, aim another
 `soft_shadows_t` and swap the two when it is done. Only `SHADE_PBR` and `render_background()` use them.
+
+A model that moves can't wait that long. `SOFT_SHADOWS_QUICK` as the last argument gives it new ones for every frame, in 2 to
+15 ms on 4 cores for models with up to 170,000 triangles:
+
+```cpp
+renderer.pose_mesh(animation, pose, &mesh);
+renderer.render_shadow_map(&shadow_map, &mesh, &model_matrix); // aimed before
+openrast::soft_shadows_aim(&soft, scene, 2, -0.6f, settings, openrast::SOFT_SHADOWS_QUICK_DIRECTIONS, openrast::SOFT_SHADOWS_BOUNCES,
+                           openrast::SOFT_SHADOWS_QUICK);
+renderer.render_soft_shadows(&soft);
+```
+
+The grid is coarser then, and how much light surfaces give each other is only a guess: what is in the way of the light from all
+around gives back the same light everywhere, as much as all surfaces do on average. So folds are about as bright as they should
+be, but a red wall doesn't make the white one next to it reddish. When the model stops, fine ones can take their place.
 
 ## Sky and background
 
