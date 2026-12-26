@@ -146,6 +146,8 @@ library and builds the example against it, and checks that OpenRast draws the sa
   what the environment does. Each of them alone throws a shadow of the right size at the right place, whose edges are as soft
   as the light from around that direction makes them, and a second, simple version of the shadows on the ground, one number at
   a time, gets the same ones.
+- The places where surfaces look up that light are found again by a second, simple version, one point after the other: for
+  plates that lie anywhere, some of them mirrored, with every kind of side that is never drawn.
 - In a closed room whose walls all glow, every place on them is as bright as a formula says, and looks like a room without
   walls in light of that brightness.
 - Nothing changes where nothing is in the way. A floor looks the same whether it is a mesh of its own, a part of the model

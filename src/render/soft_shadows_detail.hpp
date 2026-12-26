@@ -166,18 +166,26 @@ struct soft_found_t {
 };
 
 /**
- * @return the sums for surfaces that face to a side. they are 0 at first
+ * @return where in found the surfaces are that face to a side. their sums are 0 at first
  * @param first for every point or cell where the first of what was found for it is, SOFT_NOTHING = nowhere yet
  */
 template <typename T>
-T &soft_sums(std::vector<uint32_t> *first, std::vector<soft_found_t<T>> *found, const uint32_t number, const uint32_t facing) {
+uint32_t soft_find(std::vector<uint32_t> *first, std::vector<soft_found_t<T>> *found, const uint32_t number, const uint32_t facing) {
     uint32_t &begin = (*first)[number];
     for (uint32_t i = begin; i != SOFT_NOTHING; i = (*found)[i].next) {
-        if ((*found)[i].facing == facing) return (*found)[i].sums;
+        if ((*found)[i].facing == facing) return i;
     }
     found->push_back({number, facing, begin, {}});
     begin = static_cast<uint32_t>(found->size() - 1);
-    return found->back().sums;
+    return begin;
+}
+
+/**
+ * @return the sums of soft_find()
+ */
+template <typename T>
+T &soft_sums(std::vector<uint32_t> *first, std::vector<soft_found_t<T>> *found, const uint32_t number, const uint32_t facing) {
+    return (*found)[soft_find(first, found, number, facing)].sums;
 }
 
 /**
@@ -289,6 +297,7 @@ struct soft_shadows_work_t {
     // per mesh its indexes, without the triangles that are a part of the ground: their corners are all the same. empty = every
     // triangle counts
     std::vector<std::vector<uint32_t>> indexes;
+    culling_t culling = CULLING_AUTO;         // nobody looks up what the sides of triangles that aren't drawn would get
     std::vector<soft_part_t> parts;           // all triangles of the meshes. it doesn't depend on the number of threads how they are cut
     vec3f_t center = {}, half = {};           // the box around the meshes
     std::vector<soft_direction_t> directions; // with a ground those from above come first
@@ -301,8 +310,8 @@ struct soft_shadows_work_t {
     std::vector<float> place_backs;             // how much of that is by backs of open surfaces, 0 to 1
     std::vector<uint32_t> place_points;         // which points they are, SOFT_NOTHING = that place doesn't count
     std::vector<std::vector<uint32_t>> numbers; // every thread has a list of the points or cells it found: where they are in it
-    std::vector<uint32_t> first_users;          // see soft_sums(), of all points
-    std::vector<soft_found_t<soft_users_t>> users;
+    std::vector<uint32_t> first_users;          // see soft_find(), of all points
+    std::vector<std::vector<soft_found_t<soft_users_t>>> users; // those of a layer of points after the other, along z
 
     std::vector<soft_looker_t> lookers; // of the threads
     // the light that doesn't get there so far: 10 times 8 numbers per group, then the squares of the ground. every thread has
@@ -323,7 +332,7 @@ struct soft_shadows_work_t {
     vec3f_t ground_color = {};      // how much of its light the ground gives back
 
     // the cells between the points, and one more on every side of the grid: x goes first
-    std::vector<uint32_t> first_found; // see soft_sums()
+    std::vector<uint32_t> first_found; // see soft_find()
     std::vector<soft_found_t<soft_surfaces_t>> found;
     std::vector<uint8_t> marks;     // how many planes stand for the surfaces in it, SOFT_OUTSIDE = it is outside of the grid
     std::vector<uint8_t> free_ways; // how far rays from the ground can go without meeting any, see soft_free_ways()

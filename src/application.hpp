@@ -78,10 +78,11 @@ struct soft_scene_t {
     bool shadows = false;     // of the first light
     bool sun = false;         // the environment has one, that is the first light then
     lighting_preset_t lights = LIGHTING_NONE;
+    culling_t culling = CULLING_AUTO;
 
     bool operator==(const soft_scene_t &other) const {
         return directions == other.directions && pose == other.pose && bounces == other.bounces && environment == other.environment && turn == other.turn &&
-               ground == other.ground && shadows == other.shadows && sun == other.sun && lights == other.lights;
+               ground == other.ground && shadows == other.shadows && sun == other.sun && lights == other.lights && culling == other.culling;
     }
 };
 
@@ -683,6 +684,7 @@ inline void update_soft_shadows(application_t *state, render_settings_t *setting
     scene.shadows = settings->shadows != nullptr;
     scene.sun = sun_shines(state);
     scene.lights = current_lights(state);
+    scene.culling = settings->culling;
 
     const auto start = std::chrono::steady_clock::now();
     if (state->next_soft_scene.pose != scene.pose) state->next_soft_scene = {}; // the model isn't what they looked at so far

@@ -381,6 +381,22 @@ std::vector<soft_part_t> cut_parts(const soft_shadows_t &soft, thread_pool_t *po
 }
 
 /**
+ * @brief what surfaces that look up a cell of the grid and face to about the same side add to its 8 corners: the numbers of
+ *        soft_users_t without the last one, 8 of each
+ */
+struct cell_users_t {
+    float numbers[10 * 8];
+};
+
+/**
+ * @brief what a part of the triangles adds to the points of the grid
+ */
+struct part_users_t {
+    std::vector<soft_found_t<soft_users_t>> users; // one layer of points after the other, along z
+    std::vector<uint32_t> ends;                    // of the layers
+};
+
+/**
  * @brief leaves the points to the fronts where backs that face the same way look them up too. most open meshes are solid things
  *        whose triangles only aren't joined everywhere, so nobody sees their backs. in a thin board the inside of the bottom looks
  *        up the same points as the top, and the middle between the two is in the dark
@@ -471,6 +487,7 @@ bool soft_shadows_aim(soft_shadows_t *soft, const placed_mesh_t *meshes, const s
     const float turn = std::isfinite(settings.environment_turn) ? settings.environment_turn : 0.0f;
     work.directions = soft_pick_directions(environment, turn, std::clamp(directions, SOFT_SHADOWS_MIN_DIRECTIONS, SOFT_SHADOWS_MAX_DIRECTIONS));
     work.from_above = work.directions.size();
+    work.culling = settings.culling;
     work.bounces = std::min(bounces, SOFT_SHADOWS_MAX_BOUNCES);
     if (work.bounces > 0) {
         work.environment.irradiance = environment.irradiance;
@@ -580,97 +597,165 @@ soft_view_t soft_view(const soft_shadows_work_t &work, const vec3f_t direction, 
     return view;
 }
 
+namespace {
+
+/**
+ * @brief finds out which points of the grid the triangles of a part look up, and with which normals
+ * @param numbers SOFT_NOTHING for every point, before and after
+ */
+void find_users(const soft_shadows_t &soft, const soft_part_t &part, std::vector<uint32_t> *numbers, part_users_t *out) {
+    const soft_shadows_work_t &work = *soft.work;
+    const mesh_t &mesh = *work.meshes[part.mesh].mesh;
+    frame_t frame{}; // only for the sides that a camera outside of the mesh gets to see
+    frame.mesh = &mesh;
+    frame.cutouts = mesh.has_cutouts();
+    hide_sides(frame, work.culling, false);
+    const uint32_t row = soft.size[0], layer = row * soft.size[1], layers = soft.size[2];
+
+    // close pieces of the surfaces look up the same cells, so what they add to its 8 corners gets collected first
+    std::vector<soft_found_t<cell_users_t>> cells;
+    struct {
+        uint32_t cell = SOFT_NOTHING, facing = 0, at = 0;
+    } last[2];
+    const __m256i corners = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    const __m256 far[3] = {_mm256_castsi256_ps(_mm256_slli_epi32(corners, 31)), _mm256_castsi256_ps(_mm256_slli_epi32(corners, 30)), _mm256_castsi256_ps(_mm256_slli_epi32(corners, 29))};
+    soft_walk_surfaces(soft, part, [&](const soft_piece_t &piece) {
+        // as far off the surface as pbr_shade() looks
+        const vec3f_t n = piece.normal;
+        const float off = std::fabs(n.x) + std::fabs(n.y) + std::fabs(n.z);
+        const uint8_t sides = frame.sides ? frame.sides[piece.triangle] : frame.common_sides;
+        for (size_t s = 0; s < 2; ++s) {
+            if (sides & frame.hidden[s]) continue;
+            const vec3f_t facing = s == 0 ? n : scaled(n, -1.0f), flat = s == 0 ? piece.flat : scaled(piece.flat, -1.0f);
+            const float place[3] = {piece.place.x + facing.x * off, piece.place.y + facing.y * off, piece.place.z + facing.z * off};
+            uint32_t cell[3];
+            float v[3];
+            __m256 weights = _mm256_set1_ps(piece.area);
+            for (size_t i = 0; i < 3; ++i) {
+                v[i] = std::clamp(place[i], 0.0f, static_cast<float>(soft.size[i] - 1));
+                const float before = std::min(std::floor(v[i]), static_cast<float>(soft.size[i] - 2)), f = v[i] - before;
+                cell[i] = static_cast<uint32_t>(before);
+                weights = _mm256_mul_ps(weights, _mm256_blendv_ps(_mm256_set1_ps(1.0f - f), _mm256_set1_ps(f), far[i]));
+            }
+            const uint32_t at = cell[2] * layer + cell[1] * row + cell[0], side = soft_facing(facing) + (s == 0 ? 0 : BACKS);
+            if (last[s].cell != at || last[s].facing != side) last[s] = {at, side, soft_find(numbers, &cells, at, side)};
+            float *sums = cells[last[s].at].sums.numbers;
+            for (const float value : {1.0f, facing.x, facing.y, facing.z, flat.x, flat.y, flat.z, v[0], v[1], v[2]}) {
+                _mm256_storeu_ps(sums, _mm256_fmadd_ps(weights, _mm256_set1_ps(value), _mm256_loadu_ps(sums)));
+                sums += 8;
+            }
+        }
+    });
+
+    // the cells one layer after the other
+    std::vector<uint32_t> ends(layers, 0), order(cells.size());
+    for (const soft_found_t<cell_users_t> &c : cells) {
+        (*numbers)[c.number] = SOFT_NOTHING;
+        ++ends[c.number / layer];
+    }
+    for (uint32_t z = 1; z < layers; ++z) ends[z] += ends[z - 1];
+    for (size_t i = cells.size(); i-- > 0;) order[--ends[cells[i].number / layer]] = static_cast<uint32_t>(i);
+    // a layer of points has two of cells next to it
+    size_t before = 0, begin = 0;
+    out->ends.resize(layers);
+    for (uint32_t z = 0; z < layers; ++z) {
+        const size_t end = z + 1 < layers ? ends[z + 1] : cells.size();
+        for (size_t i = before; i < end; ++i) {
+            const soft_found_t<cell_users_t> &c = cells[order[i]];
+            const uint32_t behind = i < begin ? 4 : 0;
+            for (uint32_t corner = behind; corner < behind + 4; ++corner) {
+                const float *n = &c.sums.numbers[corner];
+                if (!(n[0] > 0.0f)) continue;
+                const uint32_t point = c.number + (corner >> 2) * layer + ((corner >> 1) & 1) * row + (corner & 1);
+                soft_sums(numbers, &out->users, point, c.facing).add({n[0], {n[8], n[16], n[24]}, {n[32], n[40], n[48]}, {n[56], n[64], n[72]}, c.facing < BACKS ? 0.0f : n[0]});
+            }
+        }
+        out->ends[z] = static_cast<uint32_t>(out->users.size());
+        before = begin;
+        begin = end;
+    }
+    for (const soft_found_t<soft_users_t> &f : out->users) (*numbers)[f.number] = SOFT_NOTHING;
+}
+
+} // namespace
+
 size_t soft_find_places(soft_shadows_t *soft, thread_pool_t *pool, const size_t most) {
     soft_shadows_work_t &work = *soft->work;
-    const size_t row = soft->size[0], layer = row * soft->size[1], count = layer * soft->size[2];
+    const size_t layers = soft->size[2], layer = size_t{soft->size[0]} * soft->size[1], count = layer * layers;
     if (work.done == 0) {
         for (const placed_mesh_t &m : work.meshes) work.indexes.push_back(std::isfinite(soft->ground) ? without_ground(*soft, m) : std::vector<uint32_t>());
         work.parts = cut_parts(*soft, pool);
         work.first_users.assign(count, SOFT_NOTHING);
+        work.users.resize(layers);
     }
 
-    // every triangle adds itself to the points that surfaces look up around a few places on it. what the parts found gets added
-    // up in their order, so that the threads don't matter
+    // every triangle adds itself to the points that surfaces look up around a few places on it
     const size_t parts = std::min(most * SOFT_PARTS, work.parts.size() - work.done);
-    std::vector<std::vector<soft_found_t<soft_users_t>>> found(parts);
+    std::vector<part_users_t> found(parts);
     if (work.numbers.size() < pool->size()) work.numbers.resize(pool->size());
     pool->parallel_for(parts, [&](const size_t number, const unsigned thread) {
-        const soft_part_t &part = work.parts[work.done + number];
-        const int sides = soft_both_sides(*work.meshes[part.mesh].mesh) ? 2 : 1;
-        std::vector<soft_found_t<soft_users_t>> &out = found[number];
         std::vector<uint32_t> &numbers = work.numbers[thread];
         if (numbers.empty()) numbers.assign(count, SOFT_NOTHING);
-        soft_walk_surfaces(*soft, part, [&](const soft_piece_t &piece) {
-            // as far off the surface as pbr_shade() looks
-            const vec3f_t n = piece.normal;
-            const float off = std::fabs(n.x) + std::fabs(n.y) + std::fabs(n.z);
-            for (int s = 0; s < sides; ++s) {
-                const vec3f_t facing = s == 0 ? n : scaled(n, -1.0f);
-                const uint32_t side = soft_facing(facing) + (s == 0 ? 0 : BACKS);
-                const float q[3] = {piece.place.x + facing.x * off, piece.place.y + facing.y * off, piece.place.z + facing.z * off};
-                size_t cell[3];
-                float v[3], f[3];
-                for (int i = 0; i < 3; ++i) {
-                    v[i] = std::clamp(q[i], 0.0f, static_cast<float>(soft->size[i] - 1));
-                    const float before = std::min(std::floor(v[i]), static_cast<float>(soft->size[i] - 2));
-                    cell[i] = static_cast<size_t>(before);
-                    f[i] = v[i] - before;
-                }
-                for (size_t corner = 0; corner < 8; ++corner) {
-                    const float w = piece.area * (corner & 1 ? f[0] : 1.0f - f[0]) * (corner & 2 ? f[1] : 1.0f - f[1]) * (corner & 4 ? f[2] : 1.0f - f[2]);
-                    const size_t point = (cell[2] + (corner >> 2)) * layer + (cell[1] + ((corner >> 1) & 1)) * row + cell[0] + (corner & 1);
-                    soft_sums(&numbers, &out, static_cast<uint32_t>(point), side).add({w, scaled(facing, w), scaled(piece.flat, s == 0 ? w : -w), {v[0] * w, v[1] * w, v[2] * w}, s == 0 ? 0.0f : w});
-                }
-            }
-        });
-        for (const soft_found_t<soft_users_t> &f : out) numbers[f.number] = SOFT_NOTHING;
+        find_users(*soft, work.parts[work.done + number], &numbers, &found[number]);
     });
-    for (const std::vector<soft_found_t<soft_users_t>> &part : found) {
-        for (const soft_found_t<soft_users_t> &f : part) soft_sums(&work.first_users, &work.users, f.number, f.facing).add(f.sums);
-    }
+    // what the parts found gets added up in their order, so that the threads don't matter
+    pool->parallel_for(layers, [&](const size_t z, unsigned) {
+        for (const part_users_t &part : found) {
+            for (size_t i = z > 0 ? part.ends[z - 1] : 0; i < part.ends[z]; ++i) {
+                const soft_found_t<soft_users_t> &f = part.users[i];
+                soft_sums(&work.first_users, &work.users[z], f.number, f.facing).add(f.sums);
+            }
+        }
+    });
     work.done += parts;
     if (work.done < work.parts.size()) return most;
 
     // when a floor and what hangs above it look up the same point, or both sides of a thin wall, each of them gets a place of
     // its own: in the middle between them there is a light that neither of them has
-    size_t lane = 0;
-    for (size_t i = 0; i < count; ++i) {
-        std::array<soft_users_t, 2 * BACKS> users;
-        size_t sides = 0;
-        for (uint32_t u = work.first_users[i]; u != SOFT_NOTHING; u = work.users[u].next) users[sides++] = work.users[u].sums;
-        prefer_fronts(users.data(), sides);
-        sides = join_users(users.data(), sides);
-        for (size_t k = 0; k < sides; ++k) {
-            const soft_users_t &u = users[k];
-            const float length = std::sqrt(vec3f_dot(u.normal, u.normal));
-            if (lane == 0) {
-                work.places.resize(work.places.size() + PLACE_FLOATS, 0.0f);
-                work.place_points.resize(work.place_points.size() + 8, SOFT_NOTHING);
-                work.place_weights.resize(work.place_weights.size() + 8, 0.0f);
-                work.place_backs.resize(work.place_backs.size() + 8, 0.0f);
-            }
-            // the middle of where it is looked up. the point itself can lie behind a wall that these surfaces are in front of
-            float *group = &work.places[work.places.size() - PLACE_FLOATS + lane];
-            group[0] = soft->low.x + soft->step * u.place.x / u.weight;
-            group[8] = soft->low.y + soft->step * u.place.y / u.weight;
-            group[16] = soft->low.z + soft->step * u.place.z / u.weight;
-            group[24] = u.normal.x / length;
-            group[32] = u.normal.y / length;
-            group[40] = u.normal.z / length;
-            const vec3f_t flat = vec3f_dot(u.flat, u.normal) > 0.0f ? vec3f_normalize(u.flat) : scaled(u.normal, 1.0f / length);
-            group[48] = flat.x;
-            group[56] = flat.y;
-            group[64] = flat.z;
-            work.place_points[work.place_points.size() - 8 + lane] = static_cast<uint32_t>(i);
-            work.place_weights[work.place_weights.size() - 8 + lane] = u.weight;
-            work.place_backs[work.place_backs.size() - 8 + lane] = u.backs / u.weight;
-            lane = (lane + 1) % 8;
+    struct place_t {
+        uint32_t point;
+        soft_users_t users;
+    };
+    std::vector<std::vector<place_t>> places(layers);
+    pool->parallel_for(layers, [&](const size_t z, unsigned) {
+        for (size_t i = z * layer; i < (z + 1) * layer; ++i) {
+            std::array<soft_users_t, 2 * BACKS> users;
+            size_t sides = 0;
+            for (uint32_t u = work.first_users[i]; u != SOFT_NOTHING; u = work.users[z][u].next) users[sides++] = work.users[z][u].sums;
+            prefer_fronts(users.data(), sides);
+            sides = join_users(users.data(), sides);
+            for (size_t k = 0; k < sides; ++k) places[z].push_back({static_cast<uint32_t>(i), users[k]});
         }
-    }
+    });
+    std::vector<size_t> starts(layers + 1, 0);
+    for (size_t z = 0; z < layers; ++z) starts[z + 1] = starts[z] + places[z].size();
+    const size_t groups = (starts[layers] + 7) / 8;
+    work.places.resize(groups * PLACE_FLOATS);
+    work.place_points.assign(groups * 8, SOFT_NOTHING);
+    work.place_weights.assign(groups * 8, 0.0f);
+    work.place_backs.assign(groups * 8, 0.0f);
+    pool->parallel_for(layers, [&](const size_t z, unsigned) {
+        for (size_t k = 0; k < places[z].size(); ++k) {
+            const size_t number = starts[z] + k;
+            const soft_users_t &u = places[z][k].users;
+            const vec3f_t normal = scaled(u.normal, 1.0f / std::sqrt(vec3f_dot(u.normal, u.normal)));
+            const vec3f_t flat = vec3f_dot(u.flat, u.normal) > 0.0f ? vec3f_normalize(u.flat) : normal;
+            // the middle of where it is looked up. the point itself can lie behind a wall that these surfaces are in front of
+            const vec3f_t at = {soft->low.x + soft->step * u.place.x / u.weight, soft->low.y + soft->step * u.place.y / u.weight, soft->low.z + soft->step * u.place.z / u.weight};
+            float *out = &work.places[number / 8 * PLACE_FLOATS + number % 8];
+            for (const float value : {at.x, at.y, at.z, normal.x, normal.y, normal.z, flat.x, flat.y, flat.z}) {
+                *out = value;
+                out += 8;
+            }
+            work.place_points[number] = places[z][k].point;
+            work.place_weights[number] = u.weight;
+            work.place_backs[number] = u.backs / u.weight;
+        }
+    });
     // what fills up the last group is just like its first place
-    for (; lane != 0; lane = (lane + 1) % 8) {
-        float *group = &work.places[work.places.size() - PLACE_FLOATS];
-        for (size_t i = 0; i < PLACE_FLOATS; i += 8) group[i + lane] = group[i];
+    for (size_t number = starts[layers]; number < groups * 8; ++number) {
+        float *group = &work.places[(groups - 1) * PLACE_FLOATS];
+        for (size_t i = 0; i < PLACE_FLOATS; i += 8) group[i + number % 8] = group[i];
     }
     work.first_users = {};
     work.users = {};

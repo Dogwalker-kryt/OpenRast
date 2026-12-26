@@ -243,7 +243,8 @@ renderer.render_mesh(fb, db, &floor, &floor_matrix, &camera, &settings, nullptr)
 
 The settings say where the light comes from: `environment`, `environment_brightness`, `environment_turn` and `lighting`
 have to be there already, and `shadows` with its map drawn, since light that is blocked can't go on to other surfaces.
-What lights that follow the camera shine on gives nothing to others. The ground is the one `render_background()` draws, or a
+What lights that follow the camera shine on gives nothing to others. The `culling` should be the one of the frames: sides of
+triangles that it leaves out don't get any light of their own. The ground is the one `render_background()` draws, or a
 floor among the meshes; without one it is `-INFINITY`. It gets shadows and light from the meshes, and gives light back in the
 color of the ground in the environment. Two more arguments say from how many directions the scene is looked at (128), and how
 often light goes on from surface to surface (4, 0 for soft shadows alone).

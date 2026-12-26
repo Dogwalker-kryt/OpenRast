@@ -397,7 +397,7 @@ Some things take their time once, or whenever the light changes:
 | load Sponza from the [glTF sample models](https://github.com/KhronosGroup/glTF-Sample-Assets), 262k triangles and 69 images with 71 million pixels | 0.4 s | 1.1 s |
 | load an `.hdr` panorama of 2048 × 1024 pixels | 0.1 s | 0.25 s |
 | compute the sky | 40 ms | 110 ms |
-| soft shadows and bounced light, depending on the model | 0.1 to 0.4 s | 0.2 to 1.4 s |
+| soft shadows and bounced light, depending on the model | 0.1 to 0.3 s | 0.2 to 1.2 s |
 
 And smooth shading on a laptop with an AMD Ryzen AI 9 HX 370 (12 cores), measured with an earlier version. The runs on one thread are pinned to one of its fast cores (`taskset -c 2`):
 

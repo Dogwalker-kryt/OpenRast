@@ -101,7 +101,8 @@ constexpr size_t SOFT_POINT_NUMBERS = 8, SOFT_BOUNCED_NUMBERS = 12;
  *        gives less or more light back there. -INFINITY = there is none. a floor at that height finds both there, whether it
  *        is one of the meshes, a part of them or only gets drawn
  * @param settings its environment and environment_turn say where the light comes from. where the light with the shadow map
- *        doesn't reach the ground, the ground gives less light back too: the map has to be drawn already for that
+ *        doesn't reach the ground, the ground gives less light back too: the map has to be drawn already for that. sides of
+ *        triangles that its culling leaves out don't get any light of their own
  * @param directions from SOFT_SHADOWS_MIN_DIRECTIONS to SOFT_SHADOWS_MAX_DIRECTIONS. the time grows with them, half as many
  *        as usual still look good
  * @param bounces how often light goes on from one surface to the next, up to SOFT_SHADOWS_MAX_BOUNCES. 0 = never, what is in

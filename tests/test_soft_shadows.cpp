@@ -19,6 +19,7 @@
 #include <cmath>
 #include <functional>
 #include <limits>
+#include <map>
 #include <random>
 #include <unordered_map>
 #include <utility>
@@ -552,6 +553,144 @@ void test_sphere_above_ground() {
         return std::equal(buf.fb->buffer, buf.fb->buffer + size_t{W} * H, plain.fb->buffer);
     };
     CHECK(same_as_without(&ground) && same_as_without(nullptr), "soft shadows on ground they weren't made for");
+}
+
+/**
+ * @brief like std::max(), but what isn't a number counts as infinitely far off
+ */
+void raise(double *worst, const double off) {
+    if (!(off <= *worst)) *worst = std::isnan(off) ? INFINITY : off;
+}
+
+/**
+ * @brief finds the places again where surfaces look up the soft shadows, one point at a time: scattered plates and a box, some of
+ *        them close to each other, and what is known about their sides is up to chance
+ */
+void test_places() {
+    using namespace render_detail;
+    struct users_t {
+        double weight = 0.0;
+        vec3d_t place = {0.0, 0.0, 0.0}, normal = {0.0, 0.0, 0.0}, flat = {0.0, 0.0, 0.0};
+        bool back = false;
+    };
+    constexpr double LITTLE = 1e-4; // of a square: who counts for less than that is up to rounding
+    std::mt19937 rng(83);
+    std::uniform_real_distribution<double> random(-1.0, 1.0);
+    const auto anywhere = [&] { return vec3d_t{random(rng), random(rng), random(rng)}; };
+    const auto far = [](const vec3d_t a, const vec3d_t b) { return std::sqrt(dot(a - b, a - b)); };
+    double worst = 0.0;
+    size_t compared = 0, backs = 0, pairs = 0, wrong = 0, lost = 0;
+    for (int trial = 0; trial < 18; ++trial) {
+        mesh_t plates, box;
+        for (int i = 0; i < 24; ++i) {
+            const vec3d_t middle = anywhere(), u = anywhere() * 0.2, v = anywhere() * (i % 3 == 0 ? 0.01 : 0.2);
+            add_quad(&plates, {middle - u - v, middle + u - v, middle + u + v, middle - u + v}, {0.5f, 0.5f, 0.5f});
+        }
+        // most of them nearly as smooth ones have them, others not at all
+        for (size_t i = 0; i < plates.normals.size(); ++i) plates.normals[i] = to_float(unit(to_double(plates.normals[i]) + anywhere() * (i / 4 % 4 == 0 ? 3.0 : 0.3)));
+        const double size = trial % 6 == 4 ? 10.0 : 1.0;
+        add_box(&box, {-0.2 * size, -0.2 * size, -0.2 * size}, {0.2 * size, 0.1 * size, 0.3 * size}, false, {0.5f, 0.5f, 0.5f});
+        if (size > 1.0) { // around everything, and at its edges the grid is looked up as far outside as it gets
+            for (size_t i = 0; i < box.normals.size(); ++i) box.normals[i] = to_float(unit(to_double(box.positions[i])));
+        }
+        box.closed = true;
+        if (trial % 3 != 0) {
+            for (size_t t = 0; t < plates.triangle_count(); ++t) plates.triangle_sides.push_back(static_cast<uint8_t>(rng() % 16));
+        }
+        mat4f_t mirror = mat4f_identity();
+        mirror.m[0][0] = -0.7f;
+        mirror.m[1][3] = 0.4f;
+        const placed_mesh_t meshes[2] = {{&plates, mat4f_identity()}, {trial % 2 == 0 ? &box : &plates, mirror}};
+        render_settings_t settings = pbr_settings(&even_light());
+        settings.culling = static_cast<culling_t>(trial / 3 % CULLING_COUNT);
+        soft_shadows_t soft;
+        CHECK(soft_shadows_aim(&soft, meshes, 2, -INFINITY, settings, 16, 0) && soft.work, "places: no place for them");
+        thread_pool_t pool(static_cast<unsigned>(1 + trial % 4));
+        while (soft.work->stage == SOFT_PLACES) soft_find_places(&soft, &pool, trial % 5 == 0 ? 1 : 100);
+
+        std::unordered_map<uint32_t, std::map<uint32_t, users_t>> points; // for each of them by the side they face to
+        for (size_t m = 0; m < 2; ++m) {
+            const mesh_t &mesh = *meshes[m].mesh;
+            soft_walk_surfaces(soft, {m, 0, mesh.triangle_count()}, [&](const soft_piece_t &piece) {
+                const int known = !mesh.triangle_sides.empty() ? mesh.triangle_sides[piece.triangle] : mesh.closed ? SIDE_BACK_HIDDEN : 0;
+                const bool front = settings.culling != CULLING_AUTO || (known & SIDE_NO_FRONT) == 0;
+                const bool back = settings.culling == CULLING_OFF || (settings.culling == CULLING_AUTO && (known & (SIDE_NO_BACK | SIDE_BACK_HIDDEN)) == 0);
+                for (int side = 0; side < 2; ++side) {
+                    if (!(side == 0 ? front : back)) continue;
+                    const double sign = side == 0 ? 1.0 : -1.0;
+                    const vec3d_t n = to_double(piece.normal) * sign;
+                    const vec3d_t at = to_double(piece.place) + n * (std::fabs(n.x) + std::fabs(n.y) + std::fabs(n.z));
+                    const double v[3] = {at.x, at.y, at.z};
+                    for (uint32_t corner = 0; corner < 8; ++corner) {
+                        double weight = static_cast<double>(piece.area);
+                        uint32_t point[3];
+                        for (uint32_t i = 0; i < 3; ++i) {
+                            wrong += !(v[i] >= 0.0 && v[i] <= soft.size[i] - 1.0);
+                            const double before = std::min(std::floor(v[i]), soft.size[i] - 2.0);
+                            weight *= corner >> i & 1 ? v[i] - before : 1.0 - (v[i] - before);
+                            point[i] = static_cast<uint32_t>(before) + (corner >> i & 1);
+                        }
+                        users_t &sums = points[(point[2] * soft.size[1] + point[1]) * soft.size[0] + point[0]][soft_facing(to_float(n)) + (side == 0 ? 0 : 6)];
+                        sums.weight += weight;
+                        sums.place = sums.place + at * weight;
+                        sums.normal = sums.normal + n * weight;
+                        sums.flat = sums.flat + to_double(piece.flat) * (sign * weight);
+                        sums.back = side == 1;
+                    }
+                }
+            });
+        }
+
+        const soft_shadows_work_t &work = *soft.work;
+        for (const float number : work.places) wrong += !std::isfinite(number);
+        const auto compare = [&](const size_t i, const users_t &u) {
+            const float *lane = &work.places[i / 8 * 72 + i % 8];
+            const auto read = [&](const size_t first) { return vec3d_t{static_cast<double>(lane[first * 8]), static_cast<double>(lane[first * 8 + 8]), static_cast<double>(lane[first * 8 + 16])}; };
+            const vec3d_t place = to_double(soft.low) + u.place * (static_cast<double>(soft.step) / u.weight), normal = unit(u.normal);
+            const vec3d_t flat = dot(u.flat, u.normal) > 0.0 ? unit(u.flat) : normal;
+            for (const double off : {far(read(0), place) / static_cast<double>(soft.step), far(read(3), normal), far(read(6), flat),
+                                     static_cast<double>(work.place_weights[i]) / u.weight - 1.0, static_cast<double>(work.place_backs[i]) - (u.back ? 1.0 : 0.0)}) {
+                raise(&worst, std::fabs(off));
+            }
+            ++compared;
+            backs += u.back;
+        };
+        size_t known = 0;
+        for (size_t i = 0, end = 0; i < work.place_points.size() && work.place_points[i] != SOFT_NOTHING; i = end) {
+            const uint32_t point = work.place_points[i];
+            for (end = i + 1; end < work.place_points.size() && work.place_points[end] == point;) ++end;
+            const auto it = points.find(point);
+            if (it == points.end() || (i > 0 && point < work.place_points[i - 1])) {
+                ++wrong;
+                continue;
+            }
+            // with more than two sides, or when they are hard to tell apart, it is up to join_users() what they become
+            const users_t &one = it->second.begin()->second, &other = it->second.rbegin()->second;
+            double weight = 0.0;
+            for (const auto &side : it->second) weight += side.second.weight;
+            known += weight > LITTLE;
+            if (it->second.size() == 1) {
+                wrong += end != i + 1;
+                if (weight > 0.01) compare(i, one);
+            } else if (it->second.size() == 2 && one.back == other.back && std::min(one.weight, other.weight) > std::max(0.2 * weight, 0.01) &&
+                       dot(one.normal, other.normal) < 0.5 * std::sqrt(dot(one.normal, one.normal) * dot(other.normal, other.normal))) {
+                wrong += end != i + 2;
+                const float *lane = &work.places[i / 8 * 72 + i % 8];
+                const vec3d_t normal = {static_cast<double>(lane[24]), static_cast<double>(lane[32]), static_cast<double>(lane[40])};
+                const bool turned = far(normal, unit(one.normal)) > far(normal, unit(other.normal));
+                compare(i, turned ? other : one);
+                compare(i + 1, turned ? one : other);
+                ++pairs;
+            }
+        }
+        lost += static_cast<size_t>(std::count_if(points.begin(), points.end(), [](const auto &p) {
+                    double weight = 0.0;
+                    for (const auto &side : p.second) weight += side.second.weight;
+                    return weight > LITTLE;
+                })) - known;
+    }
+    CHECK(worst < 1e-3 && wrong == 0 && lost == 0 && compared > 20000 && backs > 2000 && pairs > 200, "places: up to %.6f off at %zu points, %zu of them for backs, %zu for two sides, %zu are wrong and %zu missing",
+          worst, compared, backs, pairs, wrong, lost);
 }
 
 /**
@@ -2400,6 +2539,7 @@ void run_soft_shadow_tests() {
     test_directions("a room with a window", [](const vec3d_t d) { return dot(d, unit({0.3, 0.5, -0.7})) > 0.97 ? 20.0 : 0.3; });
     test_directions("a window in the dark", [](const vec3d_t d) { return dot(d, unit({0.3, 0.5, -0.7})) > 0.97 ? 20.0 : 0.0; });
     test_where_directions_are();
+    test_places();
     test_sphere_above_ground();
     for (const double radius : {0.0, 0.01, 0.02, 0.05, 0.1, 0.15}) test_blurred_shadow({0.0, 1.0, 0.0}, 1.0, radius);
     test_ground_against_simple();

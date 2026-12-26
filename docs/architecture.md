@@ -757,8 +757,11 @@ directions in `soft_directions.cpp` and the ground in `soft_ground.cpp`, those f
    those count that a surface looks up, 25,000 for a knot, and each stands for the middle of the places that do, with the
    average of their normals. When surfaces that face different ways look up the same point, a floor and what hangs above it or
    the sides of a corner, up to three groups of them get a place each: in the middle between them there is a light that
-   none of them has. Backs come last (`prefer_fronts()`): most models are solid things whose triangles only aren't joined
-   everywhere, and in a thin board the inside of the bottom looks up the same points as the top.
+   none of them has. Sides of triangles that never get drawn don't look up anything (`hide_sides()`): the backs of glTF's
+   one-sided materials and those of closed parts. Other backs come last (`prefer_fronts()`): most models are solid things
+   whose triangles only aren't joined everywhere, and in a thin board the inside of the bottom looks up the same points as
+   the top. The threads take parts of the triangles and add their pieces up by cells of the grid (`find_users()`), then they
+   put together what the parts found, one layer of points each and always in the order of the parts.
 2. **Directions** (`soft_add_directions()`). 128 of them, close together where the environment is bright and further apart
    where it is dark. `soft_pick_directions()` cuts the sphere in two where that brings its light closest to the middles of
    both parts, then the part where another cut helps the most, and so on. A direction is the middle of the light in its part
