@@ -14,7 +14,7 @@
 
 OpenRast turns 3D models into pictures without a graphics card. It loads Wavefront OBJ and glTF 2.0 files and shows them in a window or writes them into a PNG, with physically based materials, shadows, light that goes from surface to surface and a computed sky. It is a program and a C++ library, and everything in it is written from scratch: the rasterizer, the file formats, the image decoders, the sky. Only the window comes from GTK4.
 
-- **Fast**: 8 pixels at a time with AVX2, on all cores. A model of 409,600 triangles runs at 200 frames per second in Full HD on 4 cores of a cloud VM, and at 67 in 1200 × 600 with physically based materials, a sky, shadows and anti-aliasing. On big models it is several times as fast as [Mesa's llvmpipe](#compared-with-mesa-llvmpipe), the CPU renderer Linux falls back to without a GPU.
+- **Fast**: 8 pixels at a time with AVX2, on all cores. A model of 409,600 triangles runs at 200 frames per second in Full HD on 4 cores of a cloud VM, and at 70 in 1200 × 600 with physically based materials, a sky, shadows and anti-aliasing. On big models it is several times as fast as [Mesa's llvmpipe](#compared-with-mesa-llvmpipe), the CPU renderer Linux falls back to without a GPU.
 - **Exact**: no gaps between triangles, no pixel drawn twice, and the same picture to the last bit with any number of threads.
 - **Lit like the real world**: metal and plastic, polished or dull, lit from all around by a photo studio, a sky with the sun at any height or a panorama photo, with soft shadows, bounced light and glowing lamps.
 - **Moves**: plays the animations of glTF files, with bones, morph targets and parts that turn.
@@ -72,7 +72,7 @@ All of these are OpenRast's own pixels, at up to twice the size they are shown a
 
 <p align="center"><img src="docs/media/glass.webp" width="800" alt="Eight big glass balls in all colors stand in a circle on a dark plain and overlap. Lamps and golden balls shine through them, and through several of them behind each other, while the camera goes around from the glowing horizon to the dark side of the sky"></p>
 
-**409,600 triangles** (`-sun 17 -roughness 0.15 -shadows -floor`) at 67 frames per second, 1200 × 600 on the same 4 cores: a knot of polished plastic in all colors, while the camera goes around it.
+**409,600 triangles** (`-sun 17 -roughness 0.15 -shadows -floor`) at 70 frames per second, 1200 × 600 on the same 4 cores: a knot of polished plastic in all colors, while the camera goes around it.
 
 <p align="center"><img src="docs/media/knot.webp" width="800" alt="A shiny knot in all colors stands on a plain under an evening sky and throws a long shadow, while the camera circles around it from the blue side of the sky to the sun and back"></p>
 
@@ -118,6 +118,7 @@ All of these are OpenRast's own pixels, at up to twice the size they are shown a
 - **Physically based shading** (`-shade pbr`): a material is a color, how metallic and how rough it is. Surfaces consist of tiny mirrors (GGX microfacets, with the light that bounces between them) and are lit from all around, by a built-in photo studio, a computed sky or any Radiance `.hdr` panorama (`-env`), which polished ones mirror; directional lights and their shadow come on top. It works in linear light, with `-exposure` and tone mapping at the end. Of glTF materials it uses the metallic, roughness, occlusion and emissive values with their textures. MTL files can say it with `Pm`, `Pr` and `Ke` and their maps, otherwise the roughness comes from their highlight (`Ks`, `Ns`).
 - **Soft shadows and bounced light**: with `-shade pbr` it gets darker where the light from all around doesn't get to, in folds, between the parts of a model and on the ground below it. What is in its way gives light of its own color instead, so a red wall makes the white one next to it and the ground in front of it reddish, and glowing surfaces are lamps. OpenRast looks at the model from 128 directions, more of them where more light comes from, and follows the light from surface to surface 4 times (`-softshadows`, `-bounces`). That takes a fraction of a second when the light or the model has changed, spread over several pictures in the viewer, and then holds for every camera. A model that moves gets quicker ones for every picture, in 2 to 15 ms on 4 cores: from 32 directions, and with a guess of how much light surfaces give each other. When it stops the fine ones take over.
 - **Sky, sun and backgrounds**: `-env sky` computes a clear sky with the sun at any height (`-sun`), from noon to a sunset and the dusk after it: how air, haze and ozone scatter and swallow its light on the way around a round earth, and what gets scattered more than once. Its sun is a light that casts shadows. In a panorama the sun is found and becomes such a light too. `-background` shows the environment behind the model, sharp or blurred, and with `-floor` the model stands on its ground and throws its shadow there, in a photo as well.
+- **Pictures for any page**: `-background transparent` writes a PNG with alpha. Smooth edges, glass, the shadows on the floor and the glow let through as much of the page as they should, so the model stands on a website or a slide as if it had been drawn there. Or the page is a color, `-background white`, then only the shadows can be seen of the floor.
 - **Glow**: a screen can't show how bright a lamp is, or the sun. What gets brighter than white in pbr shading shines onto the picture around it instead, as in a camera or an eye. That light is added before the tone mapping, so it keeps its color, and a picture with nothing that bright in it stays exactly as it is (`-glow`).
 - **Glass and smoke**: materials that let through some of what is behind them, from `alphaMode` `BLEND` in glTF and `d` or `Tr` in MTL files, with alphas of their textures and vertices. Nothing has to be sorted for it: every pixel collects its layers and mixes them from the farthest to the nearest, so they are right in any order of the triangles, also where surfaces cut through each other. In pbr shading it is light that gets mixed, so a lamp behind a pane of glass still shines. Where a texture is solid it hides what is behind it as always, so leaves that only fade at their edges take 1.3 to 1.6 times as long as leaves that are cut out.
 - **Unlit materials** (`KHR_materials_unlit` in glTF), for scans that have their light in the picture already, for labels and painted shadows: with every shading their pixels have exactly the colors of the texture. No light, shadow, exposure or tone mapping changes them, and white ones don't glow. They still cast shadows, and give the light they get back to what is around them.
@@ -136,7 +137,7 @@ All of these are OpenRast's own pixels, at up to twice the size they are shown a
 - **Animations** from glTF files: nodes that turn, move and scale, skins whose vertices follow up to 8 bones each, and morph targets, with keys that jump, go straight or follow a curve. Several clips play at once when they move different things. All threads put the model into its next pose, 0.1 ms for a robot with 34,000 vertices, and normals, tangents, culling and shadows go along. The viewer plays them, and `-time` picks a moment for a picture. In a program a pose is a few numbers per bone, which it can mix or change itself.
 - **Wavefront OBJ** (`v`, `vt`, `vn`, `f` with `v`, `v/vt`, `v//vn`, `v/vt/vn` and negative indices, `mtllib`, `usemtl`), including vertex colors (`v x y z r g b`), and MTL materials with `Kd`, `d` or `Tr`, `map_Kd` and its options `-s`, `-o` and `-clamp`. Paths written on Windows (backslashes, different upper/lower case) are still found.
 - **Images**: PNG (every color type and bit depth, interlaced, own inflate), JPEG (baseline and progressive, any whole-number chroma subsampling, CMYK; pixels identical to libjpeg-turbo; AVX2 inverse DCT and color conversion), TGA (raw and RLE; true color, gray and color mapped), PNM (P2, P3, P5, P6) and Radiance `.hdr` for environments. The images of a model are loaded on all cores.
-- **Output** as PNG or PPM: the PNG encoder has its own deflate, and its files are about as small as zlib's default level makes them.
+- **Output** as PNG, with or without alpha, or PPM: the PNG encoder has its own deflate, and its files are about as small as zlib's default level makes them.
 - Mesh preparation: fan triangulation of polygons, smooth normals with a 60° crease angle when the file has none, consistent winding (inconsistently wound faces get flipped to match their neighbours), vertex deduplication
 
 ### Program and library
@@ -300,7 +301,7 @@ The model spins until you drag it. Drop another one onto the window to see that,
 | `s` | Toggle shadows |
 | `f` | Toggle the floor |
 | `e` | In pbr shading: next environment (studio, sky, the `.hdr` file that was opened last) |
-| `b` | In pbr shading: the environment behind the model (off, sharp, blurred) |
+| `b` | In pbr shading: the environment behind the model (off, sharp, blurred). Off is the color of `-background`, else black |
 | `←` `→` | In pbr shading: turn the environment |
 | `↑` `↓` | In pbr shading: the sun of the sky up or down |
 | `+` `-` | In pbr shading: brighter or darker by a third of a stop |
@@ -320,6 +321,7 @@ With `-png` it writes a picture instead, without a window:
 
 ```sh
 build/openrast model.obj -w 1920 -h 1080 -shade flat -png model.png
+build/openrast model.obj -shadows -floor -msaa 4 -background transparent -png model.png  # for any page
 ```
 
 Benchmark without a window. This renders N frames during one full camera turn and prints average, median, min, max and p99 frame times plus triangles per second:
@@ -344,7 +346,7 @@ build/openrast model.obj -w 1920 -h 1080 -threads 1 -bench 100
 | `-env <what>` | — | pbr: the light from all around: `studio` (a built-in photo studio, the default), `sky` (computed, with a sun), or a Radiance `.hdr` panorama 360° wide and 180° high. A sun in that becomes a light of its own. |
 | `-sun <degrees>` | — | pbr: `-env sky` with the sun this high above the horizon, from -18 (night) to 90 (default 35). |
 | `-envturn <degrees>` | — | pbr: turn the environment around the model, with its sun, counterclockwise seen from above. |
-| `-background <mode>` | — | pbr: the environment behind the model: `off`, `sharp` or `blurred` (default `sharp` with `-env` or `-sun`, else `off`). |
+| `-background <what>` | — | pbr: the environment behind the model, `sharp` (the default with `-env` or `-sun`) or `blurred`, or `off`. With every shading: `white`, `black` or a color like `ff8800`, or `transparent` for a `-png` with alpha. On bright pages its glow looks like mist, `-glow off` leaves that out. |
 | `-exposure <factor>` | — | pbr: all light times this, 0.001 to 1000 (default 1). |
 | `-metallic <0-1>` | — | pbr: how metallic all materials are, instead of what they say; their maps still vary it. Unlit ones don't change. |
 | `-roughness <0-1>` | — | pbr: the same for the roughness, from polished (0) to dull (1). |
@@ -357,7 +359,7 @@ build/openrast model.obj -w 1920 -h 1080 -threads 1 -bench 100
 | `-normalmaps <on\|off>` | — | Use the bump and normal maps of the materials in smooth and pbr shading (default `on`). |
 | `-lights <preset>` | — | `camera` (one light that moves with the camera, the default), `sun` (one white light high up in the world) or `studio` (a warm key, a cool fill and a rim light). For pbr shading also `none`, which is its default: the sun of the environment always shines, when it has one. Next to other lights the environment is half as bright. |
 | `-shadows` | — | The first light casts shadows. In pbr shading that is the sun of the environment; when it has none and there are no lights either, this turns on `-lights sun`. |
-| `-floor` | — | A floor under the model that catches the shadows. With a background the model stands on its ground instead. |
+| `-floor` | — | A floor under the model that catches the shadows. With a background the model stands on its ground instead, and of the ground of a color or a transparent one only the shadows can be seen. |
 | `-animation <what>` | — | The name or the number (from 1) of one of the animations in a glTF file, or `off` for the model without them (default all those that move different things, together). |
 | `-time <seconds>` | — | How far the animation has got, in a picture or when the window opens (default 0). |
 | `-threads <n>` | — | Render threads, 0 = one per CPU core the program may use (default 0): with `taskset` or in a container with a CPU limit that can be fewer than the machine has. |
@@ -385,9 +387,9 @@ Median time for a frame of 1280 × 720 on 4 cores of a cloud VM (Intel Xeon, 2.3
 | **physically based** (`-shade pbr`) | **2.3 ms** | **1.8 ms** | **2.6 ms** |
 | on one thread | 8.1 ms | 6.8 ms | 9.5 ms |
 | with 4× MSAA | 4.5 ms | 2.5 ms | 3.6 ms |
-| **under the sky** (`-sun 20`) | **4.3 ms** | **3.7 ms** | **4.5 ms** |
-| with the ground and shadows | 6.1 ms | 5.1 ms | 5.8 ms |
-| with all of that and 4× MSAA | 8.5 ms | 5.8 ms | 6.9 ms |
+| **under the sky** (`-sun 20`) | **3.5 ms** | **2.9 ms** | **3.8 ms** |
+| with the ground and shadows | 4.7 ms | 3.8 ms | 4.5 ms |
+| with all of that and 4× MSAA | 7.3 ms | 4.7 ms | 5.8 ms |
 
 Shadows cost more in smooth shading, because its light follows the camera there and the shadow map has to be drawn again for every frame. The sun stays where it is, so its map stays too.
 

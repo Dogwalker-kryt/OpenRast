@@ -9,6 +9,7 @@
 #include "rasterizer/math/mat4.h"
 #include "obj_parser/obj_parser.h"
 #include "gltf/gltf.hpp"
+#include "image/alpha.hpp"
 #include "render/animation.hpp"
 #include "render/camera.hpp"
 #include "render/environment.hpp"
@@ -69,7 +70,7 @@ constexpr uint32_t SOFT_SLOW_FRAMES = 5;
 
 // where the light from all around comes from in pbr shading
 enum environment_kind_t : uint8_t { ENVIRONMENT_STUDIO, ENVIRONMENT_SKY, ENVIRONMENT_FILE, ENVIRONMENT_KIND_COUNT };
-// how it looks behind the model
+// how it looks behind the model, off: application_t::page is there
 enum background_t : uint8_t { BACKGROUND_OFF, BACKGROUND_SHARP, BACKGROUND_BLURRED, BACKGROUND_COUNT };
 
 /**
@@ -131,7 +132,9 @@ struct application_t {
     environment_kind_t environment_kind = ENVIRONMENT_STUDIO; // -env
     const char *environment_path = nullptr; // the file of -env, points into argv
     float sun_height = 35.0f;               // -sun, in degrees
-    background_t background = BACKGROUND_OFF;
+    background_t background = BACKGROUND_OFF; // -background sets this and the next two
+    color_t page = BLACK;                     // what is behind the model without a background, in every shading mode
+    bool transparent = false;                 // nobody knows that yet, for -png: see rasterize_transparent()
     // load_environment() makes these, they are empty for the studio, which is built in
     environment_t environment;     // without the sun
     hdr_image_t panorama;          // the picture of it
@@ -259,16 +262,52 @@ inline std::string current_lights_name(const application_t *state) {
     return name;
 }
 
-inline const char *background_name(const background_t background) {
-    switch (background) {
-        case BACKGROUND_SHARP: return "sharp";
-        case BACKGROUND_BLURRED: return "blurred";
-        default: return "off";
+/**
+ * @brief what -background says: off, sharp, blurred, transparent, white, black, or a color as 6 hex digits with or without a # before them
+ * @return false when it is something else, then nothing changes
+ */
+inline bool background_parse(const char *text, application_t *state) {
+    const std::string name = text;
+    background_t background = BACKGROUND_OFF;
+    color_t page = BLACK;
+    if (name == "sharp") {
+        background = BACKGROUND_SHARP;
+    } else if (name == "blurred") {
+        background = BACKGROUND_BLURRED;
+    } else if (name == "white") {
+        page = WHITE;
+    } else if (name != "off" && name != "black" && name != "transparent") {
+        const std::string digits = name.substr(name[0] == '#' ? 1 : 0);
+        if (digits.size() != 6 || digits.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) return false;
+        page = 0xFF000000u | static_cast<color_t>(std::stoul(digits, nullptr, 16));
     }
+    state->background = background;
+    state->page = page;
+    state->transparent = name == "transparent";
+    return true;
+}
+
+inline std::string background_name(const application_t *state) {
+    if (state->transparent) return "transparent";
+    if (state->background == BACKGROUND_SHARP) return "sharp";
+    if (state->background == BACKGROUND_BLURRED) return "blurred";
+    if (state->page == BLACK) return "off";
+    if (state->page == WHITE) return "white";
+    char name[8];
+    snprintf(name, sizeof(name), "#%06x", state->page & 0xFFFFFFu);
+    return name;
 }
 
 inline bool background_visible(const application_t *state) {
     return state->settings.shade == SHADE_PBR && state->background != BACKGROUND_OFF;
+}
+
+/**
+ * @brief whether the floor is the ground of what is behind the model. that goes on forever, and on a page only the shadows on it can be
+ *        seen. otherwise it is a gray mesh: a page that is black has no shadows, and without pbr there is no telling how dark they are
+ */
+inline bool floor_is_ground(const application_t *state) {
+    return state->settings.shade == SHADE_PBR && (state->background != BACKGROUND_OFF || state->transparent || state->page != BLACK);
 }
 
 /**
@@ -886,48 +925,113 @@ inline void update_soft_shadows(application_t *state, render_settings_t *setting
 }
 
 /**
+ * @brief everything a frame needs that doesn't depend on what is behind the model: its pose, the lights and the shadows
+ */
+inline render_settings_t prepare_frame(application_t *state) {
+    if (!state->plays.empty() && state->posed_time != state->animation_time) pose_model(state, state->animation_time);
+    render_settings_t settings = state->settings;
+    settings.environment = state->environment.empty() ? nullptr : &state->environment;
+    if (current_lights(state) != LIGHTING_NONE) settings.environment_brightness = ENVIRONMENT_BESIDE_LIGHTS;
+    settings.lighting = frame_lights(state, settings.environment_brightness);
+    settings.glow = glow_visible(state) ? state->glow : 0.0f;
+    update_shadow_map(state, &settings);
+    update_soft_shadows(state, &settings);
+    return settings;
+}
+
+/**
+ * @brief clears the buffers and draws the model with what is behind it, everything but the glow
+ * @param settings from prepare_frame()
+ * @param page what is there without a background
+ * @param ground see floor_is_ground(), null = none
+ */
+inline void draw_model(application_t *state, render_settings_t settings, const color_t page, const ground_t *ground) {
+    // the renderer clears its tiles itself, every thread its own
+    settings.parts = PARTS_SOLID;
+    state->renderer->render_mesh(state->frame_buffer_, state->depth_buffer, &state->mesh, &state->model_matrix, &state->camera, &settings, &page);
+    if (background_visible(state)) {
+        state->renderer->render_background(state->frame_buffer_, state->depth_buffer, background_panorama(state), &state->camera, &settings, ground);
+    } else if (ground) {
+        state->renderer->render_plain_background(state->frame_buffer_, state->depth_buffer, page, &state->camera, &settings, ground);
+    } else if (state->show_floor && !floor_is_ground(state)) {
+        const mat4f_t identity = mat4f_identity();
+        state->renderer->render_mesh(state->frame_buffer_, state->depth_buffer, &state->floor_mesh, &identity, &state->camera, &settings, nullptr);
+    }
+    // glass comes last: everything else can be seen through it
+    settings.parts = PARTS_BLENDED;
+    state->renderer->render_mesh(state->frame_buffer_, state->depth_buffer, &state->mesh, &state->model_matrix, &state->camera, &settings, nullptr);
+}
+
+inline void draw_demo(application_t *state, const color_t page) {
+    openrast::clear_buf_FB2(state->frame_buffer_, page);
+    if (state->depth_buffer) openrast::clear_DB(state->depth_buffer, INFINITY);
+    draw_triangles(state->frame_buffer_);
+}
+
+/**
+ * @brief the ground the model stands on, when floor_is_ground()
+ */
+inline ground_t ground_of(const application_t *state) {
+    ground_t ground;
+    ground.height = state->ground_height;
+    // the sky and the studio look the same from everywhere on their ground
+    if (state->environment_kind == ENVIRONMENT_FILE) ground.eye = PANORAMA_EYE;
+    return ground;
+}
+
+/**
  * @brief clears the buffers and draws one frame, the loaded model or the demo triangles
  */
 inline void rasterize_frame(application_t *state) {
-    if (state->has_model) {
-        if (!state->plays.empty() && state->posed_time != state->animation_time) pose_model(state, state->animation_time);
-        render_settings_t settings = state->settings;
-        settings.environment = state->environment.empty() ? nullptr : &state->environment;
-        if (current_lights(state) != LIGHTING_NONE) settings.environment_brightness = ENVIRONMENT_BESIDE_LIGHTS;
-        settings.lighting = frame_lights(state, settings.environment_brightness);
-        settings.glow = glow_visible(state) ? state->glow : 0.0f;
-        update_shadow_map(state, &settings);
-        update_soft_shadows(state, &settings);
+    if (!state->has_model) {
+        draw_demo(state, state->page);
+        return;
+    }
+    const render_settings_t settings = prepare_frame(state);
+    const ground_t ground = ground_of(state);
+    draw_model(state, settings, state->page, state->show_floor && floor_is_ground(state) ? &ground : nullptr);
+    state->renderer->render_glow(state->frame_buffer_, &settings);
+}
 
-        // the renderer clears its tiles itself, every thread its own
-        const color_t clear_color = BLACK;
-        settings.parts = PARTS_SOLID;
-        state->renderer->render_mesh(state->frame_buffer_, state->depth_buffer, &state->mesh, &state->model_matrix,
-                                     &state->camera, &settings, &clear_color);
-        if (background_visible(state)) {
-            // the model stands on the ground of the panorama then, no other floor is needed
-            ground_t ground;
-            ground.height = state->ground_height;
-            // the other two look the same from everywhere on their ground
-            if (state->environment_kind == ENVIRONMENT_FILE) ground.eye = PANORAMA_EYE;
-            state->renderer->render_background(state->frame_buffer_, state->depth_buffer, background_panorama(state), &state->camera, &settings,
-                                               state->show_floor ? &ground : nullptr);
-        } else if (state->show_floor) {
-            const mat4f_t identity = mat4f_identity();
-            state->renderer->render_mesh(state->frame_buffer_, state->depth_buffer, &state->floor_mesh, &identity,
-                                         &state->camera, &settings, nullptr);
-        }
-        // glass comes last: everything else can be seen through it
-        settings.parts = PARTS_BLENDED;
-        state->renderer->render_mesh(state->frame_buffer_, state->depth_buffer, &state->mesh, &state->model_matrix,
-                                     &state->camera, &settings, nullptr);
-        state->renderer->render_glow(state->frame_buffer_, &settings);
+/**
+ * @brief the same without a background, for a page that isn't known yet: the frame buffer gets a picture with alpha, see picture_with_alpha()
+ */
+inline void rasterize_transparent(application_t *state) {
+    openrast::FB2 *fb = state->frame_buffer_;
+    const size_t pixels = static_cast<size_t>(fb->width) * fb->height;
+    const auto copy = [&] { return std::vector<uint32_t>(fb->buffer, fb->buffer + pixels); };
+    alpha_pictures_t pictures;
+    if (!state->has_model) {
+        draw_demo(state, WHITE);
+        const std::vector<uint32_t> on_white = copy();
+        draw_demo(state, BLACK);
+        pictures.on_black = fb->buffer;
+        pictures.on_white = on_white.data();
+        picture_with_alpha(pictures, pixels, fb->buffer);
         return;
     }
 
-    openrast::clear_buf_FB2(state->frame_buffer_, BLACK);
-    if (state->depth_buffer) openrast::clear_DB(state->depth_buffer, INFINITY);
-    draw_triangles(state->frame_buffer_);
+    const render_settings_t settings = prepare_frame(state);
+    std::vector<uint32_t> shadows;
+    if (state->show_floor && floor_is_ground(state)) {
+        // the ground without the model, whose shadows are there already
+        const mesh_t nothing;
+        const color_t page = WHITE;
+        const ground_t ground = ground_of(state);
+        state->renderer->render_mesh(fb, state->depth_buffer, &nothing, &state->model_matrix, &state->camera, &settings, &page);
+        state->renderer->render_plain_background(fb, state->depth_buffer, page, &state->camera, &settings, &ground);
+        shadows = copy();
+        pictures.shadows = shadows.data();
+    }
+    draw_model(state, settings, WHITE, nullptr);
+    const std::vector<uint32_t> on_white = copy();
+    draw_model(state, settings, BLACK, nullptr);
+    const std::vector<uint32_t> on_black = copy();
+    state->renderer->render_glow(fb, &settings);
+    pictures.on_black = on_black.data();
+    pictures.on_white = on_white.data();
+    pictures.glowing = fb->buffer;
+    picture_with_alpha(pictures, pixels, fb->buffer);
 }
 
 /**

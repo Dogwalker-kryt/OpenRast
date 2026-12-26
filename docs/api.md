@@ -28,7 +28,8 @@ The C++ names are in namespace `openrast`, which the tables and the text here le
 | Light from all around | `environment_load()`, `environment_from_panorama()`, `environment_build()`, `environment_studio()` in `render/environment.hpp` |
 | A sky with a sun | `sky_build()` and `sky_t` in `render/sky.hpp` |
 | Panoramas | `hdr_load()` in `image/image.hpp`; `panorama_build()`, `panorama_take_sun()`, `panorama_add_disc()`, `panorama_blur()` in `render/panorama.hpp` |
-| Something behind the meshes | `renderer_t::render_background()`, `ground_t` in `render/renderer.hpp` |
+| Something behind the meshes | `renderer_t::render_background()`, `renderer_t::render_plain_background()`, `ground_t` in `render/renderer.hpp` |
+| Pictures with alpha | `picture_with_alpha()` in `image/alpha.hpp`, `PNG_WITH_ALPHA` |
 | A glow around very bright things | `render_settings_t::glow`, `renderer_t::render_glow()` |
 | Metallic and roughness maps | `surface_t::surface_map`, `surface_map_build()`, `metallic_from_specular()` in `render/surface_map.hpp` |
 | Normal maps | `material_t::normal_image`, `normal_map_from_heights()`, `normal_map_from_normals()` in `render/normal_map.hpp`, `mesh_t::tangents`, `render_settings_t::normal_maps` |
@@ -336,6 +337,45 @@ renderer.render_glow(fb, &settings);
 Until then the pixels remember how bright they are in the byte that is their alpha otherwise, it isn't 255 where something is
 too bright. Things that are to glow need a `surface_t::emissive` well above 1, a lamp about 4 to 10. In an MTL file that is
 `Ke`, in a glTF file it takes `KHR_materials_emissive_strength`.
+
+## Pictures for a page
+
+With `render_plain_background()` a color takes the place of the panorama. All that can be seen of the ground then are the shadows on
+it and the light of the surfaces around there, so the model stands on white paper, or on whatever color the page has:
+
+```cpp
+const color_t white = openrast::WHITE;
+renderer.render_mesh(fb, db, &mesh, &model_matrix, &camera, &settings, &white);
+renderer.render_plain_background(fb, db, white, &camera, &settings, &ground);
+```
+
+A picture for a page that isn't known yet needs alpha. The renderer has no idea of that, but it can draw the model in front of
+white and in front of black: a pixel that looks the same in both hides the page, and where one is white and the other black there is
+nothing. `picture_with_alpha()` makes one picture out of the two. The shadows come from another one that shows only the ground, and
+the glow from the one in front of black:
+
+```cpp
+const auto copy = [&] { return std::vector<uint32_t>(fb->buffer, fb->buffer + size_t{width} * height); };
+const color_t black = openrast::BLACK;
+const openrast::mesh_t nothing;
+
+renderer.render_mesh(fb, db, &nothing, &model_matrix, &camera, &settings, &white);
+renderer.render_plain_background(fb, db, white, &camera, &settings, &ground);
+const std::vector<uint32_t> shadows = copy();
+renderer.render_mesh(fb, db, &mesh, &model_matrix, &camera, &settings, &white);
+const std::vector<uint32_t> on_white = copy();
+renderer.render_mesh(fb, db, &mesh, &model_matrix, &camera, &settings, &black);
+const std::vector<uint32_t> on_black = copy();
+renderer.render_glow(fb, &settings);
+
+openrast::alpha_pictures_t pictures;
+pictures.on_black = on_black.data();
+pictures.on_white = on_white.data();
+pictures.shadows = shadows.data(); // leave out what the scene doesn't have
+pictures.glowing = fb->buffer;
+openrast::picture_with_alpha(pictures, size_t{width} * height, fb->buffer);
+if (!openrast::png_write("model.png", fb->buffer, width, height, &error, openrast::PNG_WITH_ALPHA)) return false;
+```
 
 ## Normal maps
 

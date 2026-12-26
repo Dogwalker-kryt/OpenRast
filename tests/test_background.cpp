@@ -1,7 +1,8 @@
 /**
  * Tests for what is behind the meshes: building, blurring and looking up panoramas, and renderer_t::render_background()
  * against pictures computed in double: where every pixel looks, the ground with the shadows on it, the discs of lights,
- * msaa, that the meshes stay in front of it, and that blocks of pixels look like every pixel computed for itself.
+ * msaa, that the meshes stay in front of it, and that blocks of pixels look like every pixel computed for itself. Then the same
+ * with a single color, renderer_t::render_plain_background().
  */
 
 #include "../src/render/environment.hpp"
@@ -747,12 +748,16 @@ void test_settings() {
  * @brief what render_background() gets
  */
 struct scene_t {
-    const hdr_image_t *panorama;
+    const hdr_image_t *panorama; // null: a page
     camera_t camera = test_camera();
     render_settings_t settings = dark_settings();
     const ground_t *ground = nullptr;
+    color_t page = WHITE;
 
-    void draw(renderer_t *renderer, const buffers_t &buf) const { renderer->render_background(buf.fb, buf.db, panorama, &camera, &settings, ground); }
+    void draw(renderer_t *renderer, const buffers_t &buf) const {
+        if (panorama) renderer->render_background(buf.fb, buf.db, panorama, &camera, &settings, ground);
+        else renderer->render_plain_background(buf.fb, buf.db, page, &camera, &settings, ground);
+    }
 
     /**
      * @brief draws the same with every pixel computed for itself: a few open pixels in a block aren't worth its points
@@ -1108,6 +1113,150 @@ void test_open_pixels() {
     CHECK(changed == 0 && wrong == 0 && different == 0, "open pixels: %d behind a mesh changed, %d others are wrong, %d not the same with 3 threads", changed, wrong, different);
 }
 
+// ---- a page: one color behind the meshes ----
+
+/**
+ * @brief without shadows it is like clearing with its color, whatever the light is
+ */
+void test_plain_page() {
+    constexpr uint32_t W = 203, H = 141;
+    const mesh_t square = make_square(0.6f, 0.4f, {0.9f, 0.2f, 0.1f});
+    const mat4f_t model = mat4f_identity();
+    constexpr color_t black = 0xFF000000u;
+    ground_t ground;
+    ground.height = -0.5f;
+    renderer_t renderer(3), other(1);
+    std::mt19937 rng(54);
+    int different = 0;
+    for (int i = 0; i < 24; ++i) {
+        const camera_t camera = test_camera();
+        const color_t page = black | static_cast<uint32_t>(rng() & 0xFFFFFF);
+        render_settings_t settings = dark_settings();
+        settings.msaa = i % 2 == 0 ? 1 : 4;
+        settings.glow = i % 3 == 0 ? 0.5f : 0.0f;
+        settings.exposure = static_cast<float>(random_number(&rng, 0.1, 5.0));
+        settings.environment_brightness = static_cast<float>(random_number(&rng, 0.0, 2.0));
+        settings.environment_turn = static_cast<float>(i);
+        // a sun in the middle of the picture
+        settings.lighting.count = 1;
+        settings.lighting.lights[0] = {to_float(view_t(camera, W, H).ray(W / 2, H / 5)), {3.0f, 3.0f, 3.0f}, {0.0f, 0.0f, 0.0f}, false, 0.2f};
+        buffers_t got(W, H), expected(W, H);
+        renderer.render_mesh(got.fb, got.db, &square, &model, &camera, &settings, &black);
+        renderer.render_plain_background(got.fb, got.db, page, &camera, &settings, i % 4 < 2 ? nullptr : &ground);
+        other.render_mesh(expected.fb, expected.db, &square, &model, &camera, &settings, &page);
+        different += !std::equal(got.fb->buffer, got.fb->buffer + size_t{W} * H, expected.fb->buffer);
+    }
+    CHECK(different == 0, "a page: %d of 24 pictures aren't like cleared with its color", different);
+
+    // it goes through linear light, all 256 values have to come back
+    const camera_t camera = test_camera();
+    const render_settings_t settings = dark_settings();
+    int wrong = 0;
+    for (uint32_t v = 0; v < 256; ++v) {
+        const color_t page = black | v << 16 | (v * 7 & 0xFF) << 8 | (255 - v);
+        buffers_t buf(24, 19);
+        buf.clear();
+        renderer.render_plain_background(buf.fb, buf.db, page, &camera, &settings, &ground);
+        wrong += std::count(buf.fb->buffer, buf.fb->buffer + size_t{24} * 19, page) != ptrdiff_t{24} * 19;
+    }
+    CHECK(wrong == 0, "a page: %d of 256 colors look like another one", wrong);
+
+    // broken settings don't break anything
+    buffers_t buf(24, 19);
+    buf.clear();
+    render_settings_t strange = settings;
+    for (const float bad : {NOT_A_NUMBER, INFINITY, -INFINITY, 0.0f, -1.0f, 1e30f}) {
+        for (float *value : {&strange.environment_turn, &strange.exposure, &strange.environment_brightness, &ground.height, &ground.eye}) {
+            const float kept = *value;
+            *value = bad;
+            renderer.render_plain_background(buf.fb, buf.db, WHITE, &camera, &strange, &ground);
+            *value = kept;
+        }
+    }
+    CHECK(std::all_of(buf.db->buffer, buf.db->buffer + size_t{24} * 19, [](const float d) { return d == INFINITY; }), "a page: it writes depth");
+}
+
+/**
+ * @brief the shadows on it are those on the ground of a panorama that has this color, and so is the light of the surfaces around
+ *        there. that is too bright at night, because nobody sees that a page is dark: it can only be as many times as bright as under
+ *        light that makes white things look white
+ */
+void test_page_with_shadows() {
+    constexpr uint32_t W = 320, H = 200;
+    const vec3d_t light = {0.5, 0.25, 0.125};
+    const hdr_image_t panorama = constant_panorama(to_float(light));
+    ground_t ground;
+    ground.height = -0.5f;
+    renderer_t renderer(1), other(4);
+    const soft_shadows_t soft = random_soft_shadows(ground.height, 0.0, 0.8, 55);
+    const auto environment = [](const float v) { return environment_build([v](vec3f_t) -> vec3f_t { return {v, v, v}; }, 16); };
+    const environment_t day = environment(1.5f), dusk = environment(0.5f), night = environment(0.01f);
+
+    scene_t scene{nullptr};
+    scene.ground = &ground;
+    scene.page = to_argb(light);
+    scene.settings.soft_shadows = &soft;
+    scene.settings.environment = &day;
+    scene.settings.lighting.count = 1;
+    scene.settings.lighting.lights[0] = {{0.5f, 0.8f, -0.3f}, {1.0f, 0.5f, 0.2f}, {0.0f, 0.0f, 0.0f}, false, 0.1f};
+    shadow_map_t map;
+    CHECK(shadow_map_aim(&map, scene.settings.lighting, 0, scene.camera, {0.0f, 0.0f, 0.0f}, 1.2f, 256), "a page: no shadow map");
+    const mesh_t square = make_square(0.5f, 0.3f, {0.5f, 0.5f, 0.5f});
+    const mat4f_t model = mat4f_identity();
+    renderer.render_shadow_map(&map, &square, &model);
+    scene.settings.shadows = &map;
+
+    const auto draw = [&](const scene_t &s, renderer_t *with, buffers_t *out) {
+        out->clear();
+        s.draw(with, *out);
+    };
+    const auto compare = [&](const buffers_t &a, const buffers_t &b, const int brightest = 255) {
+        int worst = 0;
+        for (size_t p = 0; p < size_t{W} * H; ++p) {
+            const uint32_t color = a.fb->buffer[p];
+            if (std::max({channel(color, 16), channel(color, 8), channel(color, 0)}) <= brightest) worst = std::max(worst, color_difference(color, b.fb->buffer[p]));
+        }
+        return worst;
+    };
+    buffers_t got(W, H), expected(W, H), again(W, H);
+    draw(scene, &renderer, &got);
+    draw(scene, &other, &again);
+    CHECK(std::equal(got.fb->buffer, got.fb->buffer + size_t{W} * H, again.fb->buffer), "a page with shadows: not the same with 4 threads");
+    int changed = 0;
+    for (size_t p = 0; p < size_t{W} * H; ++p) changed += got.fb->buffer[p] != scene.page;
+    scene_t on_panorama = scene;
+    on_panorama.panorama = &panorama;
+    // the sun is on the panorama, not on a page. the shadow map stays its own
+    on_panorama.settings.lighting.lights[0].disc = 0.0f;
+    draw(on_panorama, &renderer, &expected);
+    const int by_day = compare(got, expected);
+    CHECK(by_day <= 1 && changed > 20000, "a page with shadows: %d of 255 off from a panorama of its color, %d pixels show some", by_day, changed);
+    differences_t all;
+    all.add(&renderer, scene, W, H);
+    CHECK(all.worst <= 1, "a page with shadows: blocks are %d of 255 off", all.worst);
+
+    // without the sun, and twice the exposure: then a light of 0.5 makes things white. down to that it is like on a panorama
+    scene.settings.shadows = nullptr;
+    scene.settings.lighting.count = 0;
+    scene.settings.exposure = 2.0f;
+    scene.settings.environment = &dusk;
+    draw(scene, &renderer, &expected);
+    on_panorama = scene;
+    const hdr_image_t half_as_bright = constant_panorama(to_float(light * 0.5));
+    on_panorama.panorama = &half_as_bright;
+    draw(on_panorama, &renderer, &got);
+    // only the panorama has a tone mapping, for what is brighter
+    CHECK(compare(expected, got, 220) <= 1 && compare(expected, got) > 10, "a page at dusk: %d of 255 off from a panorama of its color, %d where it is bright", compare(expected, got, 220), compare(expected, got));
+    scene.settings.environment = on_panorama.settings.environment = &night;
+    draw(on_panorama, &renderer, &got);
+    CHECK(compare(got, expected) > 100, "a panorama at night: the light of surfaces only makes %d of 255 more than at dusk", compare(got, expected));
+    draw(scene, &renderer, &got);
+    CHECK(compare(got, expected) == 0, "a page at night: up to %d of 255 off from dusk", compare(got, expected));
+    scene.settings.environment = &day;
+    draw(scene, &renderer, &got);
+    CHECK(compare(got, expected) > 20, "a page: the light of surfaces only makes %d of 255 more at dusk than by day", compare(got, expected));
+}
+
 } // namespace
 
 void run_background_tests() {
@@ -1137,4 +1286,6 @@ void run_background_tests() {
     test_blocks_with_dots();
     test_blocks_with_discs();
     test_open_pixels();
+    test_plain_page();
+    test_page_with_shadows();
 }

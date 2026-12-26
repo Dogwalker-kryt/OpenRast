@@ -190,7 +190,10 @@ void add_ground(const ground_t &ground, const camera_t *camera, const render_set
     const auto around_of = [&](const float around, const float rest, const float gone) { return std::max(1.0f - gone, 0.0f) * share(around, rest); };
     out->around_share = {around_of(level.around.x, level.all.x - sun.x, missing.x), around_of(level.around.y, level.all.y - sun.y, missing.y),
                          around_of(level.around.z, level.all.z - sun.z, missing.z)};
-    const auto per_light = [](const float all) { return all > 1e-20f ? 1.0f / all : 0.0f; };
+    // lamps make the ground of a dark panorama many times as bright as it was. a page isn't dark, so for them it has at least as much
+    // light as something white needs to look white
+    const float least = out->panorama ? 0.0f : 1.0f / settings.exposure;
+    const auto per_light = [least](const float all) { return std::max(all, least) > 1e-20f ? 1.0f / std::max(all, least) : 0.0f; };
     out->per_light = {per_light(level.all.x), per_light(level.all.y), per_light(level.all.z)};
     // a light from below doesn't get to the ground at all, and has no shadows there
     if (!(missing.x > 0.0f || missing.y > 0.0f || missing.z > 0.0f) || !(map->direction.y > 0.0f)) return;
@@ -372,6 +375,36 @@ void draw_solid(const frame_t &frame, const render_settings_t &settings, const t
     }
 }
 
+/**
+ * @brief draws a background behind the meshes, see renderer_t::render_background()
+ * @param frame has what doesn't depend on the ground
+ * @param to_view from environment_to_view()
+ */
+void draw_background(background_frame_t *frame, openrast::FB2 *fb, const openrast::DB *db, const camera_t *camera, const mat4f_t &projection, const mat4f_t &to_view,
+                     const render_settings_t &settings, const ground_t *ground, render_state_t *state) {
+    pixels_to_camera(fb, to_view, projection, frame->view);
+    for (vec3f_t &v : frame->view) v = {-v.x, -v.y, -v.z};
+    if (ground) {
+        frame->soft = soft_shadows_of(fb, camera, projection, settings);
+        add_ground(*ground, camera, settings, state, frame);
+    }
+
+    const tile_grid_t grid = tile_grid_t::make({0, 0, static_cast<int32_t>(fb->width) - 1, static_cast<int32_t>(fb->height) - 1}, state->pool.size());
+    const size_t pixels = static_cast<size_t>(fb->width) * fb->height;
+    msaa_buffers_t &msaa = state->msaa;
+    const bool samples = msaa.hold(fb, db);
+    state->pool.parallel_for(grid.count(), [&](const size_t tile, unsigned) {
+        const pixel_rect_t rect = grid.tile_rect(tile);
+        if (samples && msaa.tiles[tile] == TILE_DRAWN) {
+            fill_background<openrast::simd::MSAA_SAMPLES>(*frame, {msaa.color.get(), msaa.depth.get(), fb->width, pixels}, fb, rect);
+            return;
+        }
+        fill_background<1>(*frame, {fb->buffer, db->buffer, fb->width, pixels}, fb, rect);
+        // samples that were only marked as cleared are what fb shows now
+        if (samples) msaa.tiles[tile] = TILE_MIRROR;
+    });
+}
+
 } // namespace
 
 struct renderer_t::state_t : render_state_t {
@@ -437,32 +470,23 @@ void renderer_t::render_background(openrast::FB2 *fb, const openrast::DB *db, co
     const mat4f_t to_view = environment_to_view(camera, *settings);
     const mat4f_t projection = camera_projection(camera, static_cast<float>(fb->width) / static_cast<float>(fb->height));
     background_frame_t frame{};
-    pixels_to_camera(fb, to_view, projection, frame.view);
-    for (vec3f_t &v : frame.view) v = {-v.x, -v.y, -v.z};
     frame.panorama = panorama;
     frame.brightness = settings->environment_brightness;
     frame.exposure = settings->exposure;
     frame.glow = _mm256_set1_epi32(settings->glow > 0.0f ? -1 : 0);
     add_discs(settings->lighting, to_view, settings->environment_turn, settings->exposure, 2.0f / (projection.m[1][1] * static_cast<float>(fb->height)), &frame);
-    if (ground) {
-        frame.soft = soft_shadows_of(fb, camera, projection, *settings);
-        add_ground(*ground, camera, *settings, state_.get(), &frame);
-    }
+    draw_background(&frame, fb, db, camera, projection, to_view, *settings, ground, state_.get());
+}
 
-    const tile_grid_t grid = tile_grid_t::make({0, 0, static_cast<int32_t>(fb->width) - 1, static_cast<int32_t>(fb->height) - 1}, state_->pool.size());
-    const size_t pixels = static_cast<size_t>(fb->width) * fb->height;
-    msaa_buffers_t &msaa = state_->msaa;
-    const bool samples = msaa.hold(fb, db);
-    state_->pool.parallel_for(grid.count(), [&](const size_t tile, unsigned) {
-        const pixel_rect_t rect = grid.tile_rect(tile);
-        if (samples && msaa.tiles[tile] == TILE_DRAWN) {
-            fill_background<openrast::simd::MSAA_SAMPLES>(frame, {msaa.color.get(), msaa.depth.get(), fb->width, pixels}, fb, rect);
-            return;
-        }
-        fill_background<1>(frame, {fb->buffer, db->buffer, fb->width, pixels}, fb, rect);
-        // samples that were only marked as cleared are what fb shows now
-        if (samples) msaa.tiles[tile] = TILE_MIRROR;
-    });
+void renderer_t::render_plain_background(openrast::FB2 *fb, const openrast::DB *db, const color_t color, const camera_t *camera,
+                                         const render_settings_t *settings, const ground_t *ground) {
+    if (fb->width == 0 || fb->height == 0) return;
+    const auto linear = [color](const int shift) { return _mm256_cvtss_f32(srgb_to_linear(_mm256_set1_ps(static_cast<float>((color >> shift) & 0xFF) * (1.0f / 255.0f)))); };
+    background_frame_t frame{};
+    frame.plain = {linear(16), linear(8), linear(0)};
+    frame.brightness = 1.0f;
+    const mat4f_t projection = camera_projection(camera, static_cast<float>(fb->width) / static_cast<float>(fb->height));
+    draw_background(&frame, fb, db, camera, projection, environment_to_view(camera, *settings), *settings, ground, state_.get());
 }
 
 void renderer_t::render_glow(openrast::FB2 *fb, const render_settings_t *settings) {

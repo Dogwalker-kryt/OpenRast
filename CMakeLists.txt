@@ -100,6 +100,7 @@ set(OPENRAST_CORE_SOURCES
     src/image/inflate.cpp
     src/image/deflate.cpp
     src/image/png.cpp
+    src/image/alpha.cpp
     src/image/jpeg.cpp
     src/image/image.cpp
     src/image/hdr.cpp

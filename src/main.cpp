@@ -60,7 +60,8 @@ void print_usage() {
         "                     sun) or a panorama, a .hdr file. a sun in it becomes a light of its own\n"
         "  -sun <degrees>     pbr: how high the sun of the sky is, less than 0 after sunset (default 35)\n"
         "  -envturn <degrees> pbr: turns the environment around the model, its sun too\n"
-        "  -background <off|sharp|blurred>  pbr: the environment behind the model (default sharp with -env, else off)\n"
+        "  -background <what> pbr: off, or the environment behind the model: sharp or blurred (default sharp with -env, else\n"
+        "                     off). with every shading: white, black or a color like ff8800, or transparent for a -png with alpha\n"
         "  -exposure <factor> pbr: all light times this (default 1)\n"
         "  -glow <on|off|0-1> pbr: very bright things shine onto what is around them in the picture. a number says with how\n"
         "                     much of their light (default on, which is %.1f)\n"
@@ -134,8 +135,7 @@ bool parse_float(const char *text, const float min, const float max, float *out)
  * @return false on bad input, the reason was already printed
  */
 bool parse_args(const int argc, char **argv, application_t *state, bool *show_help, bool *show_window) {
-    bool shade_given = false, pbr_wanted = false, no_lights = false, env_given = false, sun_given = false;
-    int background = -1;
+    bool shade_given = false, pbr_wanted = false, no_lights = false, env_given = false, sun_given = false, background_given = false;
     for (int i = 1; i < argc; ++i) {
         const char *arg = argv[i];
         const char *value = i + 1 < argc ? argv[i + 1] : nullptr;
@@ -226,14 +226,12 @@ bool parse_args(const int argc, char **argv, application_t *state, bool *show_he
             pbr_wanted = true;
             ++i;
         } else if (is("-background")) {
-            if (!need_value("off, sharp or blurred")) return false;
-            for (background = 0; background < BACKGROUND_COUNT; ++background) {
-                if (strcmp(value, background_name(static_cast<background_t>(background))) == 0) break;
-            }
-            if (background == BACKGROUND_COUNT) {
-                log_error("unknown background " ANSI_BOLD "%s" ANSI_RESET ANSI_GRAY " (off, sharp or blurred)" ANSI_RESET, value);
+            if (!need_value("off, sharp, blurred, transparent or a color")) return false;
+            if (!background_parse(value, state)) {
+                log_error("unknown background " ANSI_BOLD "%s" ANSI_RESET ANSI_GRAY " (off, sharp, blurred, transparent, white, black or a color like ff8800)" ANSI_RESET, value);
                 return false;
             }
+            background_given = true;
             pbr_wanted = true;
             ++i;
         } else if (is("-envturn")) {
@@ -405,8 +403,11 @@ bool parse_args(const int argc, char **argv, application_t *state, bool *show_he
         return false;
     }
     if (sun_given) state->environment_kind = ENVIRONMENT_SKY;
-    if (background >= 0) state->background = static_cast<background_t>(background);
-    else if (env_given || sun_given) state->background = BACKGROUND_SHARP;
+    if (!background_given && (env_given || sun_given)) state->background = BACKGROUND_SHARP;
+    if (state->transparent && (!state->png_file_path || state->write_ppm || state->use_gtk_)) {
+        log_error(ANSI_BOLD "-background transparent" ANSI_RESET " is only for " ANSI_BOLD "-png" ANSI_RESET ", a window or a ppm image can't be see-through");
+        return false;
+    }
 
     // who sets how metallic something is wants to see it
     if (pbr_wanted && !shade_given) state->settings.shade = SHADE_PBR;
@@ -466,6 +467,7 @@ int run(application_t *state, const int argc, char **argv) {
     }
 
     if (state->has_model) {
+        const bool names_background = state->settings.shade == SHADE_PBR || state->transparent || state->page != BLACK;
         log_info("shading       " ANSI_BOLD "%s" ANSI_RESET ANSI_GRAY " · back face culling " ANSI_RESET "%s%s%s%s%s" ANSI_GRAY " · msaa " ANSI_RESET "%s"
                  ANSI_GRAY " · lights " ANSI_RESET "%s" ANSI_GRAY " · shadows " ANSI_RESET "%s%s%s%s%s%s%s%s",
                  shade_mode_name(state->settings.shade), culling_name(state->settings.culling),
@@ -477,8 +479,8 @@ int run(application_t *state, const int argc, char **argv) {
                  state->settings.shade == SHADE_PBR ? ANSI_GRAY " · soft shadows " ANSI_RESET : "",
                  state->settings.shade == SHADE_PBR ? (state->soft ? "on" : "off") : "",
                  state->show_floor ? ANSI_GRAY " · floor" ANSI_RESET : "",
-                 state->settings.shade == SHADE_PBR ? ANSI_GRAY " · background " ANSI_RESET : "",
-                 state->settings.shade == SHADE_PBR ? background_name(state->background) : "",
+                 names_background ? ANSI_GRAY " · background " ANSI_RESET : "",
+                 names_background ? background_name(state).c_str() : "",
                  state->settings.shade == SHADE_PBR ? ANSI_GRAY " · glow " ANSI_RESET : "",
                  state->settings.shade == SHADE_PBR ? (state->glow > 0.0f ? "on" : "off") : "");
         log_info("threads       " ANSI_BOLD "%u" ANSI_RESET "%s", state->renderer->threads(),
@@ -500,17 +502,17 @@ int run(application_t *state, const int argc, char **argv) {
 
         g_object_unref(state->gtk_app_);
         state->gtk_app_ = nullptr;
-    } else if (draws_picture) {
-        rasterize_frame(state);
-    }
-#else
-    if (draws_picture) rasterize_frame(state);
+    } else
 #endif
+    if (draws_picture) {
+        if (state->transparent) rasterize_transparent(state);
+        else rasterize_frame(state);
+    }
 
     if (state->png_file_path != nullptr) {
         std::string error;
         if (!openrast::png_write(state->png_file_path, state->frame_buffer_->buffer, state->frame_buffer_->width,
-                                 state->frame_buffer_->height, &error)) {
+                                 state->frame_buffer_->height, &error, state->transparent ? openrast::PNG_WITH_ALPHA : openrast::PNG_WITHOUT_ALPHA)) {
             log_error("%s", error.c_str());
             return -1;
         }

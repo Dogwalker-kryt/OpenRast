@@ -23,6 +23,11 @@ Each version's section is also the text of its GitHub release.
   library, on by default with `-env`. With `-floor` the model stands on the ground of the sky or the photo and throws
   its shadow onto it. It is only drawn where no mesh is, smooth outlines with MSAA included, and adds about 1 ms to a
   frame of 1280 × 720 on 4 cores
+- Pictures for any page: `-background transparent` writes a `-png` with alpha. Smooth edges, glass, the shadows on the floor and
+  the glow let through as much of what is behind them as they should. `-background white`, `black` or a color like `ff8800` puts
+  the model on a page of that color, in the window too, and of its floor only the shadows can be seen there. In the library
+  `picture_with_alpha()` makes such a picture out of the ones in front of black and white, `png_write()` writes it with
+  `PNG_WITH_ALPHA`, and `renderer_t::render_plain_background()` draws the shadows on a page
 - A sun in an `.hdr` panorama is found and becomes a directional light (`panorama_take_sun()`), so photos give shadows that lie
   like the real ones in the picture and have edges as soft as those
 - The edges of shadows get softer the farther away what casts them is, as in the light of the real sun: sharp at the foot of a

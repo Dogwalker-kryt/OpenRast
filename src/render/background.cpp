@@ -42,9 +42,13 @@ __always_inline look8_t look_at(const background_frame_t &frame, const __m256 x,
 }
 
 /**
- * @brief where 8 pixels look in the panorama, see panorama_place()
+ * @brief where 8 pixels look in the panorama, see panorama_place(). without one that is the same for all of them
  */
 __always_inline void find_in_panorama(const background_frame_t &frame, const look8_t &look, __m256 (&place)[2]) {
+    if (!frame.panorama) {
+        place[0] = place[1] = _mm256_setzero_ps();
+        return;
+    }
     __m256 to[3] = {look.view[0], look.view[1], look.view[2]};
     if (frame.ground && frame.eye > 0.0f) {
         to[0] = _mm256_blendv_ps(to[0], _mm256_fmadd_ps(to[0], look.far, _mm256_set1_ps(frame.camera.x)), look.on_ground);
@@ -52,6 +56,14 @@ __always_inline void find_in_panorama(const background_frame_t &frame, const loo
         to[2] = _mm256_blendv_ps(to[2], _mm256_fmadd_ps(to[2], look.far, _mm256_set1_ps(frame.camera.z)), look.on_ground);
     }
     panorama_place(*frame.panorama, to[0], to[1], to[2], place);
+}
+
+/**
+ * @brief the light that comes from there
+ */
+__always_inline rgb8_t light_at(const background_frame_t &frame, const __m256 (&place)[2]) {
+    if (!frame.panorama) return {_mm256_set1_ps(frame.plain.x), _mm256_set1_ps(frame.plain.y), _mm256_set1_ps(frame.plain.z)};
+    return panorama_at(*frame.panorama, place);
 }
 
 /**
@@ -133,10 +145,19 @@ __always_inline void add_discs(const background_frame_t &frame, const look8_t &l
 }
 
 /**
+ * @brief light as the screen shows it
+ */
+__always_inline developed8_t on_screen(const background_frame_t &frame, const rgb8_t &light) {
+    if (frame.panorama) return develop<false>(light, frame.exposure);
+    const auto color = [](const __m256 c) { return linear_to_srgb(_mm256_min_ps(_mm256_max_ps(c, _mm256_setzero_ps()), _mm256_set1_ps(1.0f))); };
+    return {{color(light.r), color(light.g), color(light.b)}, _mm256_setzero_ps()};
+}
+
+/**
  * @return packed ARGB
  */
 __always_inline __m256i show(const background_frame_t &frame, const rgb8_t &light) {
-    const developed8_t shown = develop<false>(light, frame.exposure);
+    const developed8_t shown = on_screen(frame, light);
     return keep_brightness(pack_rgb(shown.colors.r, shown.colors.g, shown.colors.b), shown.peak, frame.glow);
 }
 
@@ -148,7 +169,7 @@ __attribute__((noinline)) __m256i row_of_8(const background_frame_t &frame, cons
     __m256 place[2];
     find_in_panorama(frame, look, place);
     const __m256 missing = frame.ground && frame.shadow.depth ? missing_at(frame, look) : _mm256_setzero_ps();
-    rgb8_t light = light_up(frame, panorama_at(*frame.panorama, place), share_at(frame, look), missing);
+    rgb8_t light = light_up(frame, light_at(frame, place), share_at(frame, look), missing);
     if (frame.disc_count > 0) add_discs(frame, look, &light);
     return show(frame, light);
 }
@@ -451,7 +472,7 @@ __always_inline bool connect_colors(const background_frame_t &frame, const rgb8_
     // from 0 to 255, and how much brighter than the screen they are
     points_t channels[4];
     for (int i = 0; i < 2; ++i) {
-        const developed8_t d = develop<false>(light[i], frame.exposure);
+        const developed8_t d = on_screen(frame, light[i]);
         const auto scaled = [](const __m256 c) { return _mm256_mul_ps(_mm256_min_ps(_mm256_max_ps(c, _mm256_setzero_ps()), _mm256_set1_ps(1.0f)), _mm256_set1_ps(255.0f)); };
         const __m256 values[4] = {scaled(d.colors.r), scaled(d.colors.g), scaled(d.colors.b), _mm256_and_ps(brightness_steps(d.peak), _mm256_castsi256_ps(frame.glow))};
         for (int c = 0; c < 4; ++c) (i == 0 ? channels[c].upper : channels[c].lower) = values[c];
@@ -505,9 +526,9 @@ __attribute__((noinline)) bool block_from_points(const background_frame_t &frame
     // mostly the colors of the points are enough
     const rgb8_t shares[2] = {share_at(frame, points[0]), share_at(frame, points[1])};
     if (sees_soft && missing.same && see_enough(places[0], places[1], 1.0f)) {
-        const rgb8_t seen[2] = {panorama_at(*frame.panorama, at[0]), panorama_at(*frame.panorama, at[1])};
+        const rgb8_t seen[2] = {light_at(frame, at[0]), light_at(frame, at[1])};
         const auto most = [&seen](const int i) { return _mm256_max_ps(_mm256_max_ps(seen[i].r, seen[i].g), seen[i].b); };
-        if (brightest_around(*frame.panorama, places[0], places[1]) <= MOST_BRIGHTER * points_t{most(0), most(1)}.range().high) {
+        if (!frame.panorama || brightest_around(*frame.panorama, places[0], places[1]) <= MOST_BRIGHTER * points_t{most(0), most(1)}.range().high) {
             const rgb8_t light[2] = {light_up(frame, seen[0], shares[0], missing.all), light_up(frame, seen[1], shares[1], missing.all)};
             if (connect_colors<SIZE>(frame, light, wanted, out)) return true;
         }
@@ -529,7 +550,7 @@ __attribute__((noinline)) bool block_from_points(const background_frame_t &frame
         rgb8_t share = shares[0];
         if (share_on_lines) share = {lines.at(2, e), lines.at(3, e), lines.at(4, e)};
         else if (soft) share = share_at(frame, look_at(frame, pixel_middles_x(x + e * 8), pixel_middles_y(y + r)));
-        _mm256_store_si256(eight_of(out, r, e), show(frame, light_up(frame, panorama_at(*frame.panorama, place), share, missing.at(r, e))));
+        _mm256_store_si256(eight_of(out, r, e), show(frame, light_up(frame, light_at(frame, place), share, missing.at(r, e))));
     };
     for_wanted<SIZE>(wanted, draw, [&](const int r) __attribute__((always_inline)) { lines.go_to_row(r, share_on_lines ? 5 : 2); });
     return true;

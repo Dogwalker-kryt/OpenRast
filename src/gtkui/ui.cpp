@@ -414,7 +414,7 @@ gboolean on_key(GtkEventControllerKey *, const guint keyval, guint, const GdkMod
 
         case GDK_KEY_b:
             state->background = static_cast<background_t>((state->background + 1) % BACKGROUND_COUNT);
-            log_gtk("background " ANSI_BOLD "%s" ANSI_RESET "%s", background_name(state->background), only_for_pbr(state));
+            log_gtk("background " ANSI_BOLD "%s" ANSI_RESET "%s", background_name(state).c_str(), only_for_pbr(state));
             break;
 
         case GDK_KEY_Left:

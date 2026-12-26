@@ -2,8 +2,8 @@
 
 /**
  * @file
- * @brief the colors of what renderer_t::render_background() shows behind the meshes: a panorama, the ground with the shadows
- *        on it, and the discs of lights
+ * @brief the colors of what renderer_t::render_background() shows behind the meshes: a panorama or one color, the ground with the
+ *        shadows on it, and the discs of lights
  */
 
 #include "../image/image.hpp"
@@ -21,7 +21,8 @@ namespace openrast {
  */
 struct background_frame_t {
     vec3f_t view[3]; // from the camera to a pixel, otherwise like in pbr_frame_t
-    const hdr_image_t *panorama; // not empty
+    const hdr_image_t *panorama; // not empty. null: everything has the same color, and there is no tone mapping
+    vec3f_t plain;               // that color, linear
     float brightness;
     float exposure;
     __m256i glow; // see pbr_frame_t

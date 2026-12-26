@@ -175,6 +175,17 @@ public:
                            const render_settings_t *settings, const ground_t *ground = nullptr);
 
     /**
+     * @brief the same with a single color, for a picture on a page that has it: all that can be seen of the ground are the shadows on
+     *        it and the light of the surfaces around there
+     * @param color as the screen shows it, packed ARGB, its A doesn't count. everything without a shadow gets exactly that, whatever
+     *        the lights are
+     * @param ground null = none, but then it is quicker to clear with the color
+     * @note picture_with_alpha() makes a picture that suits all pages out of two or three
+     */
+    void render_plain_background(openrast::FB2 *fb, const openrast::DB *db, color_t color, const camera_t *camera, const render_settings_t *settings,
+                                 const ground_t *ground);
+
+    /**
      * @brief makes everything that is too bright for the screen shine onto the pixels around it, like it does in a camera or an
      *        eye: things that glow, the sun and what mirrors it
      * @param settings the ones of the draws into fb. the glow of the last one counts, 0 = nothing happens

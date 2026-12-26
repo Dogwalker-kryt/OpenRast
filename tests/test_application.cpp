@@ -1,12 +1,16 @@
 /**
  * Tests for what the program keeps track of between its frames: which soft shadows a model has while it moves, when it stops, when
- * the light changes, and when they take too long. And for the files that get opened while it runs.
+ * the light changes, and when they take too long. For the files that get opened while it runs. And for what is behind the model:
+ * colors, and pictures with alpha that look on every page like the ones drawn for it.
  */
 
 #include "../src/application.hpp"
 #include "test_common.hpp"
+#include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <fcntl.h>
@@ -589,6 +593,122 @@ void test_open_in_demo() {
     CHECK(has_ending("a.Obj", ".obj") && !has_ending("obj", ".obj") && !has_ending("a.obj.txt", ".obj") && has_ending(".glb", ".glb"), "the ending of a file");
 }
 
+// ---- what is behind the model ----
+
+void test_background_names() {
+    const struct {
+        const char *text;
+        background_t background;
+        color_t page;
+        bool transparent;
+        const char *name;
+    } known[] = {{"sharp", BACKGROUND_SHARP, BLACK, false, "sharp"},       {"ff8800", BACKGROUND_OFF, 0xFFFF8800u, false, "#ff8800"},
+                 {"blurred", BACKGROUND_BLURRED, BLACK, false, "blurred"}, {"transparent", BACKGROUND_OFF, BLACK, true, "transparent"},
+                 {"white", BACKGROUND_OFF, WHITE, false, "white"},         {"off", BACKGROUND_OFF, BLACK, false, "off"},
+                 {"#3B6ea5", BACKGROUND_OFF, 0xFF3B6EA5u, false, "#3b6ea5"}, {"black", BACKGROUND_OFF, BLACK, false, "off"},
+                 {"#FFFFFF", BACKGROUND_OFF, WHITE, false, "white"},       {"000001", BACKGROUND_OFF, 0xFF000001u, false, "#000001"}};
+    application_t state;
+    // nothing is left of the one before
+    for (const auto &k : known) {
+        CHECK(background_parse(k.text, &state) && state.background == k.background && state.page == k.page && state.transparent == k.transparent && background_name(&state) == k.name,
+              "-background %s: background %d, page %08x, transparent %d, named %s", k.text, state.background, state.page, state.transparent, background_name(&state).c_str());
+    }
+    for (const char *text : {"", "#", "fff", "#12345", "1234567", "#1234567", "12345g", "+12345", " 12345", "0x1234", "White", "none"}) {
+        CHECK(!background_parse(text, &state) && state.background == BACKGROUND_OFF && state.page == 0xFF000001u && !state.transparent, "-background \"%s\": page %08x", text, state.page);
+    }
+}
+
+/**
+ * @brief a picture for a page nobody knows looks on every page like one that was drawn for it, with everything that a model can have
+ */
+void test_transparent() {
+    constexpr int OTHER = 255; // that page can't look like the picture
+    const struct {
+        const char *name;
+        shade_mode_t shade;
+        uint8_t msaa;
+        bool floor, glass, glow;
+        int on_white, on_blue, on_black; // how much they can differ
+    } kinds[] = {{"pbr", SHADE_PBR, 1, false, false, false, 1, 1, 1},
+                 {"pbr with msaa", SHADE_PBR, 4, false, false, false, 2, 2, 2},
+                 // a shadow on a color isn't quite the color times the shadow on white. black pages have a floor that isn't black
+                 {"pbr with a floor", SHADE_PBR, 1, true, false, false, 1, 25, OTHER},
+                 {"pbr with a floor and msaa", SHADE_PBR, 4, true, false, false, 2, 25, OTHER},
+                 {"glass", SHADE_PBR, 4, true, true, false, 4, 25, OTHER},
+                 // that can't be seen on a white page, but the picture doesn't know
+                 {"glow", SHADE_PBR, 4, false, false, true, OTHER, OTHER, 2},
+                 {"smooth", SHADE_SMOOTH, 4, false, false, false, 2, 2, 2},
+                 {"smooth with a floor", SHADE_SMOOTH, 1, true, false, false, 1, 1, 1},
+                 {"normals", SHADE_NORMALS, 1, false, false, false, 1, 1, 1}};
+    for (const auto &kind : kinds) {
+        program_t program(false);
+        application_t &state = program.state;
+        state.settings.shade = kind.shade;
+        state.settings.msaa = kind.msaa;
+        state.show_floor = kind.floor;
+        state.shadows = true;
+        state.pbr_lights = LIGHTING_SUN;
+        state.soft_directions = SOFT_SHADOWS_MIN_DIRECTIONS;
+        state.glow = kind.glow ? 0.5f : 0.0f;
+        if (kind.glow) state.settings.exposure = 4.0f;
+        if (kind.glass) {
+            state.mesh.colors.assign(state.mesh.positions.size(), {0.5f, 0.5f, 0.5f});
+            state.mesh.alphas.assign(state.mesh.positions.size(), 0.6f);
+            state.mesh.blended_triangles = 12;
+        }
+        const uint32_t *pixels = state.frame_buffer_->buffer;
+        const size_t count = state.width * state.height;
+        state.transparent = true;
+        rasterize_transparent(&state);
+        const std::vector<uint32_t> picture(pixels, pixels + count);
+        state.transparent = false;
+
+        int empty = 0, solid = 0, between = 0;
+        for (const uint32_t p : picture) ++(p >> 24 == 0 ? empty : p >> 24 == 255 ? solid : between);
+        const bool shadows = kind.floor && kind.shade == SHADE_PBR, edges = kind.msaa == 4;
+        CHECK(empty > 2000 && solid > 250, "transparent, %s: %d empty pixels, %d solid ones", kind.name, empty, solid);
+        CHECK(shadows || kind.glow ? between > 1000 : edges ? between > 20 && between < 200 : between == 0, "transparent, %s: %d pixels let some light through", kind.name, between);
+
+        const struct {
+            color_t color;
+            int most;
+        } pages[] = {{WHITE, kind.on_white}, {0xFF3B6EA5u, kind.on_blue}, {BLACK, kind.on_black}};
+        for (const auto &page : pages) {
+            state.page = page.color;
+            rasterize_frame(&state);
+            int worst = 0;
+            size_t has_color = 0;
+            for (size_t i = 0; i < count; ++i) {
+                const uint32_t alpha = picture[i] >> 24;
+                for (const int shift : {0, 8, 16}) {
+                    const uint32_t on_it = ((picture[i] >> shift & 0xFF) * alpha + (page.color >> shift & 0xFF) * (255 - alpha) + 127) / 255;
+                    worst = std::max(worst, std::abs(static_cast<int>(on_it) - static_cast<int>(pixels[i] >> shift & 0xFF)));
+                }
+                has_color += pixels[i] == page.color;
+            }
+            CHECK(worst <= page.most && pixels[0] == page.color && has_color > 2000, "transparent, %s: up to %d of 255 off on the page %08x. drawn on it, %zu pixels have its color", kind.name, worst,
+                  page.color, has_color);
+            if (shadows && page.color == BLACK) CHECK(worst > 100, "transparent, %s: no floor on a black page", kind.name);
+        }
+    }
+
+    // the triangles that are there without a model
+    application_t state;
+    state.width = 640;
+    state.height = 300;
+    state.frame_buffer_ = openrast::create_FB2(640, 300);
+    rasterize_transparent(&state);
+    const uint32_t *pixels = state.frame_buffer_->buffer;
+    const auto is_empty = [](const uint32_t p) { return p == 0; };
+    const auto is_solid = [](const uint32_t p) { return p >> 24 == 255; };
+    const ptrdiff_t empty = std::count_if(pixels, pixels + size_t{640} * 300, is_empty), solid = std::count_if(pixels, pixels + size_t{640} * 300, is_solid);
+    CHECK(solid > 5000 && empty + solid == ptrdiff_t{640} * 300, "transparent, the demo: %td empty pixels, %td solid ones", empty, solid);
+    state.page = 0xFF3B6EA5u;
+    rasterize_frame(&state);
+    CHECK(pixels[0] == state.page && std::count(pixels, pixels + size_t{640} * 300, state.page) == empty, "the demo isn't on the page");
+    free_state(&state);
+}
+
 } // namespace
 
 void run_application_tests() {
@@ -601,4 +721,6 @@ void run_application_tests() {
     test_open_again();
     test_open_environment();
     test_open_in_demo();
+    test_background_names();
+    test_transparent();
 }

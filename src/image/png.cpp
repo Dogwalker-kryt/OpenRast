@@ -1,7 +1,7 @@
 /**
  * @file
  * @brief png decoder: every color type and bit depth, all five filters and adam7 interlacing; and the encoder
- *        for 8 bit RGB
+ *        for 8 bit RGB and RGBA
  */
 
 #include "deflate.hpp"
@@ -344,7 +344,6 @@ bool png_decode(const uint8_t *data, const size_t size, image_t *out, std::strin
 
 namespace {
 
-constexpr size_t RGB_BYTES = 3;
 constexpr size_t IDAT_BYTES = size_t{1} << 20; // the compressed data goes into chunks of at most this
 
 void put_u32(uint8_t *p, const uint32_t v) {
@@ -376,16 +375,18 @@ uint32_t signed_sum(const uint8_t *bytes, const size_t length) {
 /**
  * @brief filters one row with each of the five png filters and keeps the one whose bytes, read as signed values,
  *        add up to the least: the heuristic libpng uses, small values compress best
+ * @tparam BYTES of a pixel
  * @param candidates room for 4 rows, the filter "none" is the row itself
  * @return the filter type, the filtered row is in out
  */
+template <size_t BYTES>
 uint8_t filter_row(const uint8_t *row, const uint8_t *prior, const size_t length, uint8_t *candidates, uint8_t *out) {
     uint8_t *const sub = candidates;
     uint8_t *const up = candidates + length;
     uint8_t *const average = candidates + 2 * length;
     uint8_t *const paeth_row = candidates + 3 * length;
     // the first pixel has nothing on its left, a and c are 0 there and paeth picks b
-    const size_t first = std::min(RGB_BYTES, length);
+    const size_t first = std::min(BYTES, length);
     for (size_t i = 0; i < first; ++i) {
         sub[i] = row[i];
         up[i] = static_cast<uint8_t>(row[i] - prior[i]);
@@ -394,9 +395,9 @@ uint8_t filter_row(const uint8_t *row, const uint8_t *prior, const size_t length
     }
     // no branches, so that the compiler can vectorize it
     for (size_t i = first; i < length; ++i) {
-        const int a = row[i - RGB_BYTES];
+        const int a = row[i - BYTES];
         const int b = prior[i];
-        const int c = prior[i - RGB_BYTES];
+        const int c = prior[i - BYTES];
         sub[i] = static_cast<uint8_t>(row[i] - a);
         up[i] = static_cast<uint8_t>(row[i] - b);
         average[i] = static_cast<uint8_t>(row[i] - ((a + b) >> 1));
@@ -421,41 +422,49 @@ uint8_t filter_row(const uint8_t *row, const uint8_t *prior, const size_t length
     return best;
 }
 
+/**
+ * @brief every row as a filter type byte and its filtered bytes, compressed: what is in the IDAT chunks
+ * @tparam BYTES of a pixel, 3 for RGB or 4 for RGBA
+ */
+template <size_t BYTES>
+std::vector<uint8_t> compress_rows(const uint32_t *pixels, const uint32_t width, const uint32_t height) {
+    const size_t length = static_cast<size_t>(width) * BYTES;
+    std::vector<uint8_t> filtered((length + 1) * height);
+    std::vector<uint8_t> row(length);
+    std::vector<uint8_t> prior(length, 0); // the row before, without a filter
+    std::vector<uint8_t> candidates(4 * length);
+    for (uint32_t y = 0; y < height; ++y) {
+        const uint32_t *source = pixels + static_cast<size_t>(y) * width;
+        for (uint32_t x = 0; x < width; ++x) {
+            row[BYTES * x] = static_cast<uint8_t>(source[x] >> 16);
+            row[BYTES * x + 1] = static_cast<uint8_t>(source[x] >> 8);
+            row[BYTES * x + 2] = static_cast<uint8_t>(source[x]);
+            if constexpr (BYTES == 4) row[BYTES * x + 3] = static_cast<uint8_t>(source[x] >> 24);
+        }
+        uint8_t *target = filtered.data() + static_cast<size_t>(y) * (length + 1);
+        target[0] = filter_row<BYTES>(row.data(), prior.data(), length, candidates.data(), target + 1);
+        std::swap(row, prior);
+    }
+    return zlib_compress(filtered.data(), filtered.size());
+}
+
 } // namespace
 
-bool png_encode(const uint32_t *pixels, const uint32_t width, const uint32_t height, std::vector<uint8_t> *out, std::string *error) try {
+bool png_encode(const uint32_t *pixels, const uint32_t width, const uint32_t height, std::vector<uint8_t> *out, std::string *error, const png_alpha_t alpha) try {
     if (pixels == nullptr || out == nullptr) return fail(error, "no pixels to encode");
     static_assert(IMAGE_MAX_SIDE == 16384, "the message below names the limit");
     if (width == 0 || height == 0 || width > IMAGE_MAX_SIDE || height > IMAGE_MAX_SIDE) {
         return fail(error, "png width and height have to be from 1 to 16384");
     }
 
-    // every row as a filter type byte and the filtered RGB bytes, the previous row unfiltered for the filters
-    const size_t length = static_cast<size_t>(width) * RGB_BYTES;
-    std::vector<uint8_t> filtered((length + 1) * height);
-    std::vector<uint8_t> row(length);
-    std::vector<uint8_t> prior(length, 0);
-    std::vector<uint8_t> candidates(4 * length);
-    for (uint32_t y = 0; y < height; ++y) {
-        const uint32_t *source = pixels + static_cast<size_t>(y) * width;
-        for (uint32_t x = 0; x < width; ++x) {
-            row[RGB_BYTES * x] = static_cast<uint8_t>(source[x] >> 16);
-            row[RGB_BYTES * x + 1] = static_cast<uint8_t>(source[x] >> 8);
-            row[RGB_BYTES * x + 2] = static_cast<uint8_t>(source[x]);
-        }
-        uint8_t *target = filtered.data() + static_cast<size_t>(y) * (length + 1);
-        target[0] = filter_row(row.data(), prior.data(), length, candidates.data(), target + 1);
-        std::swap(row, prior);
-    }
-    const std::vector<uint8_t> compressed = zlib_compress(filtered.data(), filtered.size());
-
+    const std::vector<uint8_t> compressed = alpha == PNG_WITH_ALPHA ? compress_rows<4>(pixels, width, height) : compress_rows<3>(pixels, width, height);
     std::vector<uint8_t> png(SIGNATURE, SIGNATURE + 8);
     png.reserve(compressed.size() + 64);
     uint8_t header[13] = {};
     put_u32(header, width);
     put_u32(header + 4, height);
     header[8] = 8;      // bits per sample
-    header[9] = PNG_RGB;
+    header[9] = alpha == PNG_WITH_ALPHA ? PNG_RGBA : PNG_RGB;
     // compression, filter method and interlacing stay 0: deflate, the five filters, no interlacing
     put_chunk(&png, "IHDR", header, sizeof(header));
     for (size_t pos = 0; pos < compressed.size(); pos += IDAT_BYTES) {
@@ -469,10 +478,10 @@ bool png_encode(const uint32_t *pixels, const uint32_t width, const uint32_t hei
     return fail(error, "out of memory while encoding png");
 }
 
-bool png_write(const char *path, const uint32_t *pixels, const uint32_t width, const uint32_t height, std::string *error) {
+bool png_write(const char *path, const uint32_t *pixels, const uint32_t width, const uint32_t height, std::string *error, const png_alpha_t alpha) {
     if (path == nullptr) return fail(error, "no png file name");
     std::vector<uint8_t> png;
-    if (!png_encode(pixels, width, height, &png, error)) return false;
+    if (!png_encode(pixels, width, height, &png, error, alpha)) return false;
     FILE *file = std::fopen(path, "wb");
     if (file == nullptr) {
         if (error) *error = std::string("could not create ") + path + ": " + std::strerror(errno);

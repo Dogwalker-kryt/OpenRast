@@ -168,6 +168,9 @@ the library and builds the example against it, and checks that OpenRast draws th
 - Where only some points of a block are computed, the picture is compared with one that has every pixel computed for itself:
   with skies, noise, single bright or dark pixels, random shadows on the ground, and lights smaller than a pixel. What
   changes slowly is at most 1 of 255 off. Elsewhere a pixel may show what can be seen up to an eighth of a pixel next to it.
+- A page of one color has exactly this color wherever nothing changes the light on it, for all 256 values of a channel, any
+  exposure and any lights, as if the picture had been cleared with it. The shadows on it are those on the ground of a panorama that
+  has the same light everywhere.
 - A sun put into a panorama comes out of it again with the same light, direction and size.
 - The sky is compared with light that was followed on 400,000 random paths per direction through the same air: it is
   within 1.5 to 4.5 % of that on average, with a high and with a low sun. Sky, sun and ground are one scene, a surface like
@@ -191,7 +194,9 @@ the library and builds the example against it, and checks that OpenRast draws th
   libjpeg-turbo headers (`libjpeg-turbo8-dev`).
 - Deflate gives back data that takes every path of the compressor (long runs, matches at the far end of the window, stored
   block limits, blocks of different kinds after each other) and compresses it to about what zlib does. Encoded PNGs have
-  well-formed chunks, decode to the same pixels and between them use all five row filters.
+  well-formed chunks, decode to the same pixels and between them use all five row filters, with alpha and without.
+- Pictures with alpha are put on random pages and compared with what should be there: edges that cover any part of a pixel, with
+  gray shadows behind them on every page and colored ones on white, and a glow on black, at most 2 of 255 off each.
 - The OBJ parser reads 50,000 numbers to exactly the float `strtof()` gives (random ones, what exporters write, and decimals
   right next to the halfway point between two floats), lines of every length across the blocks it reads, and the same
   numbers in a locale with a decimal comma.
@@ -230,6 +235,8 @@ the library and builds the example against it, and checks that OpenRast draws th
 - Files that are opened while it runs: the picture of a model is the same to the bit as if the program had been started with it,
   whatever was there before, one that can't be read changes no pixel, and the same model once more keeps the camera and the moment
   of its animation. A panorama is seen at once, and the next one takes its place.
+- What is behind the model: the names of `-background`, and pictures with a transparent one. Put on a white, a blue and a black page
+  they look like the ones the program draws for these pages, with MSAA, glass, shadows and glow, in every shading mode.
 
 ## Fuzzing
 

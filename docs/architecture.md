@@ -70,7 +70,7 @@ flowchart TD
 | `src/gltf/` | glTF 2.0 loader: `.gltf` and `.glb`, their buffers, the node tree and materials, into what the OBJ path gives; skins, morph targets and animations (`gltf_animation.*`); and its JSON parser |
 | `src/render/material.*` | MTL parsing, finding texture files on disk, loading them |
 | `src/render/image_jobs.hpp` | Decodes and converts the images of a model side by side, for both loaders |
-| `src/image/` | Image decoders written from scratch: PNG with its own inflate, JPEG, TGA, PNM, Radiance `.hdr`; and the PNG encoder with its own deflate |
+| `src/image/` | Image decoders written from scratch: PNG with its own inflate, JPEG, TGA, PNM, Radiance `.hdr`; the PNG encoder with its own deflate; and pictures with alpha (`alpha.*`) |
 | `src/render/texture.*`, `texture_sample.hpp` | Mipmapped textures and the AVX2 samplers |
 | `src/render/mesh.*` | Turns the parsed model into a render mesh; `mesh_load()` picks the loader by extension |
 | `src/render/animation.*`, `animation_detail.hpp` | Models that move: poses from clips, and the mesh in a pose |
@@ -84,7 +84,7 @@ flowchart TD
 | `src/render/environment.*`, `environment_sample.hpp` | The light from all around for pbr shading: made from a panorama or a function, blurred for every roughness, and looked up for 8 directions at a time |
 | `src/render/panorama.*`, `panorama_sample.hpp` | Panoramas, the pictures of everything around that environments are made from and backgrounds show: computing one, taking the sun out, and looking up 8 directions at a time |
 | `src/render/sky.*` | The computed sky, its ground and its sun |
-| `src/render/background.*` | What is behind the meshes, in blocks of pixels: the panorama, the ground with the shadows on it, the discs of lights |
+| `src/render/background.*` | What is behind the meshes, in blocks of pixels: the panorama or a color, the ground with the shadows on it, the discs of lights |
 | `src/render/pbr.*` | The physically based shader and its table of how much microfacets reflect |
 | `src/render/tone.hpp` | Tone mapping: light of any brightness into colors of the screen, and back |
 | `src/render/renderer_pbr.cpp` | Compiles the pbr draws, in parallel with `renderer.cpp` |
@@ -919,6 +919,11 @@ edges of lamps a thousand times as bright as what is next to them.
 - **Blurred**: `panorama_blur()` makes every pixel the average of a circle, like a lens that is focused on the model,
   with the octahedral maps of the environments. The sun would become a disc still a thousand times as bright as white
   then, with an edge like a staircase, so lights get dimmed to 64 times the average beforehand.
+- **A color** instead of a panorama is what `render_plain_background()` draws, for a picture on a page. Where nothing changes the
+  light on the ground a pixel gets exactly that color, there is no tone mapping. Shadows are as dark as on any other ground, for
+  that only counts what part of the light is missing. Light that surfaces give the ground gets compared with the light that is there
+  too, and at night a small lamp would make the page many times as bright. But nobody can tell from a page that it is night. So
+  it counts as if there was at least as much light as it takes to make a white thing look white.
 
 ### Glass and smoke
 
@@ -996,6 +1001,23 @@ an eye the light of a lamp also gets scattered a bit, and that glow around it is
   nothing else happens.
 - **Threads** share the picture in strips of 32 rows. Some of the light of a strip belongs to a row of texels of the next one.
   It waits in a row of its own until both are done, so all sums come in the same order with any number of threads.
+
+### Pictures with alpha
+
+`-background transparent` writes a PNG that can be put on any page. No shader knows about it. The program draws the model in
+front of black and once more in front of white, and `picture_with_alpha()` (`src/image/alpha.cpp`) looks at the difference: a
+pixel that looks the same both times hides the page, and where one is black and the other white there is nothing. In between, at
+smooth edges and behind glass, it says how much of the page gets through. So this works for everything the renderer can draw, and
+costs a second picture.
+
+- **One alpha for three channels**: red glass lets red light through and no other, but a PNG can't say that. The alpha is
+  the average of the three then, and the color is too bright in front of black by as much as it is too dark in front of white.
+- **Shadows** on the ground can't be seen in front of black. They come from a third picture, the ground in front of white without the
+  model, and count as much as gets through the model there. A gray shadow is black with an alpha. Where surfaces color the
+  ground around them, that is light on top of it. On a white page it looks exactly as if it had been drawn there. Browsers mix the
+  colors of the screen, not light, so on others the darkest shadows can be up to 25 of 255 brighter or darker.
+- **The glow** is light on top of whatever there is, and a PNG can't say that either. It comes from the picture in front of black
+  and is exactly right on a black page. On a white one a real glow couldn't be seen, here it looks like colored mist.
 
 ### Threads
 
@@ -1127,7 +1149,8 @@ nothing where they don't. Meshes put together without `mesh_build()` have no sam
 
 ## Showing the result
 
-- **`-png`**: `png_write()` encodes the framebuffer as an 8 bit RGB PNG, see [Image encoder](#image-encoder) below.
+- **`-png`**: `png_write()` encodes the framebuffer as an 8 bit RGB PNG, see [Image encoder](#image-encoder) below, or as RGBA after
+  `-background transparent`.
 - **`-ppm`**: `write_ppm_FB2()` writes a binary P6 file.
 - **`-gtk`**: `realtime_tick()` runs once per monitor refresh. It turns the camera while the model spins, renders
   when something changed and updates the statistics in the title twice a second. `draw()` wraps the framebuffer in a
@@ -1159,7 +1182,8 @@ under AddressSanitizer and UBSan.
 
 ## Image encoder
 
-`png_encode()` (`png.cpp`) writes 8 bit RGB, the alpha of the framebuffer is left out. Every row gets the filter
+`png_encode()` (`png.cpp`) writes 8 bit RGB, or RGBA with `PNG_WITH_ALPHA`. The alpha of the framebuffer normally isn't one, it
+says how bright a pixel is, so it is left out unless somebody asks for it. Every row gets the filter
 (none, sub, up, average or paeth) whose bytes, read as signed numbers, add up to the least, the heuristic libpng uses:
 small numbers compress best. The filter loop has no branches, so the compiler vectorizes it.
 

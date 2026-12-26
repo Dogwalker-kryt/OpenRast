@@ -1,13 +1,16 @@
 /**
  * Image decoder tests: the fixtures in tests/data/images come from scripts/gen_image_fixtures.py,
- * which also wrote the pixels every one of them has to decode to.
+ * which also wrote the pixels every one of them has to decode to. And tests for the png encoder and for pictures with alpha.
  */
 
 #include "test_common.hpp"
+#include "../src/image/alpha.hpp"
 #include "../src/image/deflate.hpp"
 #include "../src/image/image.hpp"
 #include "../src/image/inflate.hpp"
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -358,11 +361,11 @@ static void test_deflate() {
 }
 
 /**
- * @brief the filter types of an encoded 8 bit RGB png, after checking that its chunks are well formed
+ * @brief the filter types of an encoded 8 bit RGB or RGBA png, after checking that its chunks are well formed
  * @return false if they aren't, the reason is in why
  */
-static bool png_filters(const std::vector<uint8_t> &png, const uint32_t width, const uint32_t height, std::vector<uint8_t> *filters,
-                        std::string *why) {
+static bool png_filters(const std::vector<uint8_t> &png, const uint32_t width, const uint32_t height, const png_alpha_t alpha,
+                        std::vector<uint8_t> *filters, std::string *why) {
     const auto u32 = [&png](const size_t at) {
         return static_cast<uint32_t>(png[at]) << 24 | static_cast<uint32_t>(png[at + 1]) << 16 | static_cast<uint32_t>(png[at + 2]) << 8 | png[at + 3];
     };
@@ -377,7 +380,8 @@ static bool png_filters(const std::vector<uint8_t> &png, const uint32_t width, c
         types.emplace_back(reinterpret_cast<const char *>(png.data() + at + 4), 4);
         if (crc32(png.data() + at + 4, length + 4) != u32(at + 8 + length)) return *why = types.back() + " has a wrong crc", false;
         if (types.back() == "IHDR") {
-            const uint8_t expected[5] = {8, 2, 0, 0, 0}; // 8 bits, RGB, deflate, the five filters, not interlaced
+            // 8 bits, RGB or RGBA, deflate, the five filters, not interlaced
+            const uint8_t expected[5] = {8, static_cast<uint8_t>(alpha == PNG_WITH_ALPHA ? 6 : 2), 0, 0, 0};
             if (length != 13 || u32(at + 8) != width || u32(at + 12) != height || std::memcmp(png.data() + at + 16, expected, 5) != 0) {
                 return *why = "unexpected IHDR", false;
             }
@@ -387,7 +391,7 @@ static bool png_filters(const std::vector<uint8_t> &png, const uint32_t width, c
     }
     if (at != png.size()) return *why = "bytes after the last chunk", false;
     if (types.size() < 3 || types.front() != "IHDR" || types.back() != "IEND") return *why = "not IHDR first and IEND last", false;
-    const size_t row = 1 + size_t{3} * width;
+    const size_t row = 1 + size_t{alpha == PNG_WITH_ALPHA ? 4u : 3u} * width;
     std::vector<uint8_t> rows(row * height);
     size_t written = 0;
     if (!zlib_decompress(idat.data(), idat.size(), rows.data(), rows.size(), &written, why) || written != rows.size()) {
@@ -398,8 +402,8 @@ static bool png_filters(const std::vector<uint8_t> &png, const uint32_t width, c
 }
 
 /**
- * @brief png_encode output decodes to the same pixels with the alpha made opaque, has well formed chunks, and
- *        between the images each of the five filters gets picked
+ * @brief png_encode output decodes to the same pixels, without alpha to opaque ones, has well formed chunks, and between the
+ *        images each of the five filters gets picked
  */
 static void test_png_encode() {
     std::mt19937 rng(99);
@@ -410,14 +414,14 @@ static void test_png_encode() {
         std::vector<uint32_t> pixels;
     };
     std::vector<sample_t> samples;
-    // the same function of x and y for red, green and blue, each with its own offset
+    // the same function of x and y for red, green, blue and alpha, each with its own offset
     const auto add = [&samples](const std::string &name, const uint32_t w, const uint32_t h, const auto &value) {
         sample_t s{name, w, h, std::vector<uint32_t>(size_t{w} * h)};
         for (uint32_t y = 0; y < h; ++y) {
             for (uint32_t x = 0; x < w; ++x) {
                 uint32_t pixel = 0;
                 for (uint32_t channel = 0; channel < 3; ++channel) pixel = pixel << 8 | (value(x, y, channel) & 0xFF);
-                s.pixels[size_t{y} * w + x] = pixel | static_cast<uint32_t>(x * 37 + y) << 24; // alpha that has to go
+                s.pixels[size_t{y} * w + x] = pixel | value(x, y, 3) << 24;
             }
         }
         samples.push_back(std::move(s));
@@ -425,23 +429,23 @@ static void test_png_encode() {
     add("black", 40, 20, [](uint32_t, uint32_t, uint32_t) { return 0u; });                       // none
     add("ramps", 64, 32, [](uint32_t x, uint32_t y, uint32_t c) { return y * 101 + c * 50 + x * 7; }); // sub
     std::vector<uint32_t> column(64);
-    for (uint32_t &v : column) v = rng();
+    for (uint32_t &v : column) v = static_cast<uint32_t>(rng());
     add("columns", 64, 32, [&column](uint32_t x, uint32_t, uint32_t c) { return column[x] >> (8 * c); }); // up
     // every value the average of its left and upper neighbour, random along the top and left edge
-    std::vector<uint32_t> averaged(48 * 48 * 3);
+    std::vector<uint32_t> averaged(48 * 48 * 4);
     for (uint32_t y = 0; y < 48; ++y) {
         for (uint32_t x = 0; x < 48; ++x) {
-            for (uint32_t c = 0; c < 3; ++c) {
-                uint32_t &v = averaged[(y * 48 + x) * 3 + c];
-                v = x == 0 || y == 0 ? rng() & 0xFF : (averaged[(y * 48 + x - 1) * 3 + c] + averaged[((y - 1) * 48 + x) * 3 + c]) >> 1;
+            for (uint32_t c = 0; c < 4; ++c) {
+                uint32_t &v = averaged[(y * 48 + x) * 4 + c];
+                v = x == 0 || y == 0 ? rng() & 0xFF : (averaged[(y * 48 + x - 1) * 4 + c] + averaged[((y - 1) * 48 + x) * 4 + c]) >> 1;
             }
         }
     }
-    add("averages", 48, 48, [&averaged](uint32_t x, uint32_t y, uint32_t c) { return averaged[(y * 48 + x) * 3 + c]; }); // average
+    add("averages", 48, 48, [&averaged](uint32_t x, uint32_t y, uint32_t c) { return averaged[(y * 48 + x) * 4 + c]; }); // average
     std::vector<uint32_t> row_offset(40);
     std::vector<uint32_t> column_offset(40);
-    for (uint32_t &v : row_offset) v = rng() & 0x7F7F7F;
-    for (uint32_t &v : column_offset) v = rng() & 0x7F7F7F;
+    for (uint32_t &v : row_offset) v = rng() & 0x7F7F7F7F;
+    for (uint32_t &v : column_offset) v = rng() & 0x7F7F7F7F;
     add("planes", 40, 40, [&](uint32_t x, uint32_t y, uint32_t c) { return (row_offset[y] >> (8 * c)) + (column_offset[x] >> (8 * c)); }); // paeth
     add("noise", 33, 17, [&rng](uint32_t, uint32_t, uint32_t) { return static_cast<uint32_t>(rng()); });
     add("one pixel", 1, 1, [](uint32_t, uint32_t, uint32_t c) { return 60 * c + 1; });
@@ -449,32 +453,35 @@ static void test_png_encode() {
     add("one row", 500, 1, [](uint32_t x, uint32_t, uint32_t c) { return x ^ (c << 6); });
     add("big gradient", 700, 300, [](uint32_t x, uint32_t y, uint32_t c) { return c == 0 ? x * 255 / 699 : (c == 1 ? y * 255 / 299 : (x + y) / 4); });
 
-    bool used[5] = {};
-    for (const sample_t &s : samples) {
-        std::vector<uint8_t> png;
-        std::string error;
-        const bool encoded = png_encode(s.pixels.data(), s.width, s.height, &png, &error);
-        CHECK(encoded, "png encode: %s: %s", s.name.c_str(), error.c_str());
-        if (!encoded) continue;
+    for (const png_alpha_t alpha : {PNG_WITHOUT_ALPHA, PNG_WITH_ALPHA}) {
+        const char *kind = alpha == PNG_WITH_ALPHA ? "rgba" : "rgb";
+        const uint32_t opaque = alpha == PNG_WITH_ALPHA ? 0u : 0xFF000000u;
+        bool used[5] = {};
+        for (const sample_t &s : samples) {
+            std::vector<uint8_t> png;
+            std::string error;
+            const bool encoded = png_encode(s.pixels.data(), s.width, s.height, &png, &error, alpha);
+            CHECK(encoded, "png encode: %s %s: %s", kind, s.name.c_str(), error.c_str());
+            if (!encoded) continue;
 
-        std::vector<uint8_t> filters;
-        CHECK(png_filters(png, s.width, s.height, &filters, &error), "png encode: %s: %s", s.name.c_str(), error.c_str());
-        for (const uint8_t f : filters) {
-            CHECK(f < 5, "png encode: %s: filter type %d", s.name.c_str(), f);
-            if (f < 5) used[f] = true;
+            std::vector<uint8_t> filters;
+            CHECK(png_filters(png, s.width, s.height, alpha, &filters, &error), "png encode: %s %s: %s", kind, s.name.c_str(), error.c_str());
+            for (const uint8_t f : filters) {
+                CHECK(f < 5, "png encode: %s %s: filter type %d", kind, s.name.c_str(), f);
+                if (f < 5) used[f] = true;
+            }
+
+            image_t image;
+            const bool decoded = png_decode(png.data(), png.size(), &image, &error);
+            CHECK(decoded && image.width == s.width && image.height == s.height, "png encode: %s %s doesn't decode: %s", kind, s.name.c_str(), error.c_str());
+            if (!decoded) continue;
+            size_t wrong = 0;
+            for (size_t i = 0; i < s.pixels.size(); ++i) wrong += image.pixels[i] != (s.pixels[i] | opaque);
+            CHECK(wrong == 0, "png encode: %s %s: %zu pixels came back different", kind, s.name.c_str(), wrong);
         }
-
-        image_t image;
-        const bool decoded = png_decode(png.data(), png.size(), &image, &error);
-        CHECK(decoded && image.width == s.width && image.height == s.height, "png encode: %s doesn't decode: %s", s.name.c_str(),
-              error.c_str());
-        if (!decoded) continue;
-        size_t wrong = 0;
-        for (size_t i = 0; i < s.pixels.size(); ++i) wrong += image.pixels[i] != (s.pixels[i] | 0xFF000000u);
-        CHECK(wrong == 0, "png encode: %s: %zu pixels came back different", s.name.c_str(), wrong);
+        CHECK(used[0] && used[1] && used[2] && used[3] && used[4], "png encode: %s filters used: none %d sub %d up %d average %d paeth %d", kind, used[0], used[1], used[2],
+              used[3], used[4]);
     }
-    CHECK(used[0] && used[1] && used[2] && used[3] && used[4], "png encode: filters used: none %d sub %d up %d average %d paeth %d", used[0],
-          used[1], used[2], used[3], used[4]);
 
     std::vector<uint8_t> png;
     std::string error;
@@ -493,12 +500,168 @@ static void test_png_encode() {
     CHECK(image_load(path.c_str(), &loaded, &error) && loaded.width == planes.width && loaded.pixels.size() == planes.pixels.size() &&
               loaded.pixels[77] == (planes.pixels[77] | 0xFF000000u),
           "png write: the file doesn't load back: %s", error.c_str());
+    CHECK(png_write(path.c_str(), planes.pixels.data(), planes.width, planes.height, &error, PNG_WITH_ALPHA) && image_load(path.c_str(), &loaded, &error) && loaded.pixels == planes.pixels,
+          "png write: the file with alpha doesn't load back: %s", error.c_str());
     unlink(path.c_str());
     rmdir(directory);
     error.clear();
     CHECK(!png_write((std::string(directory) + "/gone/frame.png").c_str(), planes.pixels.data(), planes.width, planes.height, &error) &&
               error.find("could not create") != std::string::npos,
           "png write: a missing directory has to fail with a reason, got \"%s\"", error.c_str());
+}
+
+// ---- pictures with alpha ----
+
+using channels_t = std::array<double, 3>; // from 0 to 255
+
+static uint32_t to_pixel(const channels_t &c) {
+    uint32_t pixel = 0xFF;
+    for (const double v : c) pixel = pixel << 8 | static_cast<uint32_t>(std::lround(std::clamp(v, 0.0, 255.0)));
+    return pixel;
+}
+
+/**
+ * @brief what a page looks like with a pixel on it, like browsers and everything else show it
+ */
+static uint32_t on_page(const uint32_t pixel, const channels_t &page) {
+    const double alpha = (pixel >> 24) / 255.0;
+    channels_t c;
+    for (int i = 0; i < 3; ++i) c[i] = (pixel >> (16 - 8 * i) & 0xFF) * alpha + page[i] * (1.0 - alpha);
+    return to_pixel(c);
+}
+
+/**
+ * @brief things cover some part of a pixel in front of a page: the picture with alpha has to look like that on every page, and on
+ *        a white one with shadows on it
+ */
+static void test_alpha_of_edges() {
+    std::mt19937 rng(100);
+    const auto number = [&rng](const double high) { return static_cast<double>(rng()) / 4294967295.0 * high; };
+    const auto any_color = [&] {
+        const double r = number(255.0), g = number(255.0), b = number(255.0);
+        return channels_t{std::round(r), std::round(g), std::round(b)};
+    };
+    const auto mixed = [](const channels_t &color, const double share, const channels_t &page) {
+        return channels_t{color[0] * share + page[0] * (1.0 - share), color[1] * share + page[1] * (1.0 - share), color[2] * share + page[2] * (1.0 - share)};
+    };
+    constexpr channels_t DARK = {0.0, 0.0, 0.0}, LIGHT = {255.0, 255.0, 255.0};
+    int worst = 0, worst_gray = 0, worst_white = 0, not_solid = 0, not_empty = 0;
+    double brighter = 0.0;
+    for (int i = 0; i < 20000; ++i) {
+        const channels_t color = any_color(), page = any_color(), ground = any_color();
+        const double share = i % 4 == 0 ? static_cast<double>(i / 4 % 5) / 4.0 : number(1.0);
+        const uint32_t black = to_pixel(mixed(color, share, DARK)), white = to_pixel(mixed(color, share, LIGHT));
+        alpha_pictures_t pictures;
+        pictures.on_black = &black;
+        pictures.on_white = &white;
+        uint32_t got = 1;
+        picture_with_alpha(pictures, 1, &got);
+        const uint32_t shown = on_page(got, page), expected = to_pixel(mixed(color, share, page));
+        worst = std::max(worst, channel_difference(shown, expected));
+        for (const int shift : {0, 8, 16}) brighter += (static_cast<int>(shown >> shift & 0xFF) - static_cast<int>(expected >> shift & 0xFF)) / 60000.0;
+        not_solid += share == 1.0 && got != to_pixel(color);
+        not_empty += share == 0.0 && got != 0;
+
+        // a gray shadow on the page behind it
+        const double left = std::round(number(255.0));
+        const uint32_t shadow = to_pixel({left, left, left});
+        pictures.shadows = &shadow;
+        picture_with_alpha(pictures, 1, &got);
+        const channels_t darker = {page[0] * left / 255.0, page[1] * left / 255.0, page[2] * left / 255.0};
+        worst_gray = std::max(worst_gray, channel_difference(on_page(got, page), to_pixel(mixed(color, share, darker))));
+        // and one of any color on a white page
+        const uint32_t colored = to_pixel(ground);
+        pictures.shadows = &colored;
+        picture_with_alpha(pictures, 1, &got);
+        worst_white = std::max(worst_white, channel_difference(on_page(got, LIGHT), to_pixel(mixed(color, share, ground))));
+        not_solid += share == 1.0 && got != to_pixel(color);
+    }
+    CHECK(worst <= 2 && worst_gray <= 2 && worst_white <= 2, "alpha: on pages up to %d of 255 off, with gray shadows %d, with others on white %d", worst, worst_gray, worst_white);
+    CHECK(std::abs(brighter) < 0.02, "alpha: %.3f brighter than they should be on average", brighter);
+    CHECK(not_solid == 0 && not_empty == 0, "alpha: %d solid pixels and %d empty ones aren't", not_solid, not_empty);
+}
+
+/**
+ * @brief a glow looks right on a black page, and hides as much of others as it is bright. light that shines through something in other
+ *        colors is between what it has to be in front of black and white, and garbage gives some picture
+ */
+static void test_alpha_of_light() {
+    std::mt19937 rng(101);
+    const auto channels = [](const uint32_t p) { return std::array<int, 3>{static_cast<int>(p >> 16 & 0xFF), static_cast<int>(p >> 8 & 0xFF), static_cast<int>(p & 0xFF)}; };
+    int worst = 0, wrong_alpha = 0, solid = 0, lopsided = 0, apart = 0;
+    for (int i = 0; i < 20000; ++i) {
+        const uint32_t black = 0xFF000000u | static_cast<uint32_t>(rng() & rng());
+        uint32_t white = 0xFF, glowing = 0xFF;
+        for (const int c : channels(black)) {
+            white = white << 8 | static_cast<uint32_t>(c + static_cast<int>(rng() % static_cast<uint32_t>(256 - c)));
+            glowing = glowing << 8 | static_cast<uint32_t>(c + static_cast<int>(rng() % static_cast<uint32_t>(256 - c)));
+        }
+        alpha_pictures_t pictures;
+        pictures.on_black = &black;
+        pictures.on_white = &white;
+        uint32_t without = 0, with = 0;
+        picture_with_alpha(pictures, 1, &without);
+        pictures.glowing = &glowing;
+        picture_with_alpha(pictures, 1, &with);
+        double through = 0.0, glow = 0.0, brightest = 0.0;
+        for (int c = 0; c < 3; ++c) through += (channels(white)[c] - channels(black)[c]) / 3.0;
+        wrong_alpha += std::abs(255.0 - through - (without >> 24)) > 0.51;
+        for (int c = 0; c < 3; ++c) {
+            glow = std::max(glow, static_cast<double>(channels(glowing)[c] - channels(black)[c]));
+            brightest = std::max(brightest, static_cast<double>(channels(on_page(without, {0.0, 0.0, 0.0}))[c] + channels(glowing)[c] - channels(black)[c]));
+        }
+        wrong_alpha += std::abs(std::min(std::max(255.0 - through * (1.0 - glow / 255.0), brightest), 255.0) - (with >> 24)) > 1.01;
+        // the glow comes on top of how it looks on black without it
+        const auto before = channels(on_page(without, {0.0, 0.0, 0.0})), after = channels(on_page(with, {0.0, 0.0, 0.0})), from = channels(black), to = channels(glowing);
+        for (int c = 0; c < 3; ++c) worst = std::max(worst, std::abs(after[c] - std::min(before[c] + to[c] - from[c], 255)));
+        // without it the errors in front of black and white are equally big, in opposite directions. a color can't be brighter than its
+        // alpha or darker than black, those that would have to be are left out
+        const auto light = channels(on_page(without, {255.0, 255.0, 255.0})), page = channels(white), color = channels(without);
+        for (int c = 0; c < 3; ++c) {
+            if (color[c] == 0 || color[c] == 255) continue;
+            lopsided += std::abs((before[c] - from[c]) + (light[c] - page[c])) > 3;
+            ++apart;
+        }
+
+        // something solid that glows is just that
+        pictures.on_white = &black;
+        picture_with_alpha(pictures, 1, &with);
+        solid += with != glowing;
+        const uint32_t dimmer = 0xFF000000u | (black >> 1 & 0x7F7F7F);
+        pictures.glowing = &dimmer;
+        picture_with_alpha(pictures, 1, &with);
+        solid += with != dimmer;
+    }
+    CHECK(worst <= 2 && wrong_alpha == 0 && solid == 0, "alpha: a glow is up to %d of 255 off on black, %d pixels hide too much or too little, %d solid ones are wrong", worst, wrong_alpha, solid);
+    CHECK(lopsided == 0 && apart > 10000, "alpha: %d of %d channels aren't between what fits black and what fits white", lopsided, apart);
+
+    // nothing gets darker when the page behind it gets brighter, but if it does it is solid. A never counts
+    const uint32_t bright = 0xFFC0C0C0u, dark = 0x00404040u, black_page = 0x00000000u, white_page = 0x00FFFFFFu;
+    alpha_pictures_t strange;
+    uint32_t got = 0;
+    strange.on_black = &bright;
+    strange.on_white = &dark;
+    picture_with_alpha(strange, 1, &got);
+    CHECK(got == 0xFF808080u, "alpha: %08x for something that is darker in front of white", got);
+    strange.on_black = &black_page;
+    strange.on_white = &white_page;
+    picture_with_alpha(strange, 1, &got);
+    CHECK(got == 0, "alpha: %08x where nothing is", got);
+
+    // it can write over its pictures
+    std::vector<uint32_t> noise[4];
+    for (std::vector<uint32_t> &n : noise) {
+        for (int i = 0; i < 1000; ++i) n.push_back(static_cast<uint32_t>(rng()));
+    }
+    const alpha_pictures_t all = {noise[0].data(), noise[1].data(), noise[2].data(), noise[3].data()};
+    std::vector<uint32_t> expected(1000);
+    picture_with_alpha(all, 1000, expected.data());
+    for (std::vector<uint32_t> &n : noise) {
+        const std::vector<uint32_t> kept = n;
+        picture_with_alpha(all, 1000, n.data());
+        CHECK(n == expected, "alpha: other pixels when they go into one of the pictures");
+        n = kept;
+    }
 }
 
 void run_image_tests() {
@@ -508,4 +671,6 @@ void run_image_tests() {
     test_zlib_edge_cases();
     test_deflate();
     test_png_encode();
+    test_alpha_of_edges();
+    test_alpha_of_light();
 }

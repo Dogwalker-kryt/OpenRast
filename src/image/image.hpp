@@ -82,16 +82,21 @@ bool hdr_decode(const uint8_t *data, size_t size, hdr_image_t *out, std::string 
  */
 bool hdr_load(const char *path, hdr_image_t *out, std::string *error);
 
+enum png_alpha_t : uint8_t {
+    PNG_WITHOUT_ALPHA, // RGB. the renderer keeps other things in the A of its pixels, see render_settings_t::glow
+    PNG_WITH_ALPHA,    // RGBA, the colors aren't multiplied with it
+};
+
 /**
- * @brief encodes ARGB pixels, rows from the top like the framebuffer and image_t, as an 8 bit RGB png; alpha is
- *        left out. every row gets the png filter that suits it best, then the rows are deflate compressed
+ * @brief encodes ARGB pixels, rows from the top like the framebuffer and image_t, as an 8 bit png. every row gets the png
+ *        filter that suits it best, then the rows are deflate compressed
  * @param width, height from 1 to IMAGE_MAX_SIDE
  */
-bool png_encode(const uint32_t *pixels, uint32_t width, uint32_t height, std::vector<uint8_t> *out, std::string *error);
+bool png_encode(const uint32_t *pixels, uint32_t width, uint32_t height, std::vector<uint8_t> *out, std::string *error, png_alpha_t alpha = PNG_WITHOUT_ALPHA);
 
 /**
  * @brief png_encode() into a file, for example png_write("frame.png", fb->buffer, fb->width, fb->height, &error)
  */
-bool png_write(const char *path, const uint32_t *pixels, uint32_t width, uint32_t height, std::string *error);
+bool png_write(const char *path, const uint32_t *pixels, uint32_t width, uint32_t height, std::string *error, png_alpha_t alpha = PNG_WITHOUT_ALPHA);
 
 } // namespace openrast

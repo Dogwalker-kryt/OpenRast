@@ -17,6 +17,7 @@
 #include "openrast_version.h"
 #include "gltf/gltf.hpp"
 #include "gltf/json.hpp"
+#include "image/alpha.hpp"
 #include "image/image.hpp"
 #include "obj_parser/obj_parser.h"
 #include "rasterizer/Framebuffer/Framebuffer.hpp"
