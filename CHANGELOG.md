@@ -171,6 +171,8 @@ Each version's section is also the text of its GitHub release.
 
 ### Fixed
 
+- Errors and warnings went to stdout, so `openrast ... > log.txt` ended without a word about why there is no picture. They
+  go to stderr now
 - Nothing compiled with musl, the C library of Alpine Linux and others
 - A second `openrast` next to one that was running ended at once, and the first one got a second window with its own model in it
 - `-ppm` said it wrote the file when it couldn't (a full disk, for example); it now reports the error, and writes a

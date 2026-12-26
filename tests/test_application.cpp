@@ -367,19 +367,23 @@ std::vector<uint32_t> picture_of(program_t *program) {
  * @brief as long as it is there nothing gets printed: the program says a lot about the files it opens, and here many can't be read
  */
 struct quiet_t {
-    int out;
+    int out, errors;
 
     quiet_t() {
         std::fflush(stdout);
         out = dup(STDOUT_FILENO);
+        errors = dup(STDERR_FILENO);
         const int nowhere = open("/dev/null", O_WRONLY);
         dup2(nowhere, STDOUT_FILENO);
+        dup2(nowhere, STDERR_FILENO);
         close(nowhere);
     }
     ~quiet_t() {
         std::fflush(stdout);
         dup2(out, STDOUT_FILENO);
+        dup2(errors, STDERR_FILENO);
         close(out);
+        close(errors);
     }
     quiet_t(const quiet_t &) = delete;
     quiet_t &operator=(const quiet_t &) = delete;
