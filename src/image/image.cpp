@@ -264,9 +264,10 @@ bool pnm_decode(const uint8_t *data, const size_t size, image_t *out, std::strin
 bool image_decode(const uint8_t *data, const size_t size, const char *name, image_t *out, std::string *error) {
     if (size >= 8 && data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G') return png_decode(data, size, out, error);
     if (size >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF) return jpeg_decode(data, size, out, error);
+    if (size >= 12 && std::memcmp(data, "RIFF", 4) == 0 && std::memcmp(data + 8, "WEBP", 4) == 0) return webp_decode(data, size, out, error);
     if (size >= 2 && data[0] == 'P' && data[1] >= '1' && data[1] <= '7') return pnm_decode(data, size, out, error);
     if (ends_with_tga(name)) return tga_decode(data, size, out, error);
-    return fail(error, "unknown image format, supported are png, jpeg, tga and pnm");
+    return fail(error, "unknown image format, supported are png, jpeg, webp, tga and pnm");
 }
 
 namespace {

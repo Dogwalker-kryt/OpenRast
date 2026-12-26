@@ -83,7 +83,7 @@ static void test_fixtures() {
         }
         CHECK(worst <= tolerance, "%s: pixel (%zu, %zu) is off by %d", name.c_str(), worst_at % width, worst_at / width, worst);
     }
-    CHECK(files >= 90, "images: only %d fixtures in the manifest", files);
+    CHECK(files >= 145, "images: only %d fixtures in the manifest", files);
 }
 
 /**
@@ -94,7 +94,10 @@ static void test_corrupt_files() {
     const char *names[] = {"rgb8_dynamic_n.png", "rgb8_fixed_i.png", "palette4_i.png", "rgba16_i.png", "big_rgb.png",
                            "rgb24_rle_bottom.tga", "rgba32_rle.tga", "mapped8.tga", "color_ascii.ppm", "color16.ppm",
                            "jpeg_sub420.jpg", "jpeg_restart1.jpg", "jpeg_progressive.jpg", "jpeg_progressive_refine.jpg",
-                           "jpeg_ycck.jpg", "jpeg_submixed.jpg"};
+                           "jpeg_ycck.jpg", "jpeg_submixed.jpg",
+                           "webp_q85.webp", "webp_alpha.webp", "webp_alpha_raw_2.webp", "webp_random_4.webp", "webp_random_6.webp",
+                           "webp_lossless.webp", "webp_palette4.webp", "webp_built_1.webp", "webp_built_3.webp", "webp_built_6.webp",
+                           "webp_animation.webp"};
     std::mt19937 rng(12345);
     int decoded = 0;
     int failed = 0;
@@ -238,6 +241,151 @@ static void test_jpeg_rejects() {
 
     b = std::vector<uint8_t>(baseline.begin(), baseline.begin() + static_cast<long>(huffman));
     rejects("cut off before the scan", b, "jpeg");
+}
+
+/**
+ * @brief where the bytes of a chunk begin in a webp file, 0 when there is none with this name
+ */
+static size_t webp_chunk(const std::vector<uint8_t> &data, const char *name, const size_t from = 12) {
+    for (size_t at = from; at + 8 <= data.size();) {
+        if (std::memcmp(&data[at], name, 4) == 0) return at + 8;
+        const size_t size = static_cast<size_t>(data[at + 4]) | static_cast<size_t>(data[at + 5]) << 8 | static_cast<size_t>(data[at + 6]) << 16;
+        at += 8 + size + (size & 1);
+    }
+    return 0;
+}
+
+/**
+ * @brief webp files with one thing changed that isn't allowed or not supported: each has to fail, with the right reason
+ */
+static void test_webp_rejects() {
+    const std::vector<uint8_t> lossy = read_file(fixture_dir() + "webp_q85.webp"), lossless = read_file(fixture_dir() + "webp_built_8.webp");
+    const std::vector<uint8_t> alpha = read_file(fixture_dir() + "webp_alpha_raw_0.webp"), animation = read_file(fixture_dir() + "webp_animation.webp");
+    const size_t frame = webp_chunk(lossy, "VP8 "), exact = webp_chunk(lossless, "VP8L"), opacity = webp_chunk(alpha, "ALPH");
+    const size_t first = webp_chunk(animation, "ANMF");
+    CHECK(frame && exact && opacity && first, "webp rejects: a fixture lacks a chunk");
+    if (!frame || !exact || !opacity || !first) return;
+
+    image_t image;
+    std::string error;
+    const auto rejects = [&](const char *what, const std::vector<uint8_t> &bytes, const char *reason) {
+        error.clear();
+        const bool decoded = image_decode(bytes.data(), bytes.size(), what, &image, &error);
+        CHECK(!decoded, "webp rejects: %s decoded", what);
+        CHECK(error == reason, "webp rejects: %s failed with \"%s\", expected \"%s\"", what, error.c_str(), reason);
+    };
+    const auto with = [](std::vector<uint8_t> bytes, const size_t at, const int value) {
+        bytes[at] = static_cast<uint8_t>(value);
+        return bytes;
+    };
+    const auto end = [](const std::vector<uint8_t> &bytes, const size_t size) { return std::vector<uint8_t>(bytes.begin(), bytes.begin() + static_cast<long>(size)); };
+
+    // the container
+    rejects("another RIFF file", with(lossy, 8, 'A'), "unknown image format, supported are png, jpeg, webp, tga and pnm");
+    rejects("only a header", end(lossy, 12), "webp file has no image");
+    rejects("no image", with(lossy, frame - 8, 'W'), "webp file has no image");
+    rejects("cut off", end(lossy, lossy.size() - 2), "webp image is cut off");
+    rejects("cut off before the pixels", end(alpha, opacity + 20), "webp file has no image");
+    rejects("a frame outside of the animation", with(animation, first, 10), "bad webp animation");
+    rejects("a frame below the animation", with(animation, first + 3, 9), "bad webp animation");
+    rejects("a frame in a frame", with(with(with(with(animation, first + 16, 'A'), first + 17, 'N'), first + 18, 'M'), first + 19, 'F'), "bad webp animation");
+
+    // lossy frames
+    rejects("not a key frame", with(lossy, frame, lossy[frame] | 1), "bad webp frame header");
+    rejects("a frame that isn't shown", with(lossy, frame, lossy[frame] & ~0x10), "bad webp frame header");
+    rejects("version 4", with(lossy, frame, (lossy[frame] & ~0x0E) | 4 << 1), "bad webp frame header");
+    for (size_t i = 3; i < 6; ++i) rejects("another start code", with(lossy, frame + i, lossy[frame + i] ^ 1), "bad webp frame header");
+    rejects("no width", with(with(lossy, frame + 6, 0), frame + 7, 0xC0), "webp image has no pixels");
+    rejects("no height", with(with(lossy, frame + 8, 0), frame + 9, 0xC0), "webp image has no pixels");
+    rejects("16383 x 16383", with(with(with(with(lossy, frame + 6, 0xFF), frame + 7, 0x3F), frame + 8, 0xFF), frame + 9, 0x3F), "webp image is too big");
+    rejects("a first part longer than the file", with(lossy, frame + 2, 0xFF), "webp image is cut off");
+
+    // the numbers in four parts. the last one is as short as it can be
+    const std::vector<uint8_t> parts = read_file(fixture_dir() + "webp_random_3.webp");
+    const size_t many = webp_chunk(parts, "VP8 ");
+    CHECK(many == 20 && image_decode(parts.data(), parts.size(), nullptr, &image, &error), "webp: four parts: %s", error.c_str());
+    if (many != 20) return;
+    const auto with_size = [](std::vector<uint8_t> bytes) { // of the only chunk
+        for (int i = 0; i < 4; ++i) bytes[16 + static_cast<size_t>(i)] = static_cast<uint8_t>((bytes.size() - 20) >> 8 * i);
+        return bytes;
+    };
+    const size_t size = parts[16] | static_cast<size_t>(parts[17]) << 8;
+    rejects("numbers that end too early", with_size(end(parts, many + size - 1)), "webp image is cut off");
+    // a longer first part has something after its numbers that nobody reads
+    const std::vector<uint32_t> pixels = image.pixels;
+    const size_t sizes = many + 10 + ((parts[many] | static_cast<size_t>(parts[many + 1]) << 8 | static_cast<size_t>(parts[many + 2]) << 16) >> 5);
+    const size_t length = (parts[sizes] | static_cast<size_t>(parts[sizes + 1]) << 8) + 70000;
+    std::vector<uint8_t> longer = parts;
+    longer.insert(longer.begin() + static_cast<long>(sizes + 9 + length - 70000), 70000, 0xAA);
+    for (int i = 0; i < 3; ++i) longer[sizes + static_cast<size_t>(i)] = static_cast<uint8_t>(length >> 8 * i);
+    longer = with_size(longer);
+    CHECK(image_decode(longer.data(), longer.size(), nullptr, &image, &error) && image.pixels == pixels, "webp: a part of more than 65536 bytes: %s", error.c_str());
+
+    // alpha
+    rejects("alpha compressed in another way", with(alpha, opacity, 2), "bad webp alpha");
+    rejects("alpha prepared in another way", with(alpha, opacity, 2 << 4), "bad webp alpha");
+    rejects("alpha with the reserved bits", with(alpha, opacity, 1 << 6), "bad webp alpha");
+    std::vector<uint8_t> b = alpha; // a chunk that says it is shorter, what follows it isn't one then
+    b[opacity - 4] = static_cast<uint8_t>(b[opacity - 4] - 2);
+    b.erase(b.begin() + static_cast<long>(opacity) + 1, b.begin() + static_cast<long>(opacity) + 3);
+    rejects("too little alpha", b, "webp image is cut off");
+
+    // lossless ones, bit by bit after the header
+    rejects("another signature", with(lossless, exact, 0x2E), "bad webp frame header");
+    rejects("version 1", with(lossless, exact + 4, lossless[exact + 4] | 1 << 5), "bad webp frame header");
+    rejects("16384 x 16384", with(with(with(with(lossless, exact + 1, 0xFF), exact + 2, 0xFF), exact + 3, 0xFF), exact + 4, 0x1F), "webp image is too big");
+    struct field_t {
+        uint32_t value;
+        int bits;
+    };
+    const auto built = [](const uint32_t width, const uint32_t height, const std::vector<field_t> &fields) {
+        std::vector<uint8_t> bytes = {'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'E', 'B', 'P', 'V', 'P', '8', 'L', 0, 0, 0, 0, 0x2F};
+        uint64_t bits = 0;
+        int count = 0;
+        const auto put = [&](const field_t &field) {
+            bits |= uint64_t{field.value} << count;
+            for (count += field.bits; count >= 8; count -= 8, bits >>= 8) bytes.push_back(static_cast<uint8_t>(bits));
+        };
+        put({width - 1, 14});
+        put({height - 1, 14});
+        put({0, 4}); // no alpha, version 0
+        for (const field_t &field : fields) put(field);
+        put({0, 7});
+        bytes[16] = static_cast<uint8_t>(bytes.size() - 20);
+        return bytes;
+    };
+    // a code with one symbol: the short way, one symbol, 8 bits for it
+    const auto one = [](const uint32_t symbol) { return std::vector<field_t>{{1, 1}, {0, 1}, {1, 1}, {symbol, 8}}; };
+    const auto joined = [](const std::vector<std::vector<field_t>> &parts) {
+        std::vector<field_t> all;
+        for (const std::vector<field_t> &part : parts) all.insert(all.end(), part.begin(), part.end());
+        return all;
+    };
+    const std::vector<field_t> start = {{0, 1}, {0, 1}, {0, 1}}; // no transforms, no cache, one group of codes
+    const std::vector<uint8_t> one_color = built(2, 1, joined({start, one(30), one(200), one(90), one(255), one(0)}));
+    CHECK(image_decode(one_color.data(), one_color.size(), nullptr, &image, &error) && image.pixels == std::vector<uint32_t>(2, 0xFFC81E5Au),
+          "webp: a picture of one color without any bits for the pixels: %s", error.c_str());
+    rejects("the same transform twice", built(2, 1, {{1, 1}, {2, 2}, {1, 1}, {2, 2}}), "webp image has the same transform twice");
+    rejects("a cache of no bits", built(2, 1, {{0, 1}, {1, 1}, {0, 4}}), "bad webp color cache");
+    rejects("a cache of 12 bits", built(2, 1, {{0, 1}, {1, 1}, {12, 4}}), "bad webp color cache");
+    // the long way: 4 lengths of 3 bits for the lengths 17, 18, 0 and 1. the first makes 3 to 10 zeros
+    rejects("a code without symbols", built(2, 1, joined({start, {{0, 1}, {0, 4}, {0, 3}, {0, 3}, {0, 3}, {0, 3}}})), "bad webp huffman code");
+    rejects("a code that isn't full", built(2, 1, joined({start, {{0, 1}, {0, 4}, {0, 3}, {2, 3}, {1, 3}, {0, 3}}})), "bad webp huffman code");
+    rejects("a code that is too full", built(2, 1, joined({start, {{0, 1}, {0, 4}, {1, 3}, {1, 3}, {1, 3}, {0, 3}}})), "bad webp huffman code");
+    // every length is 18, up to 138 zeros: three times that is more than there are greens, 280
+    const std::vector<field_t> zeros = {{0, 1}, {0, 4}, {0, 3}, {1, 3}, {0, 3}, {0, 3}, {0, 1}, {127, 7}, {127, 7}, {127, 7}};
+    rejects("more lengths than symbols", built(2, 1, joined({start, zeros})), "bad webp huffman code");
+    // lengths 1 and 18 have one bit: two greens and then too many zeros
+    const std::vector<field_t> full = {{0, 1}, {0, 4}, {0, 3}, {1, 3}, {0, 3}, {1, 3}, {0, 1}, {0, 2}, {1, 1}, {127, 7}, {1, 1}, {127, 7}, {1, 1}, {127, 7}};
+    rejects("more lengths than symbols after a full code", built(2, 1, joined({start, full, one(200), one(90), one(255), one(0)})), "bad webp huffman code");
+    // 2 + 1022 lengths
+    rejects("a number of lengths past the end", built(2, 1, joined({start, {{0, 1}, {0, 4}, {0, 3}, {1, 3}, {0, 3}, {0, 3}, {1, 1}, {4, 3}, {1022, 10}}})), "bad webp huffman code");
+    rejects("a distance that isn't one", built(2, 1, joined({start, one(30), one(200), one(90), one(255), one(40)})), "bad webp huffman code");
+    // the only green is the 257th, a copy of one pixel, and there is nothing before the first: 138 + 118 zeros, a one and 23 zeros
+    const std::vector<field_t> copies = {{0, 1}, {0, 4}, {0, 3}, {1, 3}, {0, 3}, {1, 3}, {0, 1}, {1, 1}, {127, 7}, {1, 1}, {107, 7}, {0, 1}, {1, 1}, {12, 7}};
+    rejects("a copy of nothing", built(2, 1, joined({start, copies, one(0), one(0), one(255), one(0)})), "bad webp distance");
+    rejects("no pixels", built(40, 40, joined({start, {{1, 1}, {1, 1}, {1, 1}, {30, 8}, {31, 8}}, one(200), one(90), one(255), one(0)})), "webp image is cut off");
+    rejects("no codes", built(40, 40, start), "webp image is cut off");
 }
 
 /**
@@ -795,6 +943,7 @@ void run_image_tests() {
     test_fixtures();
     test_corrupt_files();
     test_jpeg_rejects();
+    test_webp_rejects();
     test_zlib_edge_cases();
     test_deflate();
     test_png_encode();

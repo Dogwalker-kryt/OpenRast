@@ -11,7 +11,7 @@ alongside; function and file names are given so they can be searched for. The ge
 flowchart TD
     subgraph load["Once, when the model is loaded"]
         obj["obj_load()<br/>obj_parser/obj_parser.c"] --> mtl["materials_load()<br/>render/material.cpp"]
-        mtl --> img["image_load()<br/>image/*.cpp: PNG, JPEG, TGA, PNM"]
+        mtl --> img["image_load()<br/>image/*.cpp: PNG, JPEG, WebP, TGA, PNM"]
         img --> mesh["mesh_build()<br/>render/mesh.cpp"]
         obj --> mesh
         gltf["or gltf_load()<br/>gltf/gltf.cpp, gltf/json.cpp"] --> img
@@ -70,7 +70,7 @@ flowchart TD
 | `src/gltf/` | glTF 2.0 loader: `.gltf` and `.glb`, their buffers, the node tree and materials, into what the OBJ path gives; skins, morph targets and animations (`gltf_animation.*`); and its JSON parser |
 | `src/render/material.*` | MTL parsing, finding texture files on disk, loading them |
 | `src/render/image_jobs.hpp` | Decodes and converts the images of a model side by side, for both loaders |
-| `src/image/` | Image decoders written from scratch: PNG with its own inflate, JPEG, TGA, PNM, Radiance `.hdr`; the PNG encoder with its own deflate; and pictures with alpha (`alpha.*`) |
+| `src/image/` | Image decoders written from scratch: PNG with its own inflate, JPEG, WebP (`webp_lossy.cpp` for its VP8 frames, `webp_lossless.cpp` for the others and for alpha), TGA, PNM, Radiance `.hdr`; the PNG encoder with its own deflate; and pictures with alpha (`alpha.*`) |
 | `src/render/texture.*`, `texture_sample.hpp` | Mipmapped textures and the AVX2 samplers |
 | `src/render/mesh.*` | Turns the parsed model into a render mesh; `mesh_load()` picks the loader by extension |
 | `src/render/animation.*`, `animation_detail.hpp` | Models that move: poses from clips, and the mesh in a pose |

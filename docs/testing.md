@@ -186,14 +186,19 @@ the library and builds the example against it, and checks that OpenRast draws th
 
 `test_image.cpp`, `test_obj.cpp`, `test_gltf.cpp`
 
-- The image decoders are tested on 97 generated files covering every PNG color type, bit depth, filter and compression
+- The image decoders are tested on 147 generated files covering every PNG color type, bit depth, filter and compression
   mode, TGA and PNM variants, and 29 JPEGs (eight chroma subsamplings, progressive and custom scan scripts, restart
   intervals, 16 bit quantization tables, gray, RGB, CMYK and YCCK) that have to decode to exactly the pixels of
   libjpeg-turbo.
-- Truncated and randomly corrupted files fail cleanly, and JPEGs patched to use unsupported or invalid features (arithmetic
-  coding, lossless, 12 bit, fractional subsampling, an over-subscribed Huffman table, ...) fail with the right reason.
+- 50 of them are WebP files that have to decode to exactly the pixels of libwebp. It wrote some of them itself: lossy ones of
+  every quality, lossless ones, with palettes and with alpha. The others are put together bit by bit, to have what no encoder
+  writes: lossy frames with every setting of the header and random bits after it, and lossless ones with all transforms in
+  different orders, codes of up to 15 bits, several groups of them and copies from each of the 120 closest pixels.
+- Truncated and randomly corrupted files fail cleanly. JPEGs and WebPs patched to use unsupported or invalid features (arithmetic
+  coding, 12 bit, fractional subsampling, an over-subscribed Huffman table, a frame outside of the animation, ...) fail with the
+  right reason.
 - `scripts/gen_image_fixtures.py` generates the files again; the JPEG part compiles `scripts/jpeg_fixture_tool.c` and needs the
-  libjpeg-turbo headers (`libjpeg-turbo8-dev`).
+  libjpeg-turbo headers (`libjpeg-turbo8-dev`), the WebP part needs Pillow (`pip install pillow`).
 - Deflate gives back data that takes every path of the compressor (long runs, matches at the far end of the window, stored
   block limits, blocks of different kinds after each other) and compresses it to about what zlib does. Encoded PNGs have
   well-formed chunks, decode to the same pixels and between them use all five row filters, with alpha and without.
@@ -250,7 +255,7 @@ the library and builds the example against it, and checks that OpenRast draws th
 Three [libFuzzer](https://llvm.org/docs/LibFuzzer.html) targets in `tests/fuzz/` feed random input to everything that reads
 files, with AddressSanitizer and UBSan:
 
-- `image` runs the PNG, JPEG, TGA, PNM and `.hdr` decoders, builds mipmaps of what they decode and sends it through the PNG
+- `image` runs the PNG, JPEG, WebP, TGA, PNM and `.hdr` decoders, builds mipmaps of what they decode and sends it through the PNG
   encoder and back, and checks that deflate gives back the input whatever it is.
 - `model` parses an OBJ and an MTL file, builds the mesh and renders it with every shading mode, with and without culling and
   MSAA, from near and far, with every lighting preset, with shadow maps of odd sizes, with soft shadows and bounced light, in

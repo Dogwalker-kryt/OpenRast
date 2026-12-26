@@ -2,7 +2,7 @@
 
 /**
  * @file
- * @brief decoded images, the png, jpeg, tga, pnm and Radiance hdr decoders and a png encoder, all written from scratch
+ * @brief decoded images, the png, jpeg, webp, tga, pnm and Radiance hdr decoders and a png encoder, all written from scratch
  */
 
 #include <cstddef>
@@ -48,6 +48,12 @@ bool pnm_decode(const uint8_t *data, size_t size, image_t *out, std::string *err
  *        give them; not supported: arithmetic coding, lossless, hierarchical, 12 bit
  */
 bool jpeg_decode(const uint8_t *data, size_t size, image_t *out, std::string *error);
+
+/**
+ * @brief webp: lossy, lossless and lossy with alpha. pixels come out like libwebp's defaults (fancy upsampling) give them.
+ *        of an animation it reads the first frame, color profiles are ignored
+ */
+bool webp_decode(const uint8_t *data, size_t size, image_t *out, std::string *error);
 
 /**
  * @brief picks the decoder from the first bytes, tga has no signature and is the fallback when name ends in .tga

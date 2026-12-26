@@ -61,6 +61,8 @@ Each version's section is also the text of its GitHub release.
   that instead. `-model` still works as before, and `-gtk` says so when there is no display instead of just ending
 - The title of the window only shows frames per second while the picture moves. When single frames were drawn, after a key for
   example, it said how many of them there were, `2 fps`
+- WebP images, lossy, lossless and with alpha: as textures of OBJ and of glTF models (`EXT_texture_webp`) and with `image_load()`
+  in the library. The pixels are exactly those of libwebp and take about as long: 20 to 70 ms for 2048 × 2048 on one core
 - PNG output: `-png <path>` writes the frame as a PNG, `png_write()` and `png_encode()` do it in the library. The
   encoder and its deflate are written from scratch; on rendered frames the files are about as small as with libpng and
   zlib's default level, and a 1080p frame takes about 100 ms

@@ -102,6 +102,9 @@ set(OPENRAST_CORE_SOURCES
     src/image/png.cpp
     src/image/alpha.cpp
     src/image/jpeg.cpp
+    src/image/webp.cpp
+    src/image/webp_lossy.cpp
+    src/image/webp_lossless.cpp
     src/image/image.cpp
     src/image/hdr.cpp
     src/gltf/json.cpp

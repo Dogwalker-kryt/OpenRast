@@ -18,9 +18,9 @@ OpenRast turns 3D models into pictures without a graphics card. It loads Wavefro
 - **Exact**: no gaps between triangles, no pixel drawn twice, and the same picture to the last bit with any number of threads.
 - **Lit like the real world**: metal and plastic, polished or dull, lit from all around by a photo studio, a sky with the sun at any height or a panorama photo, with soft shadows, bounced light and glowing lamps.
 - **Moves**: plays the animations of glTF files, with bones, morph targets and parts that turn.
-- **Reads real files**: OBJ with MTL materials, glTF 2.0 as `.gltf` and `.glb`, and PNG, JPEG, TGA, PNM and `.hdr` images.
+- **Reads real files**: OBJ with MTL materials, glTF 2.0 as `.gltf` and `.glb`, and PNG, JPEG, WebP, TGA, PNM and `.hdr` images.
 - **Easy to build in**: one header, one static library, with CMake, `find_package` or pkg-config.
-- **Tested**: more than 18,000 checks, three fuzzers, and Clang's and GCC's sanitizers on every push.
+- **Tested**: more than 20,000 checks, three fuzzers, and Clang's and GCC's sanitizers on every push.
 
 > **Status: work in progress.** This is an experimental learning project, not a complete 3D engine or a stable library. Interfaces and features may change.
 
@@ -156,7 +156,7 @@ All of these are OpenRast's own pixels, at up to twice the size they are shown a
 - Flat and smooth shading only use the color, the texture, an alpha mask for cutouts and the bump or normal map of a material: how metallic or rough it is and whether it glows shows in pbr shading.
 - A panorama is a picture without depth: on its ground (`-floor`) things that stand up close to where it was taken look flattened. Clouds are only in photos, the computed sky is clear.
 - Of glTF files, points and lines are left out, and so are the extensions for clear coat, glass, cloth and other special materials. Draco or meshopt compressed meshes fail with a message saying so. Textures of one material that use different texture coordinates all get those of the first one.
-- JPEG images with arithmetic coding, 12-bit samples or the lossless mode are not supported.
+- JPEG images with arithmetic coding, 12-bit samples or the lossless mode are not supported, and neither are KTX2 and AVIF textures in glTF files. Of animated images only the first picture is read.
 - One model at a time, in the viewer with an optional floor or ground.
 - The build needs Linux and a CPU with AVX2 and FMA, the window needs GTK 4.6.
 
@@ -471,7 +471,7 @@ src/
 ├── render/           # Meshes and their poses, materials, textures, lights, shadows, sky, the frame and its threads
 ├── obj_parser/       # Wavefront OBJ
 ├── gltf/             # glTF 2.0 (.gltf, .glb) with its animations, and a JSON parser
-├── image/            # PNG, JPEG, TGA, PNM and .hdr decoders, PNG encoder
+├── image/            # PNG, JPEG, WebP, TGA, PNM and .hdr decoders, PNG encoder
 ├── gtkui/            # The GTK4 window
 └── main.cpp          # The program: options, files, window
 examples/             # A model into a PNG image with the library, and a CMake project that uses the installed one

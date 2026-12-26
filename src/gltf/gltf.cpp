@@ -829,6 +829,15 @@ struct reader_t : gltf_reader_t {
     std::vector<source_t> sources;
 
     /**
+     * @brief the image a texture is made from. files with webp images have others next to them for programs that can't read those
+     * @return false when there is none OpenRast can read
+     */
+    bool image_of(const size_t texture, size_t *image) const {
+        const json_t &json = doc["textures"][texture];
+        return get_index(json["extensions"]["EXT_texture_webp"]["source"], doc["images"].size(), image) || get_index(json["source"], doc["images"].size(), image);
+    }
+
+    /**
      * @brief decodes the images the materials use, side by side
      */
     void decode_images(const std::vector<description_t> &descriptions) {
@@ -847,10 +856,7 @@ struct reader_t : gltf_reader_t {
             for (const json_t *info : {d.color, d.normal, d.shine, d.occlusion, d.emissive}) {
                 size_t texture;
                 size_t index;
-                if (!get_index((*info)["index"], doc["textures"].size(), &texture) ||
-                    !get_index(doc["textures"][texture]["source"], doc["images"].size(), &index) || !sources[index].name.empty()) {
-                    continue;
-                }
+                if (!get_index((*info)["index"], doc["textures"].size(), &texture) || !image_of(texture, &index) || !sources[index].name.empty()) continue;
                 source_t &s = sources[index];
                 s.name = "image " + number_text(index);
                 const json_t &json = doc["images"][index];
@@ -975,8 +981,8 @@ struct reader_t : gltf_reader_t {
         const double s = std::isfinite(rotation) ? std::sin(rotation) : 0.0;
         uv->transform = {{c * scaling[0], s * scaling[1], offset[0], -s * scaling[0], c * scaling[1], offset[1]}};
 
-        if (!get_index(doc["textures"][texture]["source"], doc["images"].size(), image)) {
-            warn("texture " + number_text(texture) + " has no PNG or JPEG image (KTX2 and WebP are not supported), its materials get no texture");
+        if (!image_of(texture, image)) {
+            warn("texture " + number_text(texture) + " has no PNG, JPEG or WebP image (KTX2 and AVIF are not supported), its materials get no texture");
             return false;
         }
         const source_t &source = sources[*image];
@@ -1264,15 +1270,16 @@ bool parse(const uint8_t *data, const size_t size, const std::string &directory,
         if (!required[i].is_string()) continue; // names nothing
         const std::string &extension = required[i].string;
         if (extension == "KHR_mesh_quantization" || extension == "KHR_texture_transform" || extension == "EXT_mesh_gpu_instancing" ||
-            extension == "KHR_materials_pbrSpecularGlossiness" || extension == "KHR_materials_emissive_strength" || extension == "KHR_materials_unlit") {
+            extension == "KHR_materials_pbrSpecularGlossiness" || extension == "KHR_materials_emissive_strength" || extension == "KHR_materials_unlit" ||
+            extension == "EXT_texture_webp") {
             continue;
         }
         if (extension.compare(0, 14, "KHR_materials_") == 0) {
             reader.warn("the material extension " + extension + " is left out");
         } else if (extension == "KHR_lights_punctual" || extension == "EXT_lights_image_based") {
             reader.warn("the lights of the file (" + extension + ") are left out, OpenRast lights the model itself");
-        } else if (extension == "KHR_texture_basisu" || extension == "EXT_texture_webp" || extension == "EXT_texture_avif") {
-            reader.warn("the textures in " + extension + " are left out, OpenRast reads PNG and JPEG");
+        } else if (extension == "KHR_texture_basisu" || extension == "EXT_texture_avif") {
+            reader.warn("the textures in " + extension + " are left out, OpenRast reads PNG, JPEG and WebP");
         } else if (extension == "KHR_xmp_json_ld" || extension == "KHR_animation_pointer") {
             continue; // metadata and animation, nothing to see in a still model
         } else {

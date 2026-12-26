@@ -1045,6 +1045,45 @@ void test_unlit() {
     CHECK(!of(0) && of(1) && !of(2), "unlit: the wrong triangles of the mesh are unlit");
 }
 
+/**
+ * @brief EXT_texture_webp: a texture can have a webp image, and another one for programs that don't read those
+ */
+void test_webp_textures() {
+    doc_t d;
+    const std::vector<uint8_t> webp = {'R', 'I', 'F', 'F', 26, 0, 0, 0, 'W', 'E', 'B', 'P', 'V', 'P', '8', 'L', 13, 0, 0, 0,
+                                       0x2F, 0x01, 0x00, 0x00, 0x00, 0xA8, 0x47, 0x91, 0xAB, 0xD5, 0xFF, 0x02, 0x00, 0x00};
+    d.images.push_back("{\"bufferView\":" + text_of(d.view_of_bytes(png_of({0xFF112233u}, 1, 1))) + ",\"mimeType\":\"image/png\"}");
+    d.images.push_back("{\"bufferView\":" + text_of(d.view_of_bytes(webp)) + ",\"mimeType\":\"image/webp\"}");
+    const auto with = [](const std::string &source, const std::string &rest) { return "{\"extensions\":{\"EXT_texture_webp\":{\"source\":" + source + "}}" + rest + "}"; };
+    d.textures = {with("1", ",\"source\":0"), with("1", ""), with("9", ",\"source\":0"), "{\"source\":0}", with("9", "")};
+    const size_t positions = d.floats({0, 0, 0, 1, 0, 0, 0, 1, 0}, "VEC3");
+    const size_t texcoords = d.floats({0, 0, 1, 0, 0, 1}, "VEC2");
+    std::string primitives;
+    for (size_t i = 0; i < d.textures.size(); ++i) {
+        d.materials.push_back("{\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":" + text_of(i) + "}}}");
+        primitives += std::string(i ? "," : "") + "{\"attributes\":{\"POSITION\":" + text_of(positions) + ",\"TEXCOORD_0\":" + text_of(texcoords) + "},\"material\":" + text_of(i) + "}";
+    }
+    d.meshes.push_back("{\"primitives\":[" + primitives + "]}");
+    d.nodes.push_back("{\"mesh\":0}");
+    d.scenes = "[{\"nodes\":[0]}]";
+    d.extra = "\"extensionsRequired\":[\"EXT_texture_webp\"],";
+    const loaded_t l(d.glb());
+    CHECK(l.ok && l.library.materials.size() == 5 && l.library.images.size() == 2, "webp textures: %s, %zu materials, %zu images", l.error.c_str(), l.library.materials.size(),
+          l.library.images.size());
+    if (!l.ok || l.library.materials.size() != 5) return;
+    const auto shows = [&](const size_t material, const std::vector<uint32_t> &pixels) {
+        const int image = l.library.materials[material].image;
+        return image >= 0 && l.library.images[static_cast<size_t>(image)].pixels == pixels;
+    };
+    const std::vector<uint32_t> from_webp(2, 0xFFC81E5Au), from_png(1, 0xFF112233u);
+    CHECK(shows(0, from_webp), "webp textures: with both images it isn't the webp one");
+    CHECK(shows(1, from_webp), "webp textures: with only a webp image it isn't that");
+    CHECK(shows(2, from_png), "webp textures: a webp image that doesn't exist has to leave the other");
+    CHECK(shows(3, from_png), "webp textures: a texture without the extension");
+    CHECK(l.library.materials[4].image == -1 && l.warnings.size() == 1 && l.warned("texture 4 has no PNG, JPEG or WebP image"), "webp textures: %zu warnings, the last texture has no image",
+          l.warnings.size());
+}
+
 void test_required_extensions() {
     // what a file may require: read, left out with a warning, or failed with a reason
     doc_t d;
@@ -1059,9 +1098,11 @@ void test_required_extensions() {
         {"KHR_texture_transform", nullptr},
         {"KHR_xmp_json_ld", nullptr},
         {"KHR_materials_unlit", nullptr},
+        {"EXT_texture_webp", nullptr},
         {"KHR_materials_clearcoat", "the material extension KHR_materials_clearcoat is left out"},
         {"KHR_lights_punctual", "the lights of the file (KHR_lights_punctual) are left out"},
         {"KHR_texture_basisu", "the textures in KHR_texture_basisu are left out"},
+        {"EXT_texture_avif", "the textures in EXT_texture_avif are left out"},
         {"KHR_draco_mesh_compression", ""},
         {"EXT_meshopt_compression", ""},
         {"MSFT_unknown_extension", ""},
@@ -1232,6 +1273,7 @@ void run_gltf_tests() {
     test_double_sided();
     test_specular_glossiness();
     test_unlit();
+    test_webp_textures();
     test_required_extensions();
     test_warnings();
     test_alpha_modes();

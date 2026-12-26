@@ -2,7 +2,7 @@
 """
 Writes the starting inputs of the fuzzers from the test data, in the formats the targets expect:
 
-  seeds/image/  one byte for the decoder (0 png, 1 jpeg, 2 tga, 3 pnm, 4 hdr), then the file
+  seeds/image/  one byte for the decoder (0 png, 1 jpeg, 2 tga, 3 pnm, 4 hdr, 5 webp), then the file
   seeds/model/  a flag byte, the obj text, a NUL byte, the mtl text
   seeds/gltf/   a flag byte, then a .gltf or .glb file made here: every kind of accessor, node, material and movement
 
@@ -21,7 +21,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(HERE, "..", "data")
 OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "seeds")
 
-DECODER = {".png": 0, ".jpg": 1, ".tga": 2, ".ppm": 3, ".pgm": 3}
+DECODER = {".png": 0, ".jpg": 1, ".tga": 2, ".ppm": 3, ".pgm": 3, ".webp": 5}
 
 SMALL_MODELS = [
     b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n",

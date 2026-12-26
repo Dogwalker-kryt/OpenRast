@@ -39,11 +39,13 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 
     image_t image;
     bool ok = false;
-    switch (data[0] & 3) {
+    switch (data[0] & 7) {
         case 0: ok = png_decode(data + 1, size - 1, &image, &error); break;
         case 1: ok = jpeg_decode(data + 1, size - 1, &image, &error); break;
-        case 2: ok = tga_decode(data + 1, size - 1, &image, &error); break;
-        case 3: ok = pnm_decode(data + 1, size - 1, &image, &error); break;
+        case 5: ok = webp_decode(data + 1, size - 1, &image, &error); break;
+        case 2:
+        case 6: ok = tga_decode(data + 1, size - 1, &image, &error); break;
+        default: ok = pnm_decode(data + 1, size - 1, &image, &error); break;
     }
     if (!ok) {
         if (error.empty()) abort(); // every failure says why
