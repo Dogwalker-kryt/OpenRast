@@ -151,24 +151,24 @@ std::vector<sample_t> make_samples() {
     }
 
     // pixels that can be guessed from the ones next to them
-    out.push_back({make_picture("ramps", 200, 120, [](const uint32_t x, const uint32_t y) { return (x + y / 2) << 24 | (x + 3) << 16 | (y * 2) << 8 | (255 - (x + y) / 2); }), {82, 100}});
+    out.push_back({make_picture("ramps", 200, 120, [](const uint32_t x, const uint32_t y) { return (x + y / 2) << 24 | (x + 3) << 16 | (y * 2) << 8 | (255 - (x + y) / 2); }), {76, 92}});
     const auto slope = [&rng](const uint32_t x, const uint32_t y) {
         const uint32_t v = (x * 3 + y * 2) / 4 + rng() % 3;
         const uint32_t red = v + rng() % 2;
         return v << 24 | red << 16 | (v + 20) << 8 | (240 - v);
     };
-    out.push_back({make_picture("slope", 160, 100, slope), {10972, 13764}});
+    out.push_back({make_picture("slope", 160, 100, slope), {9506, 9872}});
 
     // things that are there several times: next to each other, in rows that move to the side, long ones, and some from as far away as
     // possible with a big page between them
     picture_t tiles = make_picture("tiles", 200, 150, noise);
     for (size_t i = 0; i < tiles.pixels.size(); ++i) tiles.pixels[i] = tiles.pixels[i / 200 % 24 * 200 + i % 200 % 24];
-    out.push_back({tiles, {1986, 2610}});
+    out.push_back({tiles, {1986, 2608}});
     picture_t slanted = make_picture("slanted", 150, 90, noise);
     for (size_t i = 150; i < slanted.pixels.size(); ++i) {
         if (i % 150 > 1) slanted.pixels[i] = slanted.pixels[i - 152];
     }
-    out.push_back({slanted, {1276, 1644}});
+    out.push_back({slanted, {1274, 1642}});
     uint32_t left = 0, color = 0;
     const auto runs = [&](uint32_t, uint32_t) {
         if (left-- == 0) {
@@ -177,12 +177,71 @@ std::vector<sample_t> make_samples() {
         }
         return color;
     };
-    out.push_back({make_picture("runs", 300, 250, runs), {228, 264}});
+    out.push_back({make_picture("runs", 300, 250, runs), {232, 268}});
     picture_t far = make_picture("far", 1100, 1000, [](uint32_t, uint32_t) { return 0xFFFFFFFFu; });
     for (size_t i = 0; i < size_t{1100} * 8; ++i) far.pixels[i] = far.pixels[i + size_t{1100} * 953 - 120] = far.pixels[i + size_t{1100} * 973 - 119] = static_cast<uint32_t>(rng());
-    out.push_back({far, {27136, 35960}});
+    out.push_back({far, {27128, 35954}});
 
-    out.push_back({make_scene(220, 160), {12110, 12110}});
+    // what helps most is different from place to place: how strong the noise is, where the colors go on, how alike the channels are
+    const auto strengths = [&rng](const uint32_t x, const uint32_t y) {
+        const uint32_t place = x / 32 + y / 32 * 3, strong = (1u << place % 8) - 1;
+        return 0xFF000000u | (0x202020u * (place % 3) + (static_cast<uint32_t>(rng()) & strong * 0x010101u));
+    };
+    out.push_back({make_picture("noise of many strengths", 160, 128, strengths), {30694, 30694}});
+    std::vector<uint32_t> lines;
+    for (int i = 0; i < 5000; ++i) lines.push_back(static_cast<uint32_t>(rng()) & 0x3F3F3Fu);
+    const auto directions = [&](const uint32_t x, const uint32_t y) {
+        const uint32_t tile = y / 8 * 20 + x / 8, line = (x / 8 + y / 8) % 2 == 0 ? x % 8 : y % 8;
+        return 0xFF505050u + lines[tile * 8 + line] + (static_cast<uint32_t>(rng()) & 0x010101u);
+    };
+    out.push_back({make_picture("lines in two directions", 160, 120, directions), {17250, 17250}});
+    out.push_back({make_picture("woven", 160, 128, [&lines](const uint32_t x, const uint32_t y) { return 0xFF000000u + lines[x] + lines[1000 + y] * 2; }), {1114, 1114}});
+    out.push_back({make_picture("diagonal", 160, 128, [&lines](const uint32_t x, const uint32_t y) { return 0xFF000000u + (lines[(x + y) / 3] * 2 + lines[(x + y) / 3 + 1]); }), {668, 668}});
+    const auto lights = [&rng](const uint32_t x, const uint32_t y) {
+        constexpr uint32_t COLORS[4][3] = {{230, 154, 77}, {102, 205, 179}, {255, 128, 230}, {154, 230, 51}};
+        const auto &light = COLORS[(x / 40 + y / 64 * 2) % 4];
+        const uint32_t strength = static_cast<uint32_t>(rng()) & 0xFFu;
+        return 0xFF000000u | (strength * light[0] >> 8) << 16 | (strength * light[1] >> 8) << 8 | strength * light[2] >> 8;
+    };
+    out.push_back({make_picture("four lights", 160, 128, lights), {32868, 32868}});
+
+    // the same noise in all channels, as strong or weaker or the other way around
+    const auto together = [&rng](const uint32_t x, const uint32_t y) {
+        constexpr int PARTS[4][3] = {{16, -32, 0}, {40, 22, 0}, {0, 0, 22}, {0, 16, -36}}; // of green in red, of green in blue, of red in blue, 32 is all of it
+        const auto &part = PARTS[(x / 40 + y / 64 * 2) % 4];
+        const int green = static_cast<int>(rng() % 57) - 28, more = static_cast<int>(rng() % 57) - 28, red = part[2] ? more : green * part[0] / 32, blue = (green * part[1] + red * part[2]) / 32;
+        return 0xFF000000u | static_cast<uint32_t>(128 + red) << 16 | static_cast<uint32_t>(128 + green) << 8 | static_cast<uint32_t>(128 + blue);
+    };
+    out.push_back({make_picture("noise in all channels", 160, 128, together), {33666, 33666}});
+    // stripes that come back somewhere else, but not next to where they were
+    std::vector<std::vector<uint32_t>> stripes(12);
+    for (std::vector<uint32_t> &row : stripes) {
+        while (row.size() < 600) row.insert(row.end(), 8 + rng() % 52, 0xFF000000u | static_cast<uint32_t>(rng()));
+    }
+    picture_t moved = make_picture("moved stripes", 160, 128, [](uint32_t, uint32_t) { return 0u; });
+    for (uint32_t y = 0; y < 128; ++y) {
+        const std::vector<uint32_t> &row = stripes[rng() % 12];
+        std::copy_n(row.begin() + static_cast<long>(rng() % 400), 160, moved.pixels.begin() + y * 160);
+    }
+    out.push_back({moved, {1534, 1534}});
+
+    // fewer colors than a palette can have, but they are easier to guess than to number, and the other way around
+    const auto shade = [](const uint32_t i) { return 0xFF000000u | (40 + i * 4 / 5) << 16 | (60 + i * 3 / 5) << 8 | (90 + i * 2 / 5); };
+    std::vector<uint32_t> cells;
+    for (int i = 0; i < 2000; ++i) cells.push_back(static_cast<uint32_t>(rng()) % 12);
+    out.push_back({make_picture("facets", 160, 128, [&](const uint32_t x, const uint32_t y) { return shade((x / 5 * 3 + y / 4 * 2 + cells[y / 4 * 32 + x / 5]) % 250); }), {1296, 1296}});
+    out.push_back({make_picture("few numbers", 160, 128, [&](const uint32_t x, const uint32_t y) { return shade(((x / 32 + y / 32) * 60 + (static_cast<uint32_t>(rng()) & 1) * 97) % 250); }), {4004, 4004}});
+
+    // the same thing in many places
+    picture_t page = make_picture("sprites", 400, 300, [](uint32_t, uint32_t) { return 0xFF203040u; });
+    const std::vector<uint32_t> sprite = make_picture("sprite", 18, 14, [&rng](uint32_t, uint32_t) { return static_cast<uint32_t>(rng()) | 0xFF000000u; }).pixels;
+    for (int i = 0; i < 80; ++i) {
+        const uint32_t left_at = static_cast<uint32_t>(rng()) % 382, top = static_cast<uint32_t>(rng()) % 286;
+        for (uint32_t y = 0; y < 14; ++y) std::copy_n(sprite.begin() + y * 18, 18, page.pixels.begin() + (top + y) * 400 + left_at);
+    }
+    out.push_back({page, {4180, 4180}});
+
+    out.push_back({make_scene(220, 160), {12088, 12088}});
     return out;
 }
 
@@ -222,6 +281,13 @@ void test_lossless() {
         if (!round_trip(picture, 100.0f, alpha, &webp, &got)) continue;
         const size_t wrong = count_wrong(picture, got, alpha);
         CHECK(wrong == 0, "webp: %zu pixels of small picture %d with %u x %u pixels are different", wrong, i, width, height);
+        // a chunk is as long as what is in it, also when that's odd. the fifth byte says whether there is alpha
+        std::vector<uint8_t> alone;
+        std::vector<webp_chunk_t> chunks;
+        std::string error;
+        webp::lossless_encode(picture.pixels.data(), width, width, height, alpha == IMAGE_WITH_ALPHA, &alone);
+        CHECK(webp_file_chunks(webp, &chunks, &error) && chunks.size() == 1 && chunks[0].data == alone && (alone[4] >> 4 & 1) == (alpha == IMAGE_WITH_ALPHA ? 1 : 0),
+              "webp: small picture %d has something else in its chunk: %s", i, error.c_str());
     }
 }
 
@@ -321,7 +387,7 @@ void test_alpha() {
         size_t bytes;
         double likeness;
     };
-    for (const quality_t &q : std::initializer_list<quality_t>{{10.0f, 6464, 31.06}, {75.0f, 8270, 36.54}, {95.0f, 11104, 38.39}}) {
+    for (const quality_t &q : std::initializer_list<quality_t>{{10.0f, 6054, 30.29}, {75.0f, 7520, 36.08}, {95.0f, 10024, 38.20}}) {
         if (!round_trip(cutout, q.quality, IMAGE_WITH_ALPHA, &webp, &got)) continue;
         CHECK(kind_of(webp) == "VP8X+ALPH+VP8 " && webp_file_chunks(webp, &chunks, &error), "webp: a lossy one with alpha has %s", kind_of(webp).c_str());
         const webp_chunk_t *features = find_chunk(chunks, "VP8X");
@@ -350,6 +416,59 @@ void test_alpha() {
 }
 
 /**
+ * @brief the less of a pixel can be seen the less its color matters, and that doesn't make anything else worse
+ */
+void test_hidden_colors() {
+    constexpr uint32_t WIDE = 160, HIGH = 128;
+    std::mt19937 rng(17);
+    std::vector<uint8_t> webp, other;
+    std::vector<uint32_t> got;
+    const picture_t colors = make_picture("colors", WIDE, HIGH, [](const uint32_t x, const uint32_t y) {
+        return to_color(160.0 - 0.25 * x - 0.3 * y + 40.0 * std::sin(0.09 * x), 60.0 + 0.9 * x + 0.1 * y, 170.0 - 1.1 * y + 0.1 * x);
+    });
+    struct alpha_t {
+        const char *name;
+        std::function<uint32_t(uint32_t, uint32_t)> of;
+        double worse;   // than without alpha what is fully visible can be, in decibels
+        double seen;    // the same for everything as it is seen, an error of a pixel times its alpha
+        double smaller; // than without alpha the file has to be, 0.5 is half as big
+    };
+    const auto circle = [](const uint32_t x, const uint32_t y) { return std::hypot(x - 75.5, y - 60.5); };
+    const alpha_t alphas[] = {
+        {"macroblocks", [](const uint32_t x, const uint32_t y) { return std::array<uint32_t, 4>{3, 255, 0, 120}[(x / 16 + y / 16 * 3 + x * y / 5000) % 4]; }, 4.7, 1.6, 1.17},
+        {"a circle", [&](const uint32_t x, const uint32_t y) { return circle(x, y) < 40.0 ? 255u : 0u; }, 1.9, 2.3, 0.53},
+        {"a soft circle", [&](const uint32_t x, const uint32_t y) { return static_cast<uint32_t>(255.0 * std::clamp(1.6 - circle(x, y) / 50.0, 0.0, 1.0)); }, 0.7, -0.2, 0.87},
+        {"holes", [](const uint32_t x, const uint32_t y) { return x % 11 < 4 && y % 9 < 5 ? 0u : 255u; }, 1.5, 1.4, 1.04},
+        {"a few pixels", [](const uint32_t x, const uint32_t y) { return x % 23 == 5 && y % 19 == 7 ? 255u : 1u; }, 23.0, -3.7, 0.43},
+        {"glass", [](uint32_t, uint32_t) { return 60u; }, 0.1, -1.5, 0.81}};
+    for (const alpha_t &alpha : alphas) {
+        for (const int level : {4, 26, 79}) {
+            picture_t picture = colors, garbage = colors, visible = colors;
+            for (size_t i = 0; i < picture.pixels.size(); ++i) {
+                const uint32_t a = alpha.of(static_cast<uint32_t>(i) % WIDE, static_cast<uint32_t>(i) / WIDE);
+                picture.pixels[i] = a << 24 | (picture.pixels[i] & 0xFFFFFFu);
+                garbage.pixels[i] = a == 0 ? static_cast<uint32_t>(rng()) & 0xFFFFFFu : picture.pixels[i];
+                visible.pixels[i] = a == 255 ? picture.pixels[i] : 0;
+            }
+            // what nobody sees makes no difference at all
+            webp::lossy_encode(picture.pixels.data(), WIDE, WIDE, HIGH, true, level, &webp);
+            webp::lossy_encode(garbage.pixels.data(), WIDE, WIDE, HIGH, true, level, &other);
+            CHECK(webp == other, "webp: %s, level %d: colors where alpha is 0 change the file", alpha.name, level);
+
+            webp::lossy_encode(picture.pixels.data(), WIDE, WIDE, HIGH, false, level, &other);
+            image_t image[2];
+            std::string error;
+            const bool read = webp::lossy_decode(webp.data(), webp.size(), &image[0], &error) && webp::lossy_decode(other.data(), other.size(), &image[1], &error);
+            for (image_t &i : image) i.pixels.resize(picture.pixels.size());
+            const double worse = likeness(visible, image[1].pixels) - likeness(visible, image[0].pixels), seen = likeness(colors, image[1].pixels) - likeness(picture, image[0].pixels);
+            const double smaller = static_cast<double>(webp.size()) / static_cast<double>(other.size());
+            CHECK(read && worse < alpha.worse && seen < alpha.seen && smaller < alpha.smaller, "webp: %s, level %d: what is visible is %.2f dB worse, what is seen %.2f dB, with %.2f times the bytes: %s", alpha.name, level,
+                  worse, seen, smaller, error.c_str());
+        }
+    }
+}
+
+/**
  * @brief pictures with few colors are exact with every quality when that is smaller, and pictures of every size work
  */
 void test_small_ones() {
@@ -372,6 +491,12 @@ void test_small_ones() {
         round_trip(picture, 100.0f, IMAGE_WITH_ALPHA, &exact, &got);
         CHECK(kind != "VP8L" || webp == exact, "webp: with %u colors it isn't the lossless one", few.colors);
     }
+    // without alpha it doesn't matter what is in A
+    picture_t garbage = stripes(100, 0xFF);
+    for (uint32_t &p : garbage.pixels) p ^= static_cast<uint32_t>(rng()) & 0xFF000000u;
+    round_trip(garbage, 75.0f, IMAGE_WITHOUT_ALPHA, &webp, &got);
+    CHECK(kind_of(webp) == "VP8L" && count_wrong(garbage, got, IMAGE_WITHOUT_ALPHA) == 0, "webp: with 100 colors and anything in A there is %s", kind_of(webp).c_str());
+
     // few colors, but a mess: a smaller file is worth more. with alpha it is the whole file that counts
     const picture_t mess = make_picture("a mess", 128, 90, [&rng](uint32_t, uint32_t) { return 0xFF000000u | (static_cast<uint32_t>(rng()) & 0x0F0F0Fu) * 9u; });
     round_trip(mess, 20.0f, IMAGE_WITHOUT_ALPHA, &webp, &got);
@@ -506,6 +631,7 @@ void test_animation() {
         CHECK(ok && webp.size() == bytes.size() && animated_webp_read(bytes, &got, &error), "webp animation: %zu bytes, %llu written: %s", bytes.size(), static_cast<unsigned long long>(webp.size()), error.c_str());
         CHECK(got.width == WIDE && got.height == HIGH && got.plays == 0 && got.alpha == (alpha == IMAGE_WITH_ALPHA) && got.frames.size() == frames.size(),
               "webp animation: %u x %u, %zu frames, played %u times, alpha %d", got.width, got.height, got.frames.size(), got.plays, got.alpha);
+        if (got.width != WIDE || got.height != HIGH || got.frames.size() != frames.size()) continue;
         uint32_t sum = 0;
         for (size_t i = 0; i < got.frames.size(); ++i) {
             const shown_frame_t &frame = got.frames[i];
@@ -525,20 +651,25 @@ void test_animation() {
     const picture_t scene = make_scene(120, 90), cutout = make_cutout(120, 90);
     picture_t both = scene;
     for (uint32_t y = 20; y < 71; ++y) std::copy_n(cutout.pixels.begin() + y * 120 + 7, 100, both.pixels.begin() + y * 120 + 7);
-    const picture_t *const shown[] = {&scene, &cutout, &scene, &both};
+    // only what changed counts: a part with one color in a scene with many, and one without alpha next to pixels that have some
+    picture_t flat = both, solid = both;
+    for (uint32_t y = 10; y < 80; ++y) std::fill_n(flat.pixels.begin() + y * 120 + 30, 60, 0xFF3060C0u);
+    for (uint32_t y = 10; y < 80; ++y) std::copy_n(scene.pixels.begin() + y * 120 + 30, 60, solid.pixels.begin() + y * 120 + 30);
+    const picture_t *const shown[] = {&scene, &cutout, &scene, &both, &flat, &solid};
     for (const float quality : {40.0f, 90.0f}) {
         bool ok = webp.open(path.c_str(), 120, 90, 30, quality, &error, IMAGE_WITH_ALPHA);
         for (const picture_t *picture : shown) ok = ok && webp.add(picture->pixels.data(), &error);
         ok = ok && webp.close(&error) && animated_webp_read(bytes_of(path), &got, &error);
-        CHECK(ok && got.frames.size() == 4 && got.kinds == std::vector<std::string>({"VP8 ", "ALPH+VP8 ", "VP8 ", "ALPH+VP8 "}), "webp animation: lossy: %zu frames: %s", got.frames.size(), error.c_str());
+        CHECK(ok && got.kinds == std::vector<std::string>({"VP8 ", "ALPH+VP8 ", "VP8 ", "ALPH+VP8 ", "VP8L", "VP8 "}), "webp animation: lossy: %zu frames: %s", got.frames.size(), error.c_str());
+        if (got.width != 120 || got.height != 90 || got.frames.size() != std::size(shown)) continue;
         for (size_t i = 0; i < got.frames.size(); ++i) {
             size_t wrong = 0;
             for (size_t p = 0; p < got.frames[i].pixels.size(); ++p) wrong += got.frames[i].pixels[p] >> 24 != shown[i]->pixels[p] >> 24;
             const double alike = likeness(*shown[i], got.frames[i].pixels);
             CHECK(wrong == 0 && alike > (quality > 80.0f ? 34.0 : 30.0), "webp animation: frame %zu with quality %g is %.2f dB like it was, %zu alphas are different", i, static_cast<double>(quality), alike, wrong);
         }
-        const shown_frame_t &last = got.frames.back();
-        CHECK(last.x == 6 && last.y == 20 && last.width == 101 && last.height == 51, "webp animation: the last frame has %u x %u pixels at %u %u in the file", last.width, last.height, last.x, last.y);
+        const shown_frame_t &part = got.frames[3];
+        CHECK(part.x == 6 && part.y == 20 && part.width == 101 && part.height == 51, "webp animation: the fourth frame has %u x %u pixels at %u %u in the file", part.width, part.height, part.x, part.y);
     }
 
     // what can't work says why
@@ -590,7 +721,7 @@ void test_errors() {
         image_t image;
         const bool ok = webp_write(path.c_str(), cutout.pixels.data(), 60, 40, 80.0f, &error, alpha) && webp_encode(cutout.pixels.data(), 60, 40, 80.0f, &webp, &error, alpha);
         CHECK(ok && bytes_of(path) == webp && image_load(path.c_str(), &image, &error) && image.width == 60 && image.height == 40, "webp: a file: %s", error.c_str());
-        CHECK(image.pixels[0] >> 24 == (alpha == IMAGE_WITH_ALPHA ? 0u : 255u), "webp: a file with the wrong alpha");
+        CHECK(!image.pixels.empty() && image.pixels[0] >> 24 == (alpha == IMAGE_WITH_ALPHA ? 0u : 255u), "webp: a file with the wrong alpha");
     }
     CHECK(fails(webp_write(nullptr, pixels, 60, 40, 75.0f, &error), "no webp file name"), "webp: no file: %s", error.c_str());
     CHECK(fails(webp_write((std::string(directory) + "/gone/picture.webp").c_str(), pixels, 60, 40, 75.0f, &error), "could not create"), "webp: a missing directory: %s", error.c_str());
@@ -605,6 +736,7 @@ void run_webp_tests() {
     test_lossless();
     test_lossy();
     test_alpha();
+    test_hidden_colors();
     test_small_ones();
     test_no_drift();
     test_first_part();

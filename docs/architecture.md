@@ -23,9 +23,9 @@ flowchart TD
         env --> soft
     end
 
-    subgraph frame["Every frame: renderer_t::render_mesh(), render/renderer.cpp, renderer_detail.hpp<br/>first for what is solid, after the background once more for what is see-through"]
+    subgraph frame["renderer_t::render_mesh(), every frame: first what is solid, after the background what is see-through"]
         smap["render_shadow_map(): depth seen from the light<br/>same pipeline, depth only"] -.->|shadows| setup
-        setup["frame setup<br/>MVP, normal matrix, lights"] --> vtx["vertex stage, 8 at a time<br/>transform_vertices()"]
+        setup["frame setup: MVP, normal matrix, lights<br/>render/renderer.cpp, renderer_detail.hpp"] --> vtx["vertex stage, 8 at a time<br/>transform_vertices()"]
         vtx --> walk["triangle walk, 8 at a time<br/>walk_triangles(): facing, culling, bounds, clip_triangle()"]
         walk -->|1 thread, few layers| direct["direct_sink_t: draw right away"]
         walk -->|n threads, msaa or many layers| bin["bin_sink_t: sort into 32 / 64 px tiles"]
@@ -1232,29 +1232,35 @@ tries them out:
   another hue. Blocks next to it make up for it instead.
 - **Smoothing**: the decoder smooths the edges of blocks. How strongly is found by smoothing a part of the picture with every
   strength and looking which is closest to the original.
-- **Alpha** is stored next to it without any loss. What nobody can see gets the colors that take the fewest bits.
+- **Alpha** is stored next to it without any loss. An error of a color only shows as much as its pixel covers the page, so it counts
+  times alpha, and squared like all errors (`weights_t`): the bits go where something can be seen. What is left of hidden pixels
+  after a guess becomes the average of the ones that can be seen, because an edge would take bits. A little of the error counts
+  everywhere, since other blocks get guessed from there.
 
 ### WebP, lossless
 
 `lossless_encode()` (`webp_lossless_write.cpp`) writes pixels, places in a cache of colors, and copies of pixels that were there before,
 each with the Huffman codes of its part of the picture:
 
-- **What to store**: the pixels as they are, their difference to a guess from the ones next to them, with or without the green
-  subtracted from red and blue, or numbers of colors when there are at most 256. A quick look at how often every value would be in
-  the file picks one of these ways. The guesses, 14 kinds of them, are chosen for every 8 × 8 pixels, and what one channel says
-  about another one for every 16 × 16.
-- **Copies** (`find_copies()`, `find_tokens()`): hash chains find the longest one for every pixel. Together with the 120 closest pixels
-  that have short names in the format, the cheapest way through the whole picture is computed from its end to its beginning. How
-  many bits something costs comes from the round before.
+- **What to store** (`find_way()`): the pixels as they are, their difference to a guess from the ones next to them, with or without
+  the green subtracted from red and blue, or numbers of colors when there are at most 256. How often every value would be in the
+  file says about how many bits that takes. If no way is clearly the best, there is a quick draft of both, with copies and a cache
+  of colors, and the smaller one gets written. The guesses, 14 kinds of them, are chosen for every 8 × 8 pixels, and what one
+  channel says about another one for every 16 × 16.
+- **Copies** (`find_copies()`, `find_tokens()`): hash chains find the longest one for every pixel. The closest pixels have short names
+  in the format, so for 40 of them it is known at every pixel how long they stay the same from there on, 8 are looked at together.
+  With all of these the cheapest way through the whole picture is computed from its end to its beginning. How many bits something
+  costs comes from the round before.
 - **Codes** (`find_groups()`): parts of 16 × 16 pixels that have similar values share a code, up to 16 of them. They are sorted into
   groups by how many bits they would take with the code of each.
 
 The alpha of lossy pictures is written the same way, as a picture where only the green changes.
 
 On ten rendered pictures lossy files are 6 to 12 % smaller than libwebp's (1.6.0, method 4) at the same quality, depending on how
-that is measured, and with alpha 12 to 20 %. Lossless ones are 2 % smaller than libwebp's and 30 % smaller than the PNGs. Every
-decoder shows the same pixels: 12,000 random files were read by libwebp and by the decoder here. A picture with at most 1024
-colors is written both ways, and the smaller file wins.
+that is measured. Eleven pictures with alpha that look the same on a white page are 36 to 38 % smaller, their colors alone take
+half as much. Lossless files are 2 % smaller than libwebp's and 32 % smaller than the PNGs. Every decoder shows the same pixels:
+20,000 random files were read by libwebp and by the decoder here. A picture with at most 1024 colors is written both ways, and the
+smaller file wins.
 
 ### Animations
 

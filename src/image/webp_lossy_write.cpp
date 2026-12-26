@@ -4,17 +4,19 @@
  *
  * there are several ways to guess a block from the pixels around it, and to round what is left. the encoder tries them and takes the one
  * with the least error plus bits, one bit is worth as much as an error that depends on the quality. it goes over the picture twice: how
- * many bits something takes depends on how often it is in there
+ * many bits something takes depends on how often it is in there. where the picture can be seen through, errors count less
  */
 
 #include "webp.hpp"
 #include "webp_pixels.hpp"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <immintrin.h>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <vector>
 
 namespace openrast::webp {
@@ -27,6 +29,8 @@ constexpr float COLOR_WEIGHT = 1.25f;   // how much more an error in the colors 
 constexpr float PASSED_ON = 0.85f;      // of what a color is off, the blocks next to it make up for this much
 constexpr float SHARPER = 0.7f;         // of what the colors lose when the decoder spreads them over 2 x 2 pixels
 constexpr int CANDIDATES = 3;           // of the 10 guesses for 4 x 4 pixels, so many are rounded with care
+constexpr float LEAST_WEIGHT = 0.002f;  // errors count at least this much, even where nearly nothing can be seen: other blocks get guessed from there
+constexpr float HALF_HIDDEN = 0.03f;    // with this weight a pixel is made half of what is really there and half of what takes the fewest bits
 
 // ---- writing ----
 
@@ -387,8 +391,9 @@ __attribute__((always_inline)) inline void round_quickly(const __m256i in, const
 
 /**
  * @brief finds the numbers with the least error plus bits. each can be the closest one or one less or 0
+ * @param bit the error that one 256th of a bit is worth here
  */
-void round_best(const __m256i in, const int first, const int context, const quantizer_t &q, const kind_costs_t &costs, rounded_t *out) {
+void round_best(const __m256i in, const int first, const int context, const quantizer_t &q, const float bit, const kind_costs_t &costs, rounded_t *out) {
     alignas(32) int16_t v[16];
     _mm256_store_si256(reinterpret_cast<__m256i *>(v), zigzag(in));
     // the last one that can be more than 0
@@ -398,7 +403,7 @@ void round_best(const __m256i in, const int first, const int context, const quan
     float all = 0.0f; // the error when everything is 0
     for (int i = first; i < 16; ++i) all += static_cast<float>(v[i]) * static_cast<float>(v[i]);
     out->end = 0;
-    const float none = static_cast<float>(costs.end[BAND_OF[first]][context]) * q.bit;
+    const float none = static_cast<float>(costs.end[BAND_OF[first]][context]) * bit;
     if (last < first) {
         out->rate = costs.end[BAND_OF[first]][context];
         out->error = all;
@@ -423,11 +428,11 @@ void round_best(const __m256i in, const int first, const int context, const quan
         const auto best_before = [&](const int kind, int8_t *from) __attribute__((always_inline)) {
             if (i == first) {
                 *from = 0;
-                return static_cast<float>(costs.number[band][context][kind]) * q.bit;
+                return static_cast<float>(costs.number[band][context][kind]) * bit;
             }
-            const float s0 = before[0] + static_cast<float>(costs.after_zero[band][kind]) * q.bit;
-            const float s1 = before[1] + static_cast<float>(costs.number[band][1][kind]) * q.bit;
-            const float s2 = before[2] + static_cast<float>(costs.number[band][2][kind]) * q.bit;
+            const float s0 = before[0] + static_cast<float>(costs.after_zero[band][kind]) * bit;
+            const float s1 = before[1] + static_cast<float>(costs.number[band][1][kind]) * bit;
+            const float s2 = before[2] + static_cast<float>(costs.number[band][2][kind]) * bit;
             float s = s0;
             *from = 0;
             if (s1 < s) {
@@ -445,7 +450,7 @@ void round_best(const __m256i in, const int first, const int context, const quan
         steps[i][0] = {0, from};
         for (int level = std::max(close, 1); level <= std::min(close + 1, MOST_LEVEL); ++level) {
             const float value = static_cast<float>(level * q.step[i]);
-            const float sum = best_before(NUMBERS.kind[level], &from) + static_cast<float>(NUMBERS.fixed[level]) * q.bit + value * (value - 2.0f * magnitude);
+            const float sum = best_before(NUMBERS.kind[level], &from) + static_cast<float>(NUMBERS.fixed[level]) * bit + value * (value - 2.0f * magnitude);
             const int state = level > 1 ? 2 : 1;
             if (sum < now[state]) {
                 now[state] = sum;
@@ -453,7 +458,7 @@ void round_best(const __m256i in, const int first, const int context, const quan
             }
         }
         for (int state = 1; state < 3; ++state) {
-            const float total = now[state] + static_cast<float>(costs.end[BAND_OF[i + 1]][state]) * q.bit;
+            const float total = now[state] + static_cast<float>(costs.end[BAND_OF[i + 1]][state]) * bit;
             if (total < best) {
                 best = total;
                 best_end = i + 1;
@@ -492,6 +497,7 @@ struct coded_t {
     uint8_t chroma;
     bool small, empty; // a mode for every 4 x 4 pixels, only guesses
     bool visible;
+    uint32_t weights;  // which of the encoder's
     int8_t ends[25];   // of the blocks: 16 of the brightness, 4 of each color and the averages
     int16_t levels[25][16];
 };
@@ -508,12 +514,60 @@ struct some_t {
  */
 struct rest_t {
     float chroma[2][2];
+    float seen[2][2]; // how well these blocks can be seen
 };
+
+/**
+ * @brief how much errors count in a macroblock. an error of a pixel gets multiplied by alpha, and squared
+ */
+struct weights_t {
+    float luma[16], chroma[4], all; // on average, from 0 to 1
+    float seen[4];                  // like alpha, for the blocks of a color
+    bool mixed = false;             // some pixels can be seen better than others. only then the rest is there
+    float luma_sums[16], chroma_sums[4];
+    alignas(32) int16_t luma_pixels[16][16], chroma_pixels[4][16]; // of the blocks one after the other: how much stays of a pixel, up to 32767
+};
+
+/**
+ * @param alpha of 16 x 16 pixels, from 0 to 1
+ */
+weights_t make_weights(const float (&alpha)[256]) {
+    weights_t w{};
+    float luma[16][16], chroma[4][16] = {};
+    for (int i = 0; i < 256; ++i) {
+        const int x = i % 16, y = i / 16;
+        const float weight = alpha[i] * alpha[i];
+        luma[y / 4 * 4 + x / 4][y % 4 * 4 + x % 4] = weight;
+        chroma[y / 8 * 2 + x / 8][y / 2 % 4 * 4 + x / 2 % 4] += weight / 4.0f;
+        w.mixed |= alpha[i] != alpha[0];
+    }
+    const auto finish = [](const float (&weights)[16], int16_t *pixels, float *sum) {
+        float all = 0.0f;
+        for (int i = 0; i < 16; ++i) {
+            const float stays = weights[i] * (1.0f + HALF_HIDDEN) / (weights[i] + HALF_HIDDEN);
+            all += weights[i];
+            *sum += stays;
+            pixels[i] = static_cast<int16_t>(std::lround(32767.0f * stays));
+        }
+        return all / 16.0f;
+    };
+    for (int i = 0; i < 16; ++i) {
+        w.luma[i] = finish(luma[i], w.luma_pixels[i], &w.luma_sums[i]);
+        w.all += w.luma[i] / 16.0f;
+    }
+    for (int i = 0; i < 4; ++i) w.chroma[i] = finish(chroma[i], w.chroma_pixels[i], &w.chroma_sums[i]);
+    for (float &v : w.luma) v = std::max(v, LEAST_WEIGHT);
+    for (float &v : w.chroma) v = std::max(v, LEAST_WEIGHT);
+    w.all = std::max(w.all, LEAST_WEIGHT);
+    for (int i = 0; i < 4; ++i) w.seen[i] = std::sqrt(w.chroma[i]);
+    return w;
+}
 
 struct encoder_t {
     int columns = 0, rows = 0; // of macroblocks
     planes_t source, picture;  // what it should look like, and what the decoder will have
     std::vector<coded_t> blocks;
+    std::vector<weights_t> weights; // the first is for macroblocks without alpha
     bool small_guesses = true; // whether macroblocks can have guesses for every 4 x 4 pixels
 
     quantizer_t luma, averages, chroma;
@@ -697,6 +751,7 @@ struct place_t {
     ptrdiff_t stride, chroma_stride;
     some_t *above, *left;
     uint8_t *modes_above;
+    const weights_t *weights;
 };
 
 place_t place_of(encoder_t &e, const int column, const int row, const bool careful) {
@@ -716,12 +771,39 @@ place_t place_of(encoder_t &e, const int column, const int row, const bool caref
     p.above = &e.some_above[static_cast<size_t>(column)];
     p.left = &e.some_left;
     p.modes_above = &e.modes_above[4 * static_cast<size_t>(column)];
+    p.weights = &e.weights[e.blocks[static_cast<size_t>(row * e.columns + column)].weights];
     return p;
 }
 
-void round_block(const place_t &p, const __m256i in, const int first, const int context, const quantizer_t &q, const kind_costs_t &costs, rounded_t *out) {
-    if (p.careful) round_best(in, first, context, q, costs, out);
+/**
+ * @param weight how much an error counts here
+ */
+void round_block(const place_t &p, const __m256i in, const int first, const int context, const quantizer_t &q, const float weight, const kind_costs_t &costs, rounded_t *out) {
+    if (p.careful) round_best(in, first, context, q, q.bit / weight, costs, out);
     else round_quickly(in, first, context, q, costs, out);
+}
+
+/**
+ * @brief what is left of blocks after a guess doesn't matter where they can't be seen. it becomes the average of what can be seen there, as an
+ *        edge would take bits
+ * @param blocks one after the other. one where nothing can be seen gets the average of all of them
+ * @param pixels, sums how much stays of the pixels
+ */
+template <int COUNT>
+__attribute__((always_inline)) inline void smooth_hidden(__m256i *blocks, const int16_t (*pixels)[16], const float *sums) {
+    constexpr float LITTLE = 0.1f; // pixels of a block that get the average of all of them
+    float averages[COUNT], sum = 0.0f, weight = LITTLE;
+    for (int i = 0; i < COUNT; ++i) {
+        const __m256 halves = _mm256_cvtepi32_ps(_mm256_madd_epi16(blocks[i], _mm256_load_si256(reinterpret_cast<const __m256i *>(pixels[i]))));
+        const __m128 four = _mm_add_ps(_mm256_castps256_ps128(halves), _mm256_extractf128_ps(halves, 1)), two = _mm_add_ps(four, _mm_movehl_ps(four, four));
+        averages[i] = _mm_cvtss_f32(_mm_add_ss(two, _mm_shuffle_ps(two, two, 1))) / 32767.0f;
+        sum += averages[i];
+        weight += sums[i];
+    }
+    for (int i = 0; i < COUNT; ++i) {
+        const __m256i average = _mm256_set1_epi16(static_cast<int16_t>(std::lround((averages[i] + LITTLE * sum / weight) / (sums[i] + LITTLE))));
+        blocks[i] = _mm256_add_epi16(average, _mm256_mulhrs_epi16(_mm256_sub_epi16(blocks[i], average), _mm256_load_si256(reinterpret_cast<const __m256i *>(pixels[i]))));
+    }
 }
 
 /**
@@ -751,14 +833,19 @@ void find_whole(encoder_t &e, const place_t &p, whole_t *best, plain_t *plain) {
     for (int mode = 0; mode < 4; ++mode) {
         guess_block<16>(p.luma, p.stride, mode, p.column == 0, p.row == 0);
         alignas(32) int16_t numbers[16][16], averages[16];
+        __m256i v[4][4];
+        for (int y = 0; y < 4; ++y) subtract_row(p.luma_source + 4 * y * p.stride, p.stride, p.luma + 4 * y * p.stride, p.stride, v[y]);
+        if (p.weights->mixed) {
+            for (auto &row : v) rows_to_blocks(row);
+            smooth_hidden<16>(v[0], p.weights->luma_pixels, p.weights->luma_sums);
+            for (auto &row : v) blocks_to_rows(row);
+        }
         float all = 0.0f;
         for (int y = 0; y < 4; ++y) {
-            __m256i v[4];
-            subtract_row(p.luma_source + 4 * y * p.stride, p.stride, p.luma + 4 * y * p.stride, p.stride, v);
-            forward(v);
+            forward(v[y]);
             for (int x = 0; x < 4; ++x) {
-                _mm256_store_si256(reinterpret_cast<__m256i *>(numbers[4 * y + x]), v[x]);
-                all += static_cast<float>(sum_of(_mm256_madd_epi16(v[x], v[x])));
+                _mm256_store_si256(reinterpret_cast<__m256i *>(numbers[4 * y + x]), v[y][x]);
+                all += static_cast<float>(sum_of(_mm256_madd_epi16(v[y][x], v[y][x]))) * p.weights->luma[4 * y + x];
             }
         }
         // numbers are twice as big as what they mean for the pixels, those of the averages four times
@@ -768,17 +855,18 @@ void find_whole(encoder_t &e, const place_t &p, whole_t *best, plain_t *plain) {
             plain->mode = static_cast<uint8_t>(mode);
         }
         forward_averages(numbers, averages);
-        round_block(p, _mm256_load_si256(reinterpret_cast<const __m256i *>(averages)), 0, p.above->averages + p.left->averages, e.averages, e.costs[KIND_LUMA_DC], &now->averages);
+        round_block(p, _mm256_load_si256(reinterpret_cast<const __m256i *>(averages)), 0, p.above->averages + p.left->averages, e.averages, p.weights->all, e.costs[KIND_LUMA_DC],
+                    &now->averages);
         now->mode = static_cast<uint8_t>(mode);
-        now->score = mode_bits + now->averages.error / 16.0f + static_cast<float>(now->averages.rate) * e.bit;
+        now->score = mode_bits + now->averages.error / 16.0f * p.weights->all + static_cast<float>(now->averages.rate) * e.bit;
         uint8_t above[4], left[4];
         std::memcpy(above, p.above->luma, 4);
         std::memcpy(left, p.left->luma, 4);
         for (int i = 0; i < 16; ++i) {
             rounded_t &b = now->blocks[i];
-            round_block(p, _mm256_load_si256(reinterpret_cast<const __m256i *>(numbers[i])), 1, above[i % 4] + left[i / 4], e.luma, e.costs[KIND_LUMA_AC], &b);
+            round_block(p, _mm256_load_si256(reinterpret_cast<const __m256i *>(numbers[i])), 1, above[i % 4] + left[i / 4], e.luma, p.weights->luma[i], e.costs[KIND_LUMA_AC], &b);
             above[i % 4] = left[i / 4] = b.end > 1;
-            now->score += b.error / 4.0f + static_cast<float>(b.rate) * e.bit;
+            now->score += b.error / 4.0f * p.weights->luma[i] + static_cast<float>(b.rate) * e.bit;
         }
         if (now->score < before->score) std::swap(now, before);
     }
@@ -815,8 +903,9 @@ bool find_small(encoder_t &e, const place_t &p, const float most, small_t *out) 
         for (int mode = 0; mode < SMALL_MODES; ++mode) guesses[mode] = guess_small(at, p.stride, mode, right_above);
         guesses[SMALL_MODES] = guesses[SMALL_MODES + 1] = guesses[0]; // they are looked at in groups of 4
         const int context = above[i % 4] + left[i / 4];
+        const float weight = p.weights->luma[i];
         const uint16_t *mode_costs = MODE_COSTS.small[mode_above[i % 4]][mode_left[i / 4]];
-        const auto score_of = [&](const rounded_t &b, const int mode) { return b.error / 4.0f + static_cast<float>(b.rate + mode_costs[mode]) * e.bit; };
+        const auto score_of = [&](const rounded_t &b, const int mode) { return b.error / 4.0f * weight + static_cast<float>(b.rate + mode_costs[mode]) * e.bit; };
 
         // a quick look at all of them, a closer one at the best
         __m256i numbers[SMALL_MODES + 2];
@@ -824,7 +913,10 @@ bool find_small(encoder_t &e, const place_t &p, const float most, small_t *out) 
         for (int mode = 0; mode < SMALL_MODES; ++mode) {
             if (mode % 4 == 0) {
                 __m256i *v = numbers + mode;
-                for (int k = 0; k < 4; ++k) v[k] = _mm256_sub_epi16(pixels, _mm256_cvtepu8_epi16(guesses[mode + k]));
+                for (int k = 0; k < 4; ++k) {
+                    v[k] = _mm256_sub_epi16(pixels, _mm256_cvtepu8_epi16(guesses[mode + k]));
+                    if (p.weights->mixed) smooth_hidden<1>(&v[k], &p.weights->luma_pixels[i], &p.weights->luma_sums[i]);
+                }
                 forward_blocks(v);
             }
             rounded_t b;
@@ -840,7 +932,7 @@ bool find_small(encoder_t &e, const place_t &p, const float most, small_t *out) 
             const auto mode = static_cast<int>(std::min_element(scores, scores + SMALL_MODES) - scores);
             scores[mode] = std::numeric_limits<float>::max();
             rounded_t b;
-            round_best(numbers[mode], 0, context, e.luma, e.costs[KIND_LUMA_ALL], &b);
+            round_best(numbers[mode], 0, context, e.luma, e.luma.bit / weight, e.costs[KIND_LUMA_ALL], &b);
             const float score = score_of(b, mode);
             if (score < best) {
                 best = score;
@@ -876,7 +968,7 @@ struct colors_t {
  * @brief tries all guesses for the colors
  *
  * a small error of the average is cheap for one block, but the ones next to it guess from its pixels and get the same error, until a big
- * area has another color. so what a block is off is added to what the next ones should be
+ * area has another color. so what a block is off is added to what the next ones should be, as far as it could be seen there
  * @param plain the best one when nothing gets added
  */
 void find_colors(encoder_t &e, const place_t &p, colors_t *best, plain_t *plain) {
@@ -897,22 +989,33 @@ void find_colors(encoder_t &e, const place_t &p, colors_t *best, plain_t *plain)
             };
             __m256i v[4];
             for (int y = 0; y < 4; ++y) v[y] = _mm256_sub_epi16(rows_of(p.chroma_source[color], y), rows_of(p.chroma[color], y));
+            if (p.weights->mixed) {
+                rows_to_blocks(v);
+                smooth_hidden<4>(v, p.weights->chroma_pixels, p.weights->chroma_sums);
+                blocks_to_rows(v);
+            }
             forward(v);
             uint8_t above[2], left[2];
             std::memcpy(above, p.above->chroma[color], 2);
             std::memcpy(left, p.left->chroma[color], 2);
             for (int k = 0; k < 4; ++k) {
                 const float average = static_cast<int16_t>(_mm256_extract_epi16(v[k], 0));
-                const auto wanted = [&](const rest_t &below, const rest_t &right) { return std::round(average + PASSED_ON * 0.5f * (below.chroma[color][k % 2] + right.chroma[color][k / 2])); };
+                const float seen = p.weights->seen[k], weight = COLOR_WEIGHT * p.weights->chroma[k];
+                const auto wanted = [&](const rest_t &below, const rest_t &right) {
+                    const float a = below.chroma[color][k % 2] * std::min(below.seen[color][k % 2] / seen, 1.0f), b = right.chroma[color][k / 2] * std::min(right.seen[color][k / 2] / seen, 1.0f);
+                    return std::round(average + PASSED_ON * 0.5f * (a + b));
+                };
                 const float rest = wanted(nothing.below, nothing.right);
                 nothing.below.chroma[color][k % 2] = nothing.right.chroma[color][k / 2] = rest;
-                nothing.score += (static_cast<float>(sum_of(_mm256_madd_epi16(v[k], v[k]))) + rest * rest - average * average) / 4.0f * COLOR_WEIGHT;
+                nothing.below.seen[color][k % 2] = nothing.right.seen[color][k / 2] = seen;
+                nothing.score += (static_cast<float>(sum_of(_mm256_madd_epi16(v[k], v[k]))) + rest * rest - average * average) / 4.0f * weight;
 
                 const float first = wanted(now->below, now->right);
                 rounded_t &b = now->blocks[4 * color + k];
-                round_block(p, _mm256_insert_epi16(v[k], static_cast<int16_t>(first), 0), 0, above[k % 2] + left[k / 2], e.chroma, e.costs[KIND_CHROMA], &b);
+                round_block(p, _mm256_insert_epi16(v[k], static_cast<int16_t>(first), 0), 0, above[k % 2] + left[k / 2], e.chroma, p.weights->chroma[k], e.costs[KIND_CHROMA], &b);
                 now->below.chroma[color][k % 2] = now->right.chroma[color][k / 2] = first - static_cast<float>(b.levels[0] * e.chroma.step[0]);
-                now->score += b.error / 4.0f * COLOR_WEIGHT + static_cast<float>(b.rate) * e.bit;
+                now->below.seen[color][k % 2] = now->right.seen[color][k / 2] = seen;
+                now->score += b.error / 4.0f * weight + static_cast<float>(b.rate) * e.bit;
                 above[k % 2] = left[k / 2] = b.end > 0;
             }
         }
@@ -1055,6 +1158,29 @@ int error_between(const uint8_t *a, const uint8_t *b, const ptrdiff_t stride) {
 }
 
 /**
+ * @brief the squared error of blocks of 4 x 4 pixels, SIZE / 4 next to each other, as much as it can be seen
+ * @param pixels how much stays of the pixels, see weights_t
+ */
+template <int SIZE>
+float seen_error_between(const uint8_t *a, const uint8_t *b, const ptrdiff_t stride, const int16_t (*pixels)[16]) {
+    const __m256 one = _mm256_set1_ps(1.0f / 32767.0f), half_hidden = _mm256_set1_ps(HALF_HIDDEN), most = _mm256_set1_ps(1.0f + HALF_HIDDEN);
+    __m256 sum = _mm256_setzero_ps();
+    for (int i = 0; i < SIZE * SIZE / 16; ++i) {
+        const ptrdiff_t at = 4 * (i / (SIZE / 4) * stride + i % (SIZE / 4));
+        const __m256i d = _mm256_sub_epi16(_mm256_cvtepu8_epi16(load_4x4(a + at, stride)), _mm256_cvtepu8_epi16(load_4x4(b + at, stride))), stays = _mm256_load_si256(reinterpret_cast<const __m256i *>(pixels[i]));
+        const auto half = [&](const __m128i d_8, const __m128i stays_8) __attribute__((always_inline)) {
+            const __m256 difference = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(d_8)), s = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(stays_8)), one);
+            const __m256 weight = _mm256_div_ps(_mm256_mul_ps(s, half_hidden), _mm256_sub_ps(most, s)); // back from what make_weights() did
+            return _mm256_mul_ps(_mm256_mul_ps(difference, difference), weight);
+        };
+        sum = _mm256_add_ps(sum, _mm256_add_ps(half(_mm256_castsi256_si128(d), _mm256_castsi256_si128(stays)), half(_mm256_extracti128_si256(d, 1), _mm256_extracti128_si256(stays, 1))));
+    }
+    alignas(32) float eight[8];
+    _mm256_store_ps(eight, sum);
+    return std::accumulate(eight, eight + 8, 0.0f);
+}
+
+/**
  * @brief how much the edges between blocks should get smoothed to have the least error
  */
 int find_filter(const encoder_t &e) {
@@ -1071,24 +1197,27 @@ int find_filter(const encoder_t &e) {
                 smooth_macroblock(smooth, filter, false, m.small || !m.empty, column, row);
             }
         }
-        int64_t error = 0;
+        double error = 0.0;
         for (int row = 0; row < e.rows; ++row) {
             for (int column = 0; column < e.columns; ++column) {
-                if (!e.blocks[static_cast<size_t>(row * e.columns + column)].visible) continue;
-                const auto of = [&](const plane_t &a, const plane_t &b, auto size) {
+                const coded_t &m = e.blocks[static_cast<size_t>(row * e.columns + column)];
+                if (!m.visible) continue;
+                const weights_t &w = e.weights[m.weights];
+                const auto of = [&](const plane_t &a, const plane_t &b, const int16_t (*pixels)[16], auto size) {
                     const ptrdiff_t at = size * (row * a.stride + column);
-                    return error_between<size>(a.first + at, b.first + at, a.stride);
+                    if (w.mixed) return seen_error_between<size>(a.first + at, b.first + at, a.stride, pixels);
+                    return w.all * static_cast<float>(error_between<size>(a.first + at, b.first + at, a.stride));
                 };
-                error += of(smooth.luma, e.source.luma, std::integral_constant<int, 16>());
-                for (int color = 0; color < 2; ++color) error += of(smooth.chroma[color], e.source.chroma[color], std::integral_constant<int, 8>());
+                error += of(smooth.luma, e.source.luma, w.luma_pixels, std::integral_constant<int, 16>());
+                for (int color = 0; color < 2; ++color) error += of(smooth.chroma[color], e.source.chroma[color], w.chroma_pixels, std::integral_constant<int, 8>());
             }
         }
         return error;
     };
     int best = 0;
-    int64_t least = error_with(0);
+    double least = error_with(0);
     for (int level = 1; level < 64 && level <= best + 12; level += 1 + level / 8) {
-        const int64_t error = error_with(level);
+        const double error = error_with(level);
         if (error < least) {
             least = error;
             best = level;
@@ -1100,37 +1229,34 @@ int find_filter(const encoder_t &e) {
 // ---- colors ----
 
 /**
- * @brief gives invisible pixels the average of the visible ones close to them, so that there is no edge to write
- * @param pixels SIZE x SIZE of them
+ * @brief gives the colors of invisible pixels the average of the visible ones close to them, so that the ones at an edge don't get mixed with another color
+ * @param pixels 8 x 8 of them
  * @param alpha of the pixels
  */
-template <int SIZE, typename pixel_t>
-void fill_invisible(pixel_t *pixels, const ptrdiff_t stride, const float (&alpha)[SIZE * SIZE]) {
-    // sums over squares of 1, 2, 4 ... pixels. they are for the ones in the smallest square that has any visible ones
-    float sums[SIZE * SIZE], weights[SIZE * SIZE];
-    for (int i = 0; i < SIZE * SIZE; ++i) {
+void fill_invisible(float *pixels, const ptrdiff_t stride, const float (&alpha)[64]) {
+    // sums over squares of 1, 2, 4 and 8 pixels. they are for the ones in the smallest square that has any visible ones
+    float sums[64], weights[64];
+    for (int i = 0; i < 64; ++i) {
         weights[i] = alpha[i];
-        sums[i] = alpha[i] * static_cast<float>(pixels[i / SIZE * stride + i % SIZE]);
+        sums[i] = alpha[i] * pixels[i / 8 * stride + i % 8];
     }
-    for (int square = 2; square <= SIZE; square *= 2) {
-        for (int y = 0; y < SIZE; y += square) {
-            for (int x = 0; x < SIZE; x += square) {
+    for (int square = 2; square <= 8; square *= 2) {
+        for (int y = 0; y < 8; y += square) {
+            for (int x = 0; x < 8; x += square) {
                 float sum = 0.0f, weight = 0.0f;
                 for (int k = 0; k < 4; ++k) {
-                    const int at = (y + (k / 2) * square / 2) * SIZE + x + (k % 2) * square / 2;
+                    const int at = (y + (k / 2) * square / 2) * 8 + x + (k % 2) * square / 2;
                     sum += sums[at];
                     weight += weights[at];
                 }
                 if (weight <= 0.0f) continue;
                 for (int k = 0; k < 4; ++k) {
                     const int from_y = y + (k / 2) * square / 2, from_x = x + (k % 2) * square / 2;
-                    if (weights[from_y * SIZE + from_x] > 0.0f) continue;
-                    for (int i = from_y; i < from_y + square / 2; ++i) {
-                        for (int j = from_x; j < from_x + square / 2; ++j) pixels[i * stride + j] = static_cast<pixel_t>(sum / weight + (std::is_integral_v<pixel_t> ? 0.5f : 0.0f));
-                    }
+                    if (weights[from_y * 8 + from_x] > 0.0f) continue;
+                    for (int i = from_y; i < from_y + square / 2; ++i) std::fill_n(pixels + i * stride + from_x, square / 2, sum / weight);
                 }
-                sums[y * SIZE + x] = sum;
-                weights[y * SIZE + x] = weight;
+                sums[y * 8 + x] = sum;
+                weights[y * 8 + x] = weight;
             }
         }
     }
@@ -1181,10 +1307,15 @@ void convert(const uint32_t *pixels, const size_t stride, const int width, const
         }
     }
 
+    float all_visible[256];
+    std::fill(all_visible, all_visible + 256, 1.0f);
+    e.weights.assign(1, make_weights(all_visible));
+    std::array<uint32_t, 256> same{}; // the weights of macroblocks where alpha is the same everywhere
     for (int row = 0; row < e.rows; ++row) {
         for (int column = 0; column < e.columns; ++column) {
             coded_t &m = e.blocks[static_cast<size_t>(row * e.columns + column)];
             m.visible = true;
+            m.weights = 0;
             if (!alpha) continue;
             float fine[256], coarse[64] = {};
             uint32_t least = 255, most = 0;
@@ -1193,13 +1324,19 @@ void convert(const uint32_t *pixels, const size_t stride, const int width, const
                 const uint32_t a = pixels[static_cast<size_t>(y) * stride + static_cast<size_t>(x)] >> 24;
                 least = std::min(least, a);
                 most = std::max(most, a);
-                fine[i] = static_cast<float>(a);
+                fine[i] = static_cast<float>(a) / 255.0f;
                 coarse[i / 32 * 8 + i % 16 / 2] += fine[i];
             }
             m.visible = most > 0;
-            if (least > 0 || most == 0) continue;
-            fill_invisible<16>(e.source.luma.first + 16 * (row * e.source.luma.stride + column), e.source.luma.stride, fine);
-            for (int color = 0; color < 2; ++color) fill_invisible<8>(chroma_at(color, 8 * column, 8 * row), chroma_stride, coarse);
+            if (least == 255 || most == 0) continue;
+            if (least == most && same[least]) {
+                m.weights = same[least];
+                continue;
+            }
+            m.weights = static_cast<uint32_t>(e.weights.size());
+            e.weights.push_back(make_weights(fine));
+            if (least == most) same[least] = m.weights;
+            for (int color = 0; color < 2 && least == 0; ++color) fill_invisible(chroma_at(color, 8 * column, 8 * row), chroma_stride, coarse);
         }
     }
 

@@ -803,7 +803,7 @@ void test_turntable() {
         const std::vector<uint8_t> webp_file = bytes_of(webp_path);
         animated_webp_t webp;
         CHECK(animated_webp_read(webp_file, &webp, &error) && bytes.webp == webp_file.size() && webp.plays == 0 && webp.alpha == kind.transparent && webp.frames.size() == png.frames.size() &&
-                  webp.durations[0] == 1000 / kind.per_second,
+                  !webp.durations.empty() && webp.durations[0] == 1000 / kind.per_second,
               "turntable, %s: %zu frames in a webp with %zu bytes: %s", kind.name, webp.frames.size(), webp_file.size(), error.c_str());
         size_t different = 0;
         for (size_t i = 0; i < std::min(webp.frames.size(), png.frames.size()); ++i) different += webp.frames[i].pixels != png.frames[i].pixels;
