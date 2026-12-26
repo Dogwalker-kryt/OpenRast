@@ -62,6 +62,29 @@ __always_inline rgb8_t tone_map(const rgb8_t &in) {
 }
 
 /**
+ * @brief 8 pixels as the screen shows them
+ */
+struct developed8_t {
+    rgb8_t colors; // sRGB, from 0 to 1
+    __m256 peak;   // the light of the brightest channel, 1 = as bright as the screen gets
+};
+
+/**
+ * @param light linear
+ * @tparam Surface see tone_map()
+ */
+template <bool Surface>
+__always_inline developed8_t develop(const rgb8_t &light, const float exposure) {
+    const __m256 e = _mm256_set1_ps(exposure);
+    const rgb8_t exposed = {_mm256_mul_ps(light.r, e), _mm256_mul_ps(light.g, e), _mm256_mul_ps(light.b, e)};
+    const rgb8_t mapped = tone_map<Surface>(exposed);
+    // max(nan, 0) is 0
+    const auto clean = [](const __m256 v) { return _mm256_max_ps(v, _mm256_setzero_ps()); };
+    return {{linear_to_srgb(mapped.r), linear_to_srgb(mapped.g), linear_to_srgb(mapped.b)},
+            _mm256_max_ps(clean(exposed.r), _mm256_max_ps(clean(exposed.g), clean(exposed.b)))};
+}
+
+/**
  * @brief the way back from tone_peak()
  * @param shown at least TONE_START and less than 1
  */

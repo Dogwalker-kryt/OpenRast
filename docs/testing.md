@@ -165,6 +165,9 @@ the library and builds the example against it, and checks that OpenRast draws th
 - Every pixel of a background shows the light from where it looks, computed in double precision: the panorama, the ground
   with a shadow worked out on paper, and the discs of the lights. Behind meshes it fills exactly the samples none of them
   covers.
+- Where only some points of a block are computed, the picture is compared with one that has every pixel computed for itself:
+  with skies, noise, single bright or dark pixels, random shadows on the ground, and lights smaller than a pixel. What
+  changes slowly is at most 1 of 255 off. Elsewhere a pixel may show what can be seen up to an eighth of a pixel next to it.
 - A sun put into a panorama comes out of it again with the same light, direction and size.
 - The sky is compared with light that was followed on 400,000 random paths per direction through the same air: it is
   within 1.5 to 4.5 % of that on average, with a high and with a low sun. Sky, sun and ground are one scene, a surface like

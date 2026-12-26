@@ -47,26 +47,34 @@ __always_inline void add_rgbe(rgb8_t *sum, const __m256i t, const __m256 share) 
 }
 
 /**
- * @brief the light of a panorama from 8 directions, blended between the 4 pixels around each one
+ * @brief where 8 directions are in a panorama, in pixels from the middle of its first one
  * @param panorama as environment_from_panorama() takes it, not empty
- * @param x, y, z any length but 0. nan and lengths of 0 give some pixel of it
+ * @param x, y, z any length but 0. nan and lengths of 0 give some place in it
+ * @param place x and y
  */
-__always_inline rgb8_t panorama_sample(const hdr_image_t &panorama, const __m256 x, const __m256 y, const __m256 z) {
-    const int width = static_cast<int>(panorama.width), height = static_cast<int>(panorama.height);
-    const float w = static_cast<float>(width), h = static_cast<float>(height);
+__always_inline void panorama_place(const hdr_image_t &panorama, const __m256 x, const __m256 y, const __m256 z, __m256 (&place)[2]) {
+    const float w = static_cast<float>(static_cast<int>(panorama.width)), h = static_cast<float>(static_cast<int>(panorama.height));
     const __m256 azimuth = angle_of(x, _mm256_xor_ps(z, _mm256_set1_ps(-0.0f)));
     const __m256 elevation = angle_of(y, _mm256_sqrt_ps(_mm256_fmadd_ps(x, x, _mm256_mul_ps(z, z))));
 
     // pixel centers are at +0.5. max(nan, v) is v
-    const auto place = [](const __m256 v, const float size) {
+    const auto inside = [](const __m256 v, const float size) {
         return _mm256_min_ps(_mm256_max_ps(v, _mm256_set1_ps(-0.5f)), _mm256_set1_ps(size - 0.5f));
     };
-    const __m256 px = place(_mm256_fmadd_ps(azimuth, _mm256_set1_ps(w * 0.159154943f), _mm256_set1_ps(w * 0.5f - 0.5f)), w);
-    const __m256 py = place(_mm256_fnmadd_ps(elevation, _mm256_set1_ps(h * 0.318309886f), _mm256_set1_ps(h * 0.5f - 0.5f)), h);
-    const __m256 px_floor = _mm256_floor_ps(px);
-    const __m256 py_floor = _mm256_floor_ps(py);
-    const __m256 fx = _mm256_sub_ps(px, px_floor);
-    const __m256 fy = _mm256_sub_ps(py, py_floor);
+    place[0] = inside(_mm256_fmadd_ps(azimuth, _mm256_set1_ps(w * 0.159154943f), _mm256_set1_ps(w * 0.5f - 0.5f)), w);
+    place[1] = inside(_mm256_fnmadd_ps(elevation, _mm256_set1_ps(h * 0.318309886f), _mm256_set1_ps(h * 0.5f - 0.5f)), h);
+}
+
+/**
+ * @brief the light at 8 places in a panorama, blended between the 4 pixels around each one
+ * @param place from panorama_place()
+ */
+__always_inline rgb8_t panorama_at(const hdr_image_t &panorama, const __m256 (&place)[2]) {
+    const int width = static_cast<int>(panorama.width), height = static_cast<int>(panorama.height);
+    const __m256 px_floor = _mm256_floor_ps(place[0]);
+    const __m256 py_floor = _mm256_floor_ps(place[1]);
+    const __m256 fx = _mm256_sub_ps(place[0], px_floor);
+    const __m256 fy = _mm256_sub_ps(place[1], py_floor);
 
     // its left and right edge belong together, at the top and the bottom it ends. px_floor is from -1 to width - 1
     const __m256i one = _mm256_set1_epi32(1);
@@ -100,6 +108,15 @@ __always_inline rgb8_t panorama_sample(const hdr_image_t &panorama, const __m256
     add(top, high_left, high_right);
     add(bottom, low_left, low_right);
     return sum;
+}
+
+/**
+ * @brief the light of a panorama from 8 directions, see panorama_place()
+ */
+__always_inline rgb8_t panorama_sample(const hdr_image_t &panorama, const __m256 x, const __m256 y, const __m256 z) {
+    __m256 place[2];
+    panorama_place(panorama, x, y, z, place);
+    return panorama_at(panorama, place);
 }
 
 } // namespace openrast

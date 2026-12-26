@@ -21,7 +21,7 @@ Each version's section is also the text of its GitHub release.
   It takes about 35 ms to compute
 - The environment behind the model: `-background sharp|blurred` or `b` in the viewer, `renderer_t::render_background()` in the
   library, on by default with `-env`. With `-floor` the model stands on the ground of the sky or the photo and throws
-  its shadow onto it. It is only drawn where no mesh is, smooth outlines with MSAA included, and adds about 2.5 ms to a
+  its shadow onto it. It is only drawn where no mesh is, smooth outlines with MSAA included, and adds about 1 ms to a
   frame of 1280 × 720 on 4 cores
 - A sun in an `.hdr` panorama is found and becomes a directional light (`panorama_take_sun()`), so photos give shadows that lie
   like the real ones in the picture and have edges as soft as those

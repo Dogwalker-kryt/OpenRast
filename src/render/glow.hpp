@@ -35,6 +35,16 @@ __always_inline __m256i keep_brightness(const __m256i pixels, const __m256 peak,
 }
 
 /**
+ * @brief how many of these steps 8 pixels are brighter than the screen, and what is between two of them
+ * @param peak see keep_brightness()
+ */
+__always_inline __m256 brightness_steps(const __m256 peak) {
+    const __m256i above = _mm256_sub_epi32(_mm256_castps_si256(peak), _mm256_castps_si256(_mm256_set1_ps(1.0f)));
+    const __m256 steps = _mm256_mul_ps(_mm256_cvtepi32_ps(above), _mm256_set1_ps(1.0f / (1 << GLOW_STEP_BITS)));
+    return _mm256_min_ps(_mm256_max_ps(steps, _mm256_setzero_ps()), _mm256_set1_ps(255.0f));
+}
+
+/**
  * @brief how bright 8 pixels are: 1 for those the screen can show, up to 16
  */
 __always_inline __m256 brightness_of(const __m256i pixels) {

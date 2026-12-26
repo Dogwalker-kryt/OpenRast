@@ -1,7 +1,7 @@
 /**
  * Tests for what is behind the meshes: building, blurring and looking up panoramas, and renderer_t::render_background()
  * against pictures computed in double: where every pixel looks, the ground with the shadows on it, the discs of lights,
- * msaa, and that the meshes stay in front of it.
+ * msaa, that the meshes stay in front of it, and that blocks of pixels look like every pixel computed for itself.
  */
 
 #include "../src/render/environment.hpp"
@@ -16,6 +16,7 @@
 #include <cmath>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <random>
 #include <vector>
 
@@ -656,6 +657,21 @@ void test_discs() {
         const uint32_t middle = buf.fb->buffer[size_t{170} * W + 120];
         CHECK((middle == 0xFF000000u) == hidden, "discs: %08x below the horizon, ground %d", middle, hidden);
     }
+    // half of one that stands on it can be seen
+    const vec3d_t ahead = view.ray(120, 90), at_horizon = unit({ahead.x, 0.0, ahead.z});
+    settings.lighting.lights[0].direction = to_float(at_horizon);
+    buf.clear();
+    renderer.render_background(buf.fb, buf.db, &night, &camera, &settings, &ground);
+    int above = 0, below = 0;
+    const int cut_off = worst_pixel(buf, [&](const uint32_t x, const uint32_t y) -> vec3d_t {
+        const vec3d_t ray = view.ray(x, y);
+        const double angle = std::acos(std::clamp(dot(ray, at_horizon), -1.0, 1.0));
+        if (std::fabs(angle - radii[0]) < 0.0045) return {-1.0, 0.0, 0.0};
+        if (angle > radii[0]) return {0.0, 0.0, 0.0};
+        ++(ray.y > 0.0 ? above : below);
+        return ray.y > 0.0 ? colors[0] : vec3d_t{0.0, 0.0, 0.0};
+    });
+    CHECK(cut_off <= 1 && above > 1000 && below > 1000, "discs: one at the horizon is up to %d of 255 off, %d pixels above it, %d below", cut_off, above, below);
 
     // the sun is far too bright for the screen: white, but not whiter than its color
     settings.lighting.lights[0] = {to_float(view.ray(120, 90)), {1.0f, 0.5f, 0.1f}, {0.0f, 0.0f, 0.0f}, false, 0.0047f};
@@ -725,6 +741,373 @@ void test_settings() {
     CHECK(std::all_of(buf.db->buffer, buf.db->buffer + size_t{W} * H, [](const float d) { return d == INFINITY; }), "background: it writes depth");
 }
 
+// ---- blocks of pixels, where the background computes only some points when these are enough ----
+
+/**
+ * @brief what render_background() gets
+ */
+struct scene_t {
+    const hdr_image_t *panorama;
+    camera_t camera = test_camera();
+    render_settings_t settings = dark_settings();
+    const ground_t *ground = nullptr;
+
+    void draw(renderer_t *renderer, const buffers_t &buf) const { renderer->render_background(buf.fb, buf.db, panorama, &camera, &settings, ground); }
+
+    /**
+     * @brief draws the same with every pixel computed for itself: a few open pixels in a block aren't worth its points
+     * @param rows of every 16 a bit for each one that has to be there
+     */
+    void draw_row_by_row(renderer_t *renderer, const buffers_t &buf, const uint32_t rows = 0xFFFF) const {
+        const size_t width = buf.fb->width;
+        for (uint32_t row = 0; row < 16; ++row) {
+            if (((rows >> row) & 1u) == 0) continue;
+            for (uint32_t y = 0; y < buf.fb->height; ++y) std::fill_n(buf.db->buffer + y * width, width, y % 16 == row ? INFINITY : 0.0f);
+            draw(renderer, buf);
+        }
+    }
+};
+
+/**
+ * @brief how much pictures differ from those with every pixel computed for itself
+ */
+struct differences_t {
+    int pixels = 0;
+    int worst = 0;     // of a channel, or of the brightness in A
+    int more = 0;      // pixels that are more than 1 off
+    int strange = 0;   // and show something that can't be seen up to an eighth of a pixel away from them either
+    int strangest = 0; // the worst of these
+    int64_t sum[4] = {};
+
+    void add(renderer_t *renderer, const scene_t &scene, const uint32_t width, const uint32_t height) {
+        buffers_t got(width, height), exact(width, height);
+        got.clear();
+        scene.draw(renderer, got);
+        scene.draw_row_by_row(renderer, exact);
+        std::unique_ptr<buffers_t> fine; // 4 x 4 pixels for every one
+        for (size_t p = 0; p < size_t{width} * height; ++p) {
+            const uint32_t color = got.fb->buffer[p], own = exact.fb->buffer[p];
+            const int off = color_difference(color, own);
+            ++pixels;
+            worst = std::max(worst, off);
+            for (int c = 0; c < 4; ++c) sum[c] += channel(color, c * 8) - channel(own, c * 8);
+            if (off <= 1) continue;
+            ++more;
+            if (!fine) {
+                fine = std::make_unique<buffers_t>(width * 4, height * 4);
+                scene.draw_row_by_row(renderer, *fine, 0x6666); // the 2 in the middle of 4
+            }
+            const color_t *middle = fine->fb->buffer + (p / width * 4 + 1) * width * 4 + p % width * 4 + 1;
+            bool there = true;
+            for (const int shift : {0, 8, 16, 24}) {
+                int low = channel(own, shift), high = low;
+                for (const size_t near : {size_t{0}, size_t{1}, size_t{width} * 4, size_t{width} * 4 + 1}) {
+                    low = std::min(low, channel(middle[near], shift));
+                    high = std::max(high, channel(middle[near], shift));
+                }
+                there = there && channel(color, shift) >= low - 2 && channel(color, shift) <= high + 2;
+            }
+            if (there) continue;
+            ++strange;
+            strangest = std::max(strangest, off);
+        }
+    }
+
+    /**
+     * @return how much brighter or darker they are on average, the most of a channel
+     */
+    double leaning() const {
+        int64_t most = 0;
+        for (const int64_t of_channel : sum) most = std::max(most, std::abs(of_channel));
+        return static_cast<double>(most) / pixels;
+    }
+};
+
+/**
+ * @brief from low to high, the same ones with every standard library
+ */
+double random_number(std::mt19937 *rng, const double low = 0.0, const double high = 1.0) { return low + (high - low) * static_cast<double>((*rng)()) / 4294967296.0; }
+
+/**
+ * @brief a panorama whose pixels have nothing to do with each other
+ * @param color gets the random numbers
+ */
+hdr_image_t random_panorama(const uint32_t width, const uint32_t seed, const std::function<vec3d_t(std::mt19937 *)> &color) {
+    std::mt19937 rng(seed);
+    hdr_image_t panorama;
+    panorama.width = width;
+    panorama.height = width / 2;
+    for (size_t p = 0; p < size_t{width} * panorama.height; ++p) panorama.pixels.push_back(rgbe_pack(to_float(color(&rng))));
+    return panorama;
+}
+vec3d_t any_color(std::mt19937 *rng) {
+    const double r = random_number(rng, 0.1), g = random_number(rng, 0.1), b = random_number(rng, 0.1);
+    return {r, g, b};
+}
+
+struct look_t {
+    float yaw, pitch, distance;
+};
+
+/**
+ * @brief blocks look like pixels computed one by one, whatever is in the panorama and wherever the camera looks
+ */
+void test_blocks_of_panoramas() {
+    const auto dots = [](const double light, const double dot, const uint32_t one_in) {
+        return [=](std::mt19937 *rng) { return vec3d_t{1.0, 0.5, 0.25} * ((*rng)() % one_in == 0 ? dot : light); };
+    };
+    const vec3d_t to_sun = unit({0.3, 0.4, 0.8});
+    const struct {
+        const char *name;
+        hdr_image_t panorama;
+        bool smooth; // no neighbours that are very different
+    } cases[] = {
+        {"stripes", striped_panorama(), true},
+        {"the studio", panorama_build(environment_studio_radiance, 512), true},
+        {"a sky", panorama_build([&](const vec3f_t d) { return to_float(glowing(to_double(d), to_sun)); }, 1024), true},
+        {"faint dots, 64 pixels", random_panorama(64, 31, dots(0.3, 0.303, 7)), true},
+        {"faint dots, 256 pixels", random_panorama(256, 32, dots(0.3, 0.303, 7)), true},
+        {"faint dots, 1024 pixels", random_panorama(1024, 33, dots(0.3, 0.31, 7)), true},
+        {"blurred noise", panorama_blur(random_panorama(256, 34, any_color), 0.2f), true},
+        {"noise, 16 pixels", random_panorama(16, 35, any_color), false},
+        {"noise, 64 pixels", random_panorama(64, 36, any_color), false},
+        {"noise, 256 pixels", random_panorama(256, 37, any_color), false},
+        {"noise, 1024 pixels", random_panorama(1024, 38, any_color), false},
+        {"noise, 4096 pixels", random_panorama(4096, 39, any_color), false},
+        {"bright dots, 256 pixels", random_panorama(256, 40, dots(0.2, 9.0, 40)), false},
+        {"bright dots, 2048 pixels", random_panorama(2048, 41, dots(0.2, 9.0, 40)), false},
+        {"day and night", panorama_build([](const vec3f_t d) { return d.y > 0.0f ? vec3f_t{3.0f, 1.0f, 0.2f} : vec3f_t{0.02f, 0.1f, 0.3f}; }, 512), false},
+    };
+    // also where its left and right edge meet, and straight up and down
+    const look_t looks[] = {{0.8f, 0.45f, 3.0f}, {3.1415927f, 0.0f, 3.0f}, {0.3f, 1.55f, 3.0f}, {2.0f, -1.55f, 3.0f}, {-2.9f, 1.1f, 1.0f}, {0.0f, -0.2f, 1.0f}};
+    renderer_t renderer(1);
+    ground_t level;
+    level.height = -0.5f;
+    level.eye = 1.3f;
+    for (const auto &c : cases) {
+        for (const ground_t *ground : {static_cast<const ground_t *>(nullptr), static_cast<const ground_t *>(&level)}) {
+            differences_t all;
+            for (const look_t &look : looks) {
+                scene_t scene{&c.panorama};
+                scene.camera.yaw = look.yaw;
+                scene.camera.pitch = look.pitch;
+                scene.camera.distance = look.distance;
+                scene.settings.glow = look.pitch < 0.0f ? 0.0f : 0.5f;
+                scene.ground = ground;
+                all.add(&renderer, scene, 203, 141);
+                all.add(&renderer, scene, 37, 40);
+            }
+            CHECK(c.smooth ? all.worst <= 1 : all.strange == 0 && all.more < 300, "blocks of %s%s: up to %d of 255 off, %d pixels more than 1, %d show something from elsewhere", c.name,
+                  ground ? " with a ground" : "", all.worst, all.more, all.strange);
+            CHECK(all.leaning() < 0.02, "blocks of %s%s: %.3f of 255 off on average", c.name, ground ? " with a ground" : "", all.leaning());
+        }
+    }
+}
+
+/**
+ * @brief soft shadows on the ground whose values have nothing to do with each other
+ * @param least of the light, from 0 to 1
+ * @param bounced the most light from surfaces, 0 = there is none
+ */
+soft_shadows_t random_soft_shadows(const float height, const double least, const double bounced, const uint32_t seed) {
+    constexpr uint32_t POINTS = 21;
+    std::mt19937 rng(seed);
+    soft_shadows_t soft;
+    soft.ready = true;
+    soft.low = {-1.0f, height, -1.0f};
+    soft.step = 0.1f;
+    std::fill(std::begin(soft.size), std::end(soft.size), POINTS);
+    soft.points.assign(size_t{POINTS} * POINTS * POINTS * SOFT_POINT_NUMBERS, 0.0f);
+    soft.ground = height;
+    soft.squares[0] = {-1.3f, -1.2f, 0.04f, 64};
+    soft.squares[1] = {-5.0f, -5.0f, 0.3125f, 33};
+    for (const soft_square_t &square : soft.squares) {
+        for (uint32_t i = 0; i < square.size * square.size; ++i) {
+            const uint32_t x = i % square.size, z = i / square.size, last = square.size - 1;
+            const bool border = square.size == 33 && (x == 0 || z == 0 || x == last || z == last);
+            soft.ground_light.push_back(border ? uint16_t{65535} : static_cast<uint16_t>(65535.0 * random_number(&rng, least)));
+        }
+    }
+    if (bounced > 0.0) {
+        soft.bounced.assign(size_t{POINTS} * POINTS * POINTS * SOFT_BOUNCED_NUMBERS, 0.0f);
+        for (size_t i = 0; i < size_t{SOFT_GROUND_BOUNCED_SIZE} * SOFT_GROUND_BOUNCED_SIZE * 4; ++i) soft.ground_bounced.push_back(static_cast<float>(random_number(&rng, 0.0, bounced)));
+    }
+    return soft;
+}
+
+/**
+ * @brief the same with all kinds of shadows on the ground, seen from close by, from far away and along it
+ */
+void test_blocks_of_ground() {
+    constexpr uint32_t MAP = 256;
+    const hdr_image_t gray = constant_panorama({0.6f, 0.4f, 0.5f});
+    ground_t ground;
+    ground.height = -0.5f;
+    const look_t looks[] = {{0.8f, 0.45f, 3.4f}, {3.0f, 0.1f, 2.0f}, {0.3f, 1.55f, 3.0f}, {2.0f, 1.0f, 1.0f}, {2.1f, 0.3f, 12.0f}, {-2.9f, -0.1f, 2.0f}, {-1.5f, 0.2f, 0.3f}, {-1.5f, 0.2f, 40.0f}};
+    renderer_t renderer(1);
+    const auto compare = [&](const render_settings_t &settings) {
+        differences_t all;
+        for (const look_t &look : looks) {
+            scene_t scene{&gray};
+            scene.settings = settings;
+            scene.camera.yaw = look.yaw;
+            scene.camera.pitch = look.pitch;
+            scene.camera.distance = look.distance;
+            scene.ground = &ground;
+            all.add(&renderer, scene, 203, 141);
+            all.add(&renderer, scene, 640, 360);
+        }
+        return all;
+    };
+    const struct {
+        const char *name;
+        double least, bounced;
+    } kinds[] = {{"faint", 0.99, 0.0}, {"weak", 0.9, 0.0}, {"strong", 0.0, 0.0}, {"no", 1.0, 0.01}, {"no", 1.0, 1.0}, {"strong", 0.0, 1.0}};
+    for (const auto &kind : kinds) {
+        const soft_shadows_t soft = random_soft_shadows(ground.height, kind.least, kind.bounced, 42);
+        render_settings_t settings = dark_settings();
+        settings.soft_shadows = &soft;
+        const differences_t all = compare(settings);
+        CHECK(all.worst <= 1, "blocks of ground with %s soft shadows, light from surfaces up to %.2f: %d of 255 off, %d pixels more than 1", kind.name, kind.bounced, all.worst, all.more);
+    }
+
+    for (const float disc : {0.0f, 0.04f, 0.25f}) {
+        render_settings_t settings = dark_settings();
+        settings.lighting.count = 1;
+        settings.lighting.lights[0] = {{0.5f, 0.8f, -0.3f}, {1.0f, 1.0f, 1.0f}, {0.0f, 0.0f, 0.0f}, false, disc};
+        shadow_map_t map;
+        CHECK(shadow_map_aim(&map, settings.lighting, 0, test_camera(), {0.0f, 0.0f, 0.0f}, 1.2f, MAP), "blocks of ground: no shadow map");
+        // things of all sizes and heights
+        std::mt19937 rng(43);
+        map.depth.assign(size_t{MAP} * MAP, INFINITY);
+        map.empty = false;
+        for (int i = 0; i < 60; ++i) {
+            const uint32_t width = 1 + rng() % (i % 3 == 0 ? 60 : 4), height = 1 + rng() % (i % 5 == 0 ? 60 : 4), left = rng() % (MAP - width), top = rng() % (MAP - height);
+            const float depth = static_cast<float>(random_number(&rng, -0.9, 0.3));
+            for (uint32_t p = 0; p < width * height; ++p) {
+                float &texel = map.depth[size_t{top + p / width} * MAP + left + p % width];
+                texel = std::min(texel, depth);
+            }
+        }
+        settings.shadows = &map;
+        ground.shadow = {1.0f, 0.5f, 0.7f};
+        const differences_t all = compare(settings);
+        CHECK(all.worst <= 1, "blocks of ground, light of %.2f: %d of 255 off, %d pixels more than 1", static_cast<double>(disc), all.worst, all.more);
+    }
+}
+
+/**
+ * @brief single pixels of a panorama and single values on the ground that are unlike all others around them. the points of a
+ *        block can miss most of one, but the lines between them hardly show less of it
+ */
+void test_blocks_with_dots() {
+    renderer_t renderer(1);
+    ground_t ground;
+    ground.height = -0.5f;
+    const auto compare = [&](const char *name, const hdr_image_t &panorama, const soft_shadows_t *soft, const double from_yaw, const double to_yaw) {
+        std::mt19937 rng(47);
+        differences_t all;
+        for (int i = 0; i < 12; ++i) {
+            scene_t scene{&panorama};
+            scene.camera.yaw = static_cast<float>(random_number(&rng, from_yaw, to_yaw));
+            scene.camera.pitch = static_cast<float>(soft ? random_number(&rng, 0.05, 1.55) : random_number(&rng, -1.55, 1.55));
+            scene.camera.distance = static_cast<float>(random_number(&rng, 0.3, 4.0));
+            scene.settings.soft_shadows = soft;
+            if (soft) scene.ground = &ground;
+            all.add(&renderer, scene, 640, 360);
+        }
+        CHECK(all.strangest <= 12 && all.strange < 60, "blocks with %s: %d pixels more than 1 of 255 off, %d show something from elsewhere, up to %d off", name, all.more, all.strange,
+              all.strangest);
+    };
+    const auto dots = [](const vec3d_t dot, const uint32_t one_in) {
+        return [=](std::mt19937 *rng) { return (*rng)() % one_in == 0 ? dot : vec3d_t{0.2, 0.2, 0.2}; };
+    };
+    compare("dark dots", random_panorama(512, 48, dots({0.0, 0.0, 0.0}, 40)), nullptr, 0.0, 6.28);
+    compare("blue dots", random_panorama(512, 49, dots({0.1, 0.2, 0.7}, 40)), nullptr, 0.0, 6.28);
+    // where the left and right edge of the panorama meet
+    compare("green dots", random_panorama(256, 50, dots({0.2, 9.0, 0.1}, 10)), nullptr, 3.1, 3.2);
+
+    const hdr_image_t gray = constant_panorama({0.6f, 0.4f, 0.5f});
+    soft_shadows_t soft = random_soft_shadows(ground.height, 1.0, 0.0, 51);
+    std::mt19937 rng(52);
+    for (uint32_t i = 0; i < soft.ground_light.size(); ++i) {
+        // the border of the wide square stays as it is
+        const uint32_t first = soft.squares[0].size * soft.squares[0].size, size = soft.squares[1].size, x = (i - first) % size, z = (i - first) / size;
+        const bool border = i >= first && (x == 0 || z == 0 || x == size - 1 || z == size - 1);
+        if (rng() % 40 == 0 && !border) soft.ground_light[i] = 0;
+    }
+    compare("dark dots on the ground", gray, &soft, 0.0, 6.28);
+    soft = random_soft_shadows(ground.height, 1.0, 1.0, 53);
+    for (size_t i = 0; i < soft.ground_bounced.size(); i += 4) std::fill_n(soft.ground_bounced.begin() + static_cast<ptrdiff_t>(i), 4, rng() % 40 == 0 ? 1.0f : 0.0f);
+    compare("bright dots on the ground", gray, &soft, 0.0, 6.28);
+}
+
+/**
+ * @brief the discs of lights can be anywhere between the points of a block, and smaller than a pixel
+ */
+void test_blocks_with_discs() {
+    renderer_t renderer(1);
+    std::mt19937 rng(44);
+    differences_t all;
+    int bright = 0;
+    for (int i = 0; i < 200; ++i) {
+        const uint32_t width = 32 + rng() % 40, height = 32 + rng() % 40;
+        scene_t scene{&striped_panorama()};
+        const view_t view(scene.camera, width, height);
+        scene.settings.lighting.count = 1;
+        directional_light_t &light = scene.settings.lighting.lights[0];
+        light.direction = to_float(view.ray(rng() % width, rng() % height) + view.ray(rng() % width, rng() % height) * random_number(&rng, 0.0, 0.05));
+        light.follow_camera = false;
+        light.disc = i % 4 == 0 ? 0.0005f : static_cast<float>(random_number(&rng, 0.001, 0.1));
+        light.diffuse = {light.disc * light.disc, 0.0f, 0.0f};
+        all.add(&renderer, scene, width, height);
+        buffers_t with(width, height), without(width, height);
+        with.clear();
+        scene.draw(&renderer, with);
+        scene.settings.lighting.count = 0;
+        without.clear();
+        scene.draw(&renderer, without);
+        bright += !std::equal(with.fb->buffer, with.fb->buffer + size_t{width} * height, without.fb->buffer);
+    }
+    CHECK(all.worst <= 1 && bright > 170, "blocks with discs: up to %d of 255 off, %d pixels more than 1, %d of 200 pictures have a disc", all.worst, all.more, bright);
+}
+
+/**
+ * @brief meshes can leave any pixels open. these look as always, the others stay as they are, whatever the size of the picture
+ *        and with any number of threads
+ */
+void test_open_pixels() {
+    constexpr color_t KEPT = 0x12345678u;
+    const hdr_image_t noise = random_panorama(256, 45, any_color);
+    renderer_t one(1), other(3);
+    std::mt19937 rng(46);
+    int changed = 0, wrong = 0, different = 0;
+    for (int i = 0; i < 300; ++i) {
+        const bool big = i % 50 == 0;
+        const uint32_t width = 1 + rng() % (big ? 300 : 50), height = 1 + rng() % (big ? 300 : 50);
+        scene_t scene{&noise};
+        buffers_t exact(width, height), got(width, height), again(width, height);
+        scene.draw_row_by_row(&one, exact);
+        // how many are open changes from place to place
+        openrast::clear_buf_FB2(got.fb, KEPT);
+        uint32_t part = 0;
+        for (size_t p = 0; p < size_t{width} * height; ++p) {
+            if (p % 5 == 0) part = rng() % 4;
+            got.db->buffer[p] = part == 0 || (part == 1 && rng() % 8 != 0) ? 0.5f : INFINITY;
+        }
+        std::copy_n(got.fb->buffer, size_t{width} * height, again.fb->buffer);
+        std::copy_n(got.db->buffer, size_t{width} * height, again.db->buffer);
+        scene.draw(&one, got);
+        scene.draw(&other, again);
+        for (size_t p = 0; p < size_t{width} * height; ++p) {
+            if (got.db->buffer[p] == INFINITY) wrong += color_difference(got.fb->buffer[p], exact.fb->buffer[p]) > 3;
+            else changed += got.fb->buffer[p] != KEPT;
+            different += got.fb->buffer[p] != again.fb->buffer[p];
+        }
+    }
+    CHECK(changed == 0 && wrong == 0 && different == 0, "open pixels: %d behind a mesh changed, %d others are wrong, %d not the same with 3 threads", changed, wrong, different);
+}
+
 } // namespace
 
 void run_background_tests() {
@@ -749,4 +1132,9 @@ void run_background_tests() {
     test_ground_eye(2.0);
     test_discs();
     test_settings();
+    test_blocks_of_panoramas();
+    test_blocks_of_ground();
+    test_blocks_with_dots();
+    test_blocks_with_discs();
+    test_open_pixels();
 }

@@ -81,6 +81,7 @@ set(OPENRAST_CORE_SOURCES
     src/render/visible_first.cpp
     src/render/tile_shares.cpp
     src/render/pbr.cpp
+    src/render/background.cpp
     src/render/glow.cpp
     src/render/shadow_filter.cpp
     src/render/shadow_map.cpp
@@ -224,6 +225,7 @@ if(OPENRAST_INSTALL)
             PATTERN "visible_first.hpp" EXCLUDE
             PATTERN "layers.hpp" EXCLUDE
             PATTERN "blended.hpp" EXCLUDE
+            PATTERN "background.hpp" EXCLUDE
             PATTERN "c_numbers.hpp" EXCLUDE
     )
     install(FILES ${PROJECT_BINARY_DIR}/generated/openrast_version.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/openrast)

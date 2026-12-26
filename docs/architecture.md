@@ -84,6 +84,7 @@ flowchart TD
 | `src/render/environment.*`, `environment_sample.hpp` | The light from all around for pbr shading: made from a panorama or a function, blurred for every roughness, and looked up for 8 directions at a time |
 | `src/render/panorama.*`, `panorama_sample.hpp` | Panoramas, the pictures of everything around that environments are made from and backgrounds show: computing one, taking the sun out, and looking up 8 directions at a time |
 | `src/render/sky.*` | The computed sky, its ground and its sun |
+| `src/render/background.*` | What is behind the meshes, in blocks of pixels: the panorama, the ground with the shadows on it, the discs of lights |
 | `src/render/pbr.*` | The physically based shader and its table of how much microfacets reflect |
 | `src/render/tone.hpp` | Tone mapping: light of any brightness into colors of the screen, and back |
 | `src/render/renderer_pbr.cpp` | Compiles the pbr draws, in parallel with `renderer.cpp` |
@@ -91,7 +92,7 @@ flowchart TD
 | `src/render/blended.*`, `layers.hpp` | Glass, smoke and everything else that is see-through: collects the layers of every pixel of a tile, sorts and mixes them |
 | `src/render/renderer_blended*.cpp` | Compile the draws of what is see-through, in parallel with `renderer.cpp` |
 | `src/render/glow.*` | How bright a pixel really is, kept in its alpha, and the glow around what is too bright for the screen |
-| `src/render/srgb.hpp`, `lanes.hpp` | Small AVX2 helpers: screen colors to linear light and back, masks for the last lanes |
+| `src/render/srgb.hpp`, `lanes.hpp`, `rays.hpp` | Small AVX2 helpers: screen colors to linear light and back, masks for the last lanes, where pixels look |
 | `src/render/shadow_map.*` | Shadow maps: aiming one at the scene from a light |
 | `src/render/shadow_filter.*` | Looking a shadow map up for 8 pixels at a time, with edges that get softer the farther away what casts them is |
 | `src/render/soft_shadows.*`, `soft_directions.cpp`, `soft_ground.cpp`, `soft_bounces.cpp`, `soft_shadows_detail.hpp` | Soft shadows in the light from all around: on the meshes, where to look at them from, on the ground; and the light that surfaces give each other |
@@ -874,10 +875,29 @@ row, the window leaves them out as long as the model moves: an animation that st
 is still infinity, so what is behind a mesh costs nothing. The same tiles and threads draw it. With MSAA a pixel gets one
 color for all samples no mesh covers, and is resolved again, so the outlines of the meshes stay smooth.
 
-`pbr_background()` (`src/render/pbr.cpp`) does 8 pixels at a time. The direction a pixel looks in grows evenly along a row.
-`panorama_sample()` turns it into two angles, with a polynomial instead of `atan2()`, and blends the 4 pixels of the
-panorama around that place. Then come the exposure and the tone mapping of pbr shading, without the small step that
-subtracts the 4 % every surface mirrors: the sky isn't a surface.
+The direction a pixel looks in grows evenly along a row. `panorama_place()` turns it into two angles, with a polynomial
+instead of `atan2()`, and `panorama_at()` blends the 4 pixels of the panorama around that place, 8 pixels of the picture at a
+time. Then come the exposure and the tone mapping of pbr shading, without the small step that subtracts the 4 % every surface
+mirrors: the sky isn't a surface.
+
+But a sky, or a photo out of focus, hardly changes from one pixel to the next. So `background_block()` (`src/render/background.cpp`)
+does blocks of 16 × 16 pixels, and computes only 4 × 4 points of each at first, the outer ones at its edges. Straight lines
+between their colors do for the rest, as long as nothing gets lost:
+
+- **The lines fit.** Where the color of a point is more than half a step of the screen's 256 off the line through its
+  neighbours, they don't.
+- **The points see everything.** They can't lie much farther apart than the pixels of the panorama, and none of the pixels
+  around them may be more than a quarter brighter than what they see. Otherwise a lamp could hide between two of them. The
+  values of the soft shadows on the ground may not lie closer together than the points either.
+- **All pixels get the same from the shadow map.** Shadows can be thinner than a pixel, so every pixel looks for itself there.
+- **No edge is close:** neither the horizon nor the disc of a light.
+
+If the colors can't be on lines, the pixels look the panorama up themselves. But their places in it still are, when these
+bend by less than 1/32 of its pixels, and that saves the angles. Straight up and down, where all of its columns meet, they
+bend more. Then the block gets split into four of 8 × 8, and what doesn't work that way either is done pixel by pixel, like
+blocks where a mesh covers nearly everything. Frames with a sky, a studio or a photo behind the model take a quarter less
+time than with all pixels computed, and no pixel of the test pictures is more than 1 of 255 off, except for a few at the
+edges of lamps a thousand times as bright as what is next to them.
 
 - **The sun** and other lights that have a size (`directional_light_t::disc`) are drawn as discs on top, faded out over one
   pixel at their edge. A disc of 0.5° that gives as much light as the sun does is some 40,000 times as bright as white, and

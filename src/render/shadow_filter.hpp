@@ -180,6 +180,16 @@ struct shadow8_t {
     }
 
     /**
+     * @return whether on_map() can be true for places in a box
+     * @param low, high its corners, u and v
+     * @param deepest the biggest z in it
+     */
+    bool touches_map(const vec2f_t low, const vec2f_t high, const float deepest) const {
+        const float reach = _mm256_cvtss_f32(reach_of(biggest_circle(_mm256_set1_ps(deepest)))), end = static_cast<float>(size) + reach;
+        return !(high.x + reach <= 0.0f || high.y + reach <= 0.0f || low.x >= end || low.y >= end);
+    }
+
+    /**
      * @brief lifts a place off the surface it is on: one that is in the map too would shadow itself otherwise
      * @param place its u, v and z, see lit()
      * @param normal on the side that is seen

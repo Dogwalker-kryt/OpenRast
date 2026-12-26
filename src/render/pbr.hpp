@@ -13,6 +13,7 @@
 #include "../rasterizer/vector/vec.h"
 #include "environment_sample.hpp"
 #include "lighting.hpp"
+#include "rays.hpp"
 #include "shading.hpp"
 #include "soft_shadows_sample.hpp"
 #include "srgb.hpp"
@@ -30,16 +31,6 @@ constexpr float PBR_MIN_ROUGHNESS = 0.045f;
 
 // how much of the light straight ahead everything that isn't a metal mirrors: plastic, glass, wood, skin, ...
 constexpr float PBR_DIELECTRIC_REFLECTANCE = 0.04f;
-
-/**
- * @brief 1 / sqrt(v), good to about 1e-7 of it. 0 gives a big number instead of infinity
- */
-__always_inline __m256 pbr_inverse_sqrt(const __m256 v) {
-    const __m256 x = _mm256_max_ps(v, _mm256_set1_ps(1e-30f));
-    const __m256 estimate = _mm256_rsqrt_ps(x);
-    // one newton step
-    return _mm256_mul_ps(estimate, _mm256_fnmadd_ps(_mm256_mul_ps(_mm256_mul_ps(x, _mm256_set1_ps(0.5f)), estimate), estimate, _mm256_set1_ps(1.5f)));
-}
 
 /**
  * @brief how much of evenly bright surroundings microfacets reflect, for SIZE x SIZE view angles and roughnesses: with
@@ -156,14 +147,6 @@ struct pbr_material_t {
 };
 
 /**
- * @brief the middle of the 8 pixels from x on in a row
- */
-__always_inline __m256 pixel_middles_x(const int32_t x) {
-    return _mm256_add_ps(_mm256_set1_ps(static_cast<float>(x)), _mm256_setr_ps(0.5f, 1.5f, 2.5f, 3.5f, 4.5f, 5.5f, 6.5f, 7.5f));
-}
-__always_inline __m256 pixel_middles_y(const int32_t y) { return _mm256_set1_ps(static_cast<float>(y) + 0.5f); }
-
-/**
  * @brief 8 pixels with the same material, the pointers are to their varyings, null for what the draw doesn't have
  */
 struct pbr_pixels_t {
@@ -192,44 +175,6 @@ __m256i pbr_shade(const pbr_frame_t &frame, const pbr_material_t &material, cons
  *        tone mapping
  */
 __m256i pbr_shade_some_unlit(const pbr_frame_t &frame, const pbr_material_t &material, const pbr_pixels_t &pixels);
-
-/**
- * @brief what is the same for every pixel of renderer_t::render_background()
- */
-struct background_frame_t {
-    vec3f_t view[3]; // from the camera to a pixel, otherwise like in pbr_frame_t
-    const hdr_image_t *panorama; // not empty
-    float brightness;
-    float exposure;
-    __m256i glow; // see pbr_frame_t
-
-    int disc_count;
-    struct {
-        vec3f_t direction; // unit, towards its middle
-        vec3f_t color;     // linear, added to the panorama
-        float edge, slope; // how much of it is there: slope * (its direction . the direction of a pixel - edge), from 0 to 1
-    } discs[MAX_LIGHTS];
-
-    // below the horizon a pixel shows the ground at camera + view * (above / -view.y)
-    bool ground;
-    float above; // how high the camera is
-    float eye;   // see ground_t
-    vec3f_t camera;
-    vec3f_t shadow_share;    // how much of the light is missing in a shadow
-    vec3f_t shadow_camera;   // where the camera is in the shadow map: texel x and y, and depth
-    vec3f_t shadow_view[3];  // and how that changes along view
-    shadow8_t shadow;        // its depth is null when there are no shadows
-    vec3f_t around_share;    // how much of the light comes from all around, what soft shadows can take away
-    vec3f_t per_light;       // how much brighter the light from surfaces makes the ground, for every unit of it
-    soft_lookup_t soft;      // its ground is null when there are none
-};
-
-/**
- * @brief the panorama behind 8 pixels, with the exposure and the tone mapping of pbr_shade()
- * @param x, y the leftmost of the 8 pixels
- * @return packed ARGB
- */
-__m256i pbr_background(const background_frame_t &frame, int32_t x, int32_t y);
 
 /**
  * @brief what a draw with SHADE_PBR has for a pixel, one after the other: its varyings, and what else pbr_shade() needs of it
