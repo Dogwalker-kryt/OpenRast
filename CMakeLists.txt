@@ -23,10 +23,10 @@ endif()
 if(OPENRAST_GTK)
     find_package(PkgConfig)
     if(PKG_CONFIG_FOUND)
-        pkg_check_modules(GTK4 IMPORTED_TARGET gtk4)
+        pkg_check_modules(GTK4 IMPORTED_TARGET gtk4>=4.6)
     endif()
     if(NOT GTK4_FOUND)
-        message(WARNING "GTK4 not found, building without the window (-gtk). Install libgtk-4-dev for it, "
+        message(WARNING "GTK 4.6 or newer not found, building without the window (-gtk). Install libgtk-4-dev for it, "
                         "or pass -DOPENRAST_GTK=OFF to silence this.")
         set(OPENRAST_GTK OFF)
     endif()

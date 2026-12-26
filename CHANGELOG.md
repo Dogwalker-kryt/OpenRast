@@ -107,6 +107,9 @@ Each version's section is also the text of its GitHub release.
 - Textures that end at their edges or get mirrored there instead of repeating, and pixel art whose texels stay squares up
   close, with smooth edges between them: the samplers of glTF files (`wrapS`, `wrapT`, and `magFilter` `NEAREST`) and
   `-clamp on` in MTL files. In the library every texture of a `material_t` has its `texture_sampler_t`
+- The window opens other models and panoramas: drop their files onto it or press `Ctrl+O`. `F5` reads the model again after
+  you have changed it, and the camera and the animation stay where they are. The window's title says which model it is, and
+  why a file can't be opened
 
 ### Changed
 
@@ -168,6 +171,7 @@ Each version's section is also the text of its GitHub release.
 
 ### Fixed
 
+- A second `openrast` next to one that was running ended at once, and the first one got a second window with its own model in it
 - `-ppm` said it wrote the file when it couldn't (a full disk, for example); it now reports the error, and writes a
   row at a time instead of a byte at a time
 - Small folds in models that bring their own normals showed as dark dots: a triangle there can face away from the

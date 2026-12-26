@@ -141,7 +141,7 @@ All of these are OpenRast's own pixels, at up to twice the size they are shown a
 
 ### Program and library
 
-- Interactive GTK4 viewer: orbit, pan, zoom, switch shading, lights, sky, culling, texture filtering and MSAA live
+- Interactive GTK4 viewer: orbit, pan, zoom, switch shading, lights, sky, culling, texture filtering and MSAA live, drop another model or a panorama onto it
 - Headless rendering into a file, and a benchmark mode
 - **Usable as a library** (`openrast::core`): one header, `add_subdirectory()`/`FetchContent`, `find_package(openrast)` or pkg-config; see [Use as a library](#use-as-a-library)
 
@@ -156,7 +156,7 @@ All of these are OpenRast's own pixels, at up to twice the size they are shown a
 - Of glTF files, points and lines are left out, and so are the extensions for clear coat, glass, cloth and other special materials. Draco or meshopt compressed meshes fail with a message saying so. Textures of one material that use different texture coordinates all get those of the first one.
 - JPEG images with arithmetic coding, 12-bit samples or the lossless mode are not supported.
 - One model at a time, in the viewer with an optional floor or ground.
-- The build needs Linux and a CPU with AVX2 and FMA, the window needs GTK4.
+- The build needs Linux and a CPU with AVX2 and FMA, the window needs GTK 4.6.
 
 ## Build requirements
 
@@ -165,7 +165,7 @@ All of these are OpenRast's own pixels, at up to twice the size they are shown a
 - Ninja
 - A C++17-capable compiler: GCC or Clang
 - A CPU with AVX2 and FMA3 support
-- Optional, for the interactive window: GTK4 development headers and `pkg-config`. Without them the build
+- Optional, for the interactive window: the development headers of GTK 4.6 or newer, and `pkg-config`. Without them the build
   leaves out `-gtk` and says so; rendering to an image, the benchmark and the tests work the same.
 - Optional, for `make compare`: the EGL and OpenGL headers and Mesa (`libegl-dev libgl-dev libopengl-dev libegl-mesa0 libgl1-mesa-dri`).
 - Optional, for `make docs`: Doxygen and Graphviz (`doxygen graphviz`).
@@ -282,7 +282,7 @@ build/openrast model.glb -env sky -shadows -floor -msaa 4
 
 <p align="center"><img src="docs/media/viewer.webp" width="804" alt="The window with a knot of 102,400 triangles that turns. The sun goes down and comes up again, then the knot is dragged around and zoomed in on, and the sun wanders around it with its shadow"></p>
 
-The model spins until you drag it. The window title shows the shading mode, the texture filter (for textured models), culling, MSAA, the lights and shadows, the frames per second while the picture moves, the rasterizer's own time per frame and the triangle count. Close the window, press `q` or press Ctrl+C in the terminal to quit; a summary is printed on exit.
+The model spins until you drag it. Drop another one onto the window to see that, or an `.hdr` panorama to have its light and to see it behind the model. The window title shows the model's name, the shading mode, the texture filter (for textured models), culling, MSAA, the lights and shadows, the frames per second while the picture moves, the rasterizer's own time per frame and the triangle count. Close the window, press `q` or press Ctrl+C in the terminal to quit; a summary is printed on exit.
 
 | Input | Action |
 | --- | --- |
@@ -299,7 +299,7 @@ The model spins until you drag it. The window title shows the shading mode, the 
 | `l` | Next lights (camera, sun, studio; in pbr shading also none) |
 | `s` | Toggle shadows |
 | `f` | Toggle the floor |
-| `e` | In pbr shading: next environment (studio, sky, the file of `-env`) |
+| `e` | In pbr shading: next environment (studio, sky, the `.hdr` file that was opened last) |
 | `b` | In pbr shading: the environment behind the model (off, sharp, blurred) |
 | `←` `→` | In pbr shading: turn the environment |
 | `↑` `↓` | In pbr shading: the sun of the sky up or down |
@@ -311,6 +311,8 @@ The model spins until you drag it. The window title shows the shading mode, the 
 | `,` `.` | One step of the animation back or forward |
 | `x` | Next animation, when the file has more than one |
 | `r` | Reset the camera |
+| `Ctrl+O`, or drop files onto the window | Open another model (`.obj`, `.gltf` or `.glb`) or an `.hdr` panorama |
+| `F5` | Read the model's file again after a change. The camera and the animation stay where they are |
 | `p` | Save a screenshot, `openrast-<date>-<time>.png` in the working directory |
 | `q`, `Esc` | Quit |
 

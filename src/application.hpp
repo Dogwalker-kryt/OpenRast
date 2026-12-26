@@ -29,7 +29,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <initializer_list>
 #include <memory>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -159,7 +162,13 @@ struct application_t {
     uint32_t bench_frames = 0;
     float zoom = 1.0f; // -zoom, multiplies the camera distance load_model() fits
 
+    // files that came after the command line, model_path and environment_path point to them then
+    std::string opened_model, opened_environment;
+
     // interactive window
+    std::vector<std::string> to_open; // files that were dropped or chosen. they are opened a moment later
+    std::string notice;               // the title says this for a while, instead of how fast the frames come
+    int64_t notice_until_us = 0;
     bool playing = false;        // the animation goes on, in the benchmark too
     bool spinning = true;        // camera turns by itself until the model gets dragged
     bool needs_render = true;    // something changed since the last frame
@@ -617,6 +626,150 @@ inline bool load_model(application_t *state) {
 }
 
 /**
+ * @brief after a big change none are better than the old ones until the next are done
+ */
+inline void forget_soft_shadows(application_t *state) {
+    state->soft_shadows = {};
+    state->next_soft_shadows = {};
+    state->soft_scene = {};
+    state->next_soft_scene = {};
+}
+
+/**
+ * @brief shows another model instead of the one that is there. the light, the shading and so on stay as they are
+ * @param again it is the same model once more, after someone has worked on it: the camera and the animation stay where they are
+ * @return false when it can't be read. the old one stays then
+ */
+inline bool open_model(application_t *state, const std::string &path, const bool again = false) {
+    const bool still = state->animation_name && std::strcmp(state->animation_name, "off") == 0;
+    if (!state->renderer) state->renderer = std::make_unique<renderer_t>(state->threads);
+    if (!state->depth_buffer) state->depth_buffer = openrast::create_DB(static_cast<uint32_t>(state->width), static_cast<uint32_t>(state->height));
+
+    // load_model() leaves its marks even when it fails, so it gets a state of its own, and only borrows the threads
+    struct borrowed_t {
+        application_t *from;
+        std::unique_ptr<application_t> next = std::make_unique<application_t>();
+        explicit borrowed_t(application_t *owner) : from(owner) { next->renderer = std::move(from->renderer); }
+        ~borrowed_t() { from->renderer = std::move(next->renderer); }
+        borrowed_t(const borrowed_t &) = delete;
+        borrowed_t &operator=(const borrowed_t &) = delete;
+    } borrowed(state);
+    application_t &next = *borrowed.next;
+    next.model_path = path.c_str();
+    next.animation_name = still ? "off" : nullptr; // any other name was one of the old model
+    next.width = state->width;
+    next.height = state->height;
+    next.metallic = state->metallic;
+    next.roughness = state->roughness;
+    next.camera.yaw = state->home_camera.yaw;
+    next.camera.pitch = state->home_camera.pitch;
+    if (!load_model(&next)) return false;
+    const bool goes_on = again && next.plays.size() == state->plays.size();
+    if (goes_on && state->play != 0) {
+        next.play = state->play;
+        fit_model(&next);
+    }
+
+    if (state->opened_model != path) state->opened_model = path; // path can be this one
+    state->model_path = state->opened_model.c_str();
+    state->animation_name = next.animation_name;
+    state->has_model = true;
+    state->mesh = std::move(next.mesh);
+    state->animation = std::move(next.animation);
+    state->plays = std::move(next.plays);
+    state->play = next.play;
+    state->posed_time = NAN;
+    if (!goes_on) {
+        state->animation_time = 0.0;
+        state->playing = true;
+    }
+    state->model_matrix = next.model_matrix;
+    state->ground_height = next.ground_height;
+    state->floor_mesh = std::move(next.floor_mesh);
+    if (!again) state->camera = state->home_camera = next.camera;
+    // the shadows are those of the old one
+    ++state->pose_number;
+    state->soft_slow_frames = 0;
+    forget_soft_shadows(state);
+    return true;
+}
+
+/**
+ * @brief lights the model with a panorama, a .hdr file, and shows it. only pbr shading does that, so it is on afterwards
+ * @return false when it can't be read. everything stays as it is then
+ */
+inline bool open_environment(application_t *state, const std::string &path) {
+    const auto next = std::make_unique<application_t>();
+    next->environment_kind = ENVIRONMENT_FILE;
+    next->environment_path = path.c_str();
+    if (!load_environment(next.get())) return false;
+
+    if (state->opened_environment != path) state->opened_environment = path;
+    state->environment_path = state->opened_environment.c_str();
+    state->environment_kind = ENVIRONMENT_FILE;
+    state->environment = std::move(next->environment);
+    state->panorama = std::move(next->panorama);
+    state->blurred_panorama = {};
+    state->has_sun = next->has_sun;
+    state->sun = next->sun;
+    state->sun_size = next->sun_size;
+    ++state->environment_number;
+    state->settings.shade = SHADE_PBR;
+    if (state->background == BACKGROUND_OFF) state->background = BACKGROUND_SHARP;
+    return true;
+}
+
+/**
+ * @return the last part of a path
+ */
+inline std::string file_name(const std::string &path) {
+    const size_t slash = path.find_last_of('/');
+    return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+
+/**
+ * @return whether the name of a file ends like that, in upper or lower case
+ */
+inline bool has_ending(const std::string &path, const std::string &ending) {
+    const auto lower = [](const char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; };
+    return path.size() >= ending.size() && std::equal(ending.rbegin(), ending.rend(), path.rbegin(), [&](const char a, const char b) { return lower(a) == lower(b); });
+}
+
+/**
+ * @brief opens what someone drops onto the window: the first model, and the first panorama. whatever else comes along, like the
+ *        textures of a model, is found by its name when it is needed
+ * @return what went wrong, for the title of the window. empty when nothing did
+ */
+inline std::string open_files(application_t *state, const std::vector<std::string> &paths) {
+    const auto first_of = [&](const std::initializer_list<const char *> endings) {
+        return std::find_if(paths.begin(), paths.end(), [&](const std::string &path) {
+            return std::any_of(endings.begin(), endings.end(), [&](const char *ending) { return has_ending(path, ending); });
+        });
+    };
+    const auto model = first_of({".obj", ".gltf", ".glb"}), panorama = first_of({".hdr"});
+    if (model == paths.end() && panorama == paths.end()) {
+        const std::string what = paths.size() == 1 ? file_name(paths[0]) + " is" : "these are";
+        log_error("%s no model " ANSI_GRAY "(.obj, .gltf or .glb)" ANSI_RESET " and no panorama " ANSI_GRAY "(.hdr)" ANSI_RESET, what.c_str());
+        return what + " no model and no panorama";
+    }
+    std::string failed;
+    const auto open = [&](const std::string &path, const auto &how) {
+        bool opened = false;
+        try {
+            opened = how(path);
+        } catch (const std::bad_alloc &) {
+            log_error("%s: out of memory", path.c_str());
+        } catch (const std::exception &e) {
+            log_error("%s: %s", path.c_str(), e.what());
+        }
+        if (!opened) failed += (failed.empty() ? "can't open " : " and ") + file_name(path);
+    };
+    if (model != paths.end()) open(*model, [&](const std::string &path) { return open_model(state, path); });
+    if (panorama != paths.end()) open(*panorama, [&](const std::string &path) { return open_environment(state, path); });
+    return failed;
+}
+
+/**
  * @brief the built in demo, 4 flat triangles without depth
  */
 inline void draw_triangles(openrast::FB2 *fb) {
@@ -658,16 +811,6 @@ inline void update_shadow_map(application_t *state, render_settings_t *settings)
         state->shadow_pose = state->pose_number;
     }
     settings->shadows = &map;
-}
-
-/**
- * @brief after a big change none are better than the old ones until the next are done
- */
-inline void forget_soft_shadows(application_t *state) {
-    state->soft_shadows = {};
-    state->next_soft_shadows = {};
-    state->soft_scene = {};
-    state->next_soft_scene = {};
 }
 
 /**

@@ -1,12 +1,17 @@
 /**
  * Tests for what the program keeps track of between its frames: which soft shadows a model has while it moves, when it stops, when
- * the light changes, and when they take too long.
+ * the light changes, and when they take too long. And for the files that get opened while it runs.
  */
 
 #include "../src/application.hpp"
 #include "test_common.hpp"
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <fcntl.h>
+#include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -97,11 +102,14 @@ struct program_t {
     bool goes_on() const { return soft_shadows_visible(&state) && state.next_soft_scene.directions != 0; }
 
     /**
-     * @brief the soft shadows this pose should have
+     * @brief the soft shadows this pose should have in the light of the last frame
      */
     soft_shadows_t expected(const bool quick) const {
         render_settings_t settings = state.settings;
+        settings.environment = state.environment.empty() ? nullptr : &state.environment;
+        if (current_lights(&state) != LIGHTING_NONE) settings.environment_brightness = ENVIRONMENT_BESIDE_LIGHTS;
         settings.lighting = frame_lights(&state, settings.environment_brightness);
+        settings.shadows = state.soft_scene.shadows ? &state.shadow_map : nullptr;
         const placed_mesh_t mesh = {&state.mesh, state.model_matrix};
         soft_shadows_t soft;
         soft_shadows_aim(&soft, &mesh, 1, state.ground_height, settings, quick ? 32 : 128, 4, quick ? SOFT_SHADOWS_QUICK : SOFT_SHADOWS_FINE);
@@ -285,6 +293,298 @@ void test_too_slow() {
     CHECK(benchmark.state.soft_shadows.ready && benchmark.state.soft_slow_frames == 0, "too slow: the benchmark counts slow frames");
 }
 
+/**
+ * @brief a directory with files to open. it is gone afterwards
+ */
+struct files_t {
+    char directory[32] = "/tmp/openrast_open_XXXXXX";
+    std::vector<std::string> written;
+
+    files_t() { CHECK(mkdtemp(directory) != nullptr, "opening: no temporary directory"); }
+    ~files_t() {
+        for (const std::string &path : written) std::remove(path.c_str());
+        rmdir(directory);
+    }
+    files_t(const files_t &) = delete;
+    files_t &operator=(const files_t &) = delete;
+
+    std::string write(const std::string &name, const std::string &text) {
+        const std::string path = std::string(directory) + "/" + name;
+        FILE *file = std::fopen(path.c_str(), "wb");
+        const bool ok = file && std::fwrite(text.data(), 1, text.size(), file) == text.size();
+        if (file) std::fclose(file);
+        CHECK(ok, "opening: can't write %s", path.c_str());
+        written.push_back(path);
+        return path;
+    }
+};
+
+/**
+ * @brief a pyramid, a bit larger or smaller
+ */
+std::string pyramid(const std::string &size) {
+    return "v " + size + " 0 0\nv 0 0 -" + size + "\nv -" + size + " 0 0\nv 0 0 " + size + "\nv 0 1 0\nf 1 2 3 4\nf 1 5 2\nf 2 5 3\nf 3 5 4\nf 4 5 1\n";
+}
+
+/**
+ * @brief a triangle that slides to and fro in a second, and turns in two of them. three floats per line and corner
+ */
+std::string sliding_triangle() {
+    // 0 0 0, 1 0 0, 0 1 0; times 0, 1; places 0 0 0, 0 0 2; times 0, 2; turns 0 0 0 1, 0 1 0 0
+    const char *data = "AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAgD8AAAAAAACAPwAAAAAAAAAA";
+    return std::string("{\"asset\":{\"version\":\"2.0\"},\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],") +
+           "\"buffers\":[{\"byteLength\":108,\"uri\":\"data:application/octet-stream;base64," + data + "\"}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":108}]," +
+           "\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0]}," +
+           "{\"bufferView\":0,\"byteOffset\":36,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\",\"min\":[0],\"max\":[1]}," +
+           "{\"bufferView\":0,\"byteOffset\":44,\"componentType\":5126,\"count\":2,\"type\":\"VEC3\"}," +
+           "{\"bufferView\":0,\"byteOffset\":68,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\",\"min\":[0],\"max\":[2]}," +
+           "{\"bufferView\":0,\"byteOffset\":76,\"componentType\":5126,\"count\":2,\"type\":\"VEC4\"}]," +
+           "\"animations\":[{\"name\":\"slide\",\"samplers\":[{\"input\":1,\"output\":2}],\"channels\":[{\"sampler\":0,\"target\":{\"node\":0,\"path\":\"translation\"}}]}," +
+           "{\"name\":\"turn\",\"samplers\":[{\"input\":3,\"output\":4}],\"channels\":[{\"sampler\":0,\"target\":{\"node\":0,\"path\":\"rotation\"}}]}]}";
+}
+
+/**
+ * @brief a panorama in one color, and with one pixel above the horizon in another one when there is a sun
+ */
+std::string even_panorama(const std::string &rgbe, const std::string &sun = "") {
+    const size_t width = sun.empty() ? 8 : 256, height = width / 2, sun_at = height / 4 * width + width / 3;
+    std::string text = "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y " + std::to_string(height) + " +X " + std::to_string(width) + "\n";
+    for (size_t i = 0; i < width * height; ++i) text += !sun.empty() && i == sun_at ? sun : rgbe;
+    return text;
+}
+
+/**
+ * @brief what the program shows after it has finished everything it wants to
+ */
+std::vector<uint32_t> picture_of(program_t *program) {
+    program->frame(0.0);
+    for (int i = 0; program->goes_on() && i < 10000; ++i) program->frame(0.0);
+    const uint32_t *pixels = program->state.frame_buffer_->buffer;
+    return {pixels, pixels + program->state.width * program->state.height};
+}
+
+/**
+ * @brief as long as it is there nothing gets printed: the program says a lot about the files it opens, and here many can't be read
+ */
+struct quiet_t {
+    int out;
+
+    quiet_t() {
+        std::fflush(stdout);
+        out = dup(STDOUT_FILENO);
+        const int nowhere = open("/dev/null", O_WRONLY);
+        dup2(nowhere, STDOUT_FILENO);
+        close(nowhere);
+    }
+    ~quiet_t() {
+        std::fflush(stdout);
+        dup2(out, STDOUT_FILENO);
+        close(out);
+    }
+    quiet_t(const quiet_t &) = delete;
+    quiet_t &operator=(const quiet_t &) = delete;
+};
+
+std::string opened(application_t *state, const std::vector<std::string> &paths) {
+    const quiet_t quiet;
+    return open_files(state, paths);
+}
+
+bool opened_again(application_t *state, const std::string &path) {
+    const quiet_t quiet;
+    return open_model(state, path, true);
+}
+
+/**
+ * @brief the program as if it had been started with this model
+ */
+struct started_t : program_t {
+    explicit started_t(const std::string &path) : program_t(true) {
+        const float pitch = state.camera.pitch;
+        state.camera = camera_t{};
+        state.camera.pitch = pitch;
+        state.animation = animation_t{};
+        state.plays.clear();
+        state.mesh = mesh_t{};
+        state.model_path = path.c_str();
+        bool loaded = false;
+        {
+            const quiet_t quiet;
+            loaded = load_model(&state);
+        }
+        CHECK(loaded, "opening: %s doesn't load", path.c_str());
+        state.playing = false;
+    }
+};
+
+/**
+ * @brief a model that gets opened looks like the program had been started with it, and one that can't be read changes nothing
+ */
+void test_open_model() {
+    files_t files;
+    const std::string small = files.write("small.obj", pyramid("0.7")), moving = files.write("moving.GLTF", sliding_triangle());
+    const std::string broken = files.write("broken.obj", "v 0 0\nf 1 2 3\n"), other = files.write("notes.txt", "a pyramid");
+    const std::string bad_gltf = files.write("bad.gltf", "{\"asset\":{\"version\":\"2.0\"}");
+
+    program_t program(true);
+    application_t &state = program.state;
+    state.home_camera.pitch = 0.4f;
+    state.camera.yaw = 2.0f;
+    state.camera.target = {0.3f, 0.2f, 0.1f};
+    state.shadows = true;
+    program.frame(0.3);
+    const std::vector<uint32_t> before = picture_of(&program);
+    const std::string missing = std::string(files.directory) + "/missing.obj";
+    for (const std::string &path : {broken, missing, bad_gltf, other}) {
+        const std::string failed = opened(&state, {path});
+        CHECK(!failed.empty() && failed.find(file_name(path)) != std::string::npos, "opening: %s gives \"%s\"", path.c_str(), failed.c_str());
+        CHECK(state.renderer && state.model_path == nullptr && !state.plays.empty() && state.mesh.triangle_count() == 24, "opening: %s leaves something else behind", path.c_str());
+        CHECK(picture_of(&program) == before, "opening: %s changes the picture", path.c_str());
+    }
+    CHECK(!opened(&state, {}).empty() && !opened(&state, {other, other}).empty(), "opening: nothing can be opened");
+
+    // one that moves after another one that does, and one that stands still after them
+    const std::string moving_too = files.write("moving too.gltf", sliding_triangle());
+    for (const std::string &path : {moving, moving_too, small, moving}) {
+        CHECK(opened(&state, {other, path, small, broken}).empty(), "opening: %s doesn't open", path.c_str());
+        CHECK(state.model_path == path && state.playing && state.animation_time == 0.0 && state.mesh.triangle_count() == (path == small ? 6u : 1u), "opening: another model than %s", path.c_str());
+        CHECK(state.plays.size() == (path == small ? 0u : 3u) && state.play == 0, "opening: %s has %zu animations", path.c_str(), state.plays.size());
+        CHECK(!state.soft_shadows.ready, "opening: %s has the soft shadows of the model before", path.c_str());
+        state.playing = false;
+        started_t started(path);
+        started.state.shadows = true;
+        CHECK(picture_of(&program) == picture_of(&started), "opening: %s looks different than at the start of the program", path.c_str());
+        CHECK(state.camera.yaw == state.home_camera.yaw && state.camera.target.x == 0.0f && state.camera.distance == started.state.camera.distance, "opening: the camera looks somewhere else");
+        state.camera.yaw += 1.0f;
+        program.frame(0.4);
+    }
+
+    // without animations at the start there are none later either, and the name of one belongs to one model only
+    state.animation_name = "off";
+    CHECK(opened(&state, {moving}).empty() && state.plays.empty(), "opening: a model moves although animations are off");
+    state.animation_name = "walk";
+    CHECK(opened(&state, {moving}).empty() && state.plays.size() == 3, "opening: the name of an animation of the model before is still there");
+    // metal stays metal
+    state.metallic = 1.0f;
+    CHECK(opened(&state, {small}).empty() && state.mesh.surfaces.size() == 1 && state.mesh.surfaces[0].metallic == 1.0f, "opening: -metallic is forgotten");
+}
+
+/**
+ * @brief the same model once more, after it has changed: the camera and the animation stay where they are
+ */
+void test_open_again() {
+    files_t files;
+    const std::string path = files.write("model.obj", pyramid("0.7"));
+    program_t program(true);
+    application_t &state = program.state;
+    CHECK(opened(&state, {path}).empty(), "opening again: no model to begin with");
+    state.camera.yaw = 1.0f;
+    state.camera.distance *= 0.5f;
+    state.home_camera.distance *= 0.9f; // -zoom
+    const camera_t camera = state.camera, home = state.home_camera;
+    const std::vector<uint32_t> before = picture_of(&program);
+    files.write("model.obj", pyramid("0.4"));
+    CHECK(opened_again(&state, state.model_path), "opening again: it doesn't open");
+    CHECK(state.model_path == path, "opening again: it has another path");
+    CHECK(state.camera.yaw == camera.yaw && state.camera.distance == camera.distance && state.home_camera.distance == home.distance, "opening again: the camera has moved");
+    CHECK(picture_of(&program) != before, "opening again: nothing has changed");
+    files.write("model.obj", "v 0 0\n");
+    const std::vector<uint32_t> after = picture_of(&program);
+    CHECK(!opened_again(&state, state.model_path) && picture_of(&program) == after, "opening again: a file that is broken now changes the picture");
+
+    const std::string moving = files.write("moving.gltf", sliding_triangle());
+    CHECK(opened(&state, {moving}).empty(), "opening again: no moving model");
+    state.play = 2;
+    fit_model(&state);
+    state.animation_time = 1.25;
+    state.playing = false;
+    const std::vector<uint32_t> turned = picture_of(&program);
+    CHECK(opened_again(&state, state.model_path), "opening again: the moving model doesn't open");
+    CHECK(state.play == 2 && state.animation_time == 1.25 && !state.playing, "opening again: the animation has started anew");
+    CHECK(picture_of(&program) == turned, "opening again: the same file looks different");
+    // it has other animations now
+    CHECK(opened_again(&state, path + "/../model.obj") == false, "opening again: a file as a folder");
+    files.write("moving.gltf", pyramid("0.5"));
+    CHECK(!opened_again(&state, state.model_path), "opening again: an obj file in a gltf file");
+    files.write("model.obj", pyramid("0.5"));
+    state.play = 1;
+    CHECK(opened_again(&state, path) && state.plays.empty() && state.play == 0 && state.animation_time == 0.0 && state.playing, "opening again: an animation the model doesn't have any more");
+    program.frame(0.1);
+}
+
+/**
+ * @brief a panorama lights the model and is behind it. one that can't be read leaves the light as it is
+ */
+void test_open_environment() {
+    files_t files;
+    const std::string red = files.write("red.hdr", even_panorama("\xF0\x20\x20\x81")), blue = files.write("blue.HDR", even_panorama("\x20\x20\xF0\x81"));
+    const std::string sunny = files.write("sunny.hdr", even_panorama("\x40\x50\x80\x80", "\xF0\xE0\xD0\x90"));
+    const std::string broken = files.write("broken.hdr", "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 4 +X 8\n");
+    const std::string model = files.write("model.obj", pyramid("0.7"));
+    program_t program(true);
+    application_t &state = program.state;
+    state.settings.shade = SHADE_SMOOTH;
+    const std::vector<uint32_t> smooth = picture_of(&program);
+    CHECK(!opened(&state, {broken}).empty() && state.settings.shade == SHADE_SMOOTH && state.environment_kind == ENVIRONMENT_STUDIO && !state.environment_path && picture_of(&program) == smooth,
+          "a panorama: one that is broken changes something");
+
+    const auto redder = [&] { // the pixel in the corner has so much more red than blue
+        const uint32_t pixel = state.frame_buffer_->buffer[0];
+        return static_cast<int>(pixel >> 16 & 0xFF) - static_cast<int>(pixel & 0xFF);
+    };
+    CHECK(opened(&state, {red}).empty(), "a panorama: it doesn't open");
+    CHECK(state.settings.shade == SHADE_PBR && state.environment_kind == ENVIRONMENT_FILE && state.background == BACKGROUND_SHARP && state.environment_path == red, "a panorama: nobody can see it");
+    const std::vector<uint32_t> in_red = picture_of(&program);
+    CHECK(redder() > 80, "a panorama: the background has %d more red than blue", redder());
+    CHECK(!opened(&state, {broken}).empty() && state.environment_path == red && picture_of(&program) == in_red, "a panorama: one that is broken takes the place of another one");
+    // others in between have soft shadows of their own and leave nothing behind
+    for (const std::string &between : {sunny, blue}) {
+        CHECK(opened(&state, {between}).empty() && state.has_sun == (between == sunny) && picture_of(&program) != in_red, "a panorama: %s looks like the one before", between.c_str());
+        CHECK(program.has(program.expected(false)), "a panorama: the soft shadows in %s are those of the light before", between.c_str());
+        CHECK(opened(&state, {red}).empty() && !state.has_sun && picture_of(&program) == in_red, "a panorama: it looks different after %s", between.c_str());
+    }
+    bool loaded = false;
+    {
+        const quiet_t quiet;
+        loaded = load_environment(&state);
+    }
+    CHECK(loaded && picture_of(&program) == in_red, "a panorama: it looks different when its file is read once more");
+
+    // together with a model, and with a blurred background as before
+    state.background = BACKGROUND_BLURRED;
+    program.frame(0.0);
+    CHECK(opened(&state, {blue, model}).empty() && state.model_path == model && state.environment_path == blue && state.background == BACKGROUND_BLURRED, "a panorama: not together with a model");
+    (void)picture_of(&program);
+    CHECK(redder() < -80, "a panorama: the background has %d more red than blue after a blue one came", redder());
+    const std::string failed = opened(&state, {broken, files.write("broken.glb", "glTF")});
+    CHECK(failed == "can't open broken.glb and broken.hdr", "a panorama: \"%s\"", failed.c_str());
+}
+
+/**
+ * @brief the program without a model shows some triangles, until there is one
+ */
+void test_open_in_demo() {
+    files_t files;
+    const std::string path = files.write("model.obj", pyramid("0.7"));
+    application_t state;
+    state.width = 64; // so narrow that the sides decide how far away the camera is
+    state.height = 96;
+    state.frame_buffer_ = openrast::create_FB2(64, 96);
+    rasterize_frame(&state);
+    CHECK(!opened(&state, {std::string(files.directory) + "/missing.glb"}).empty() && !state.has_model, "the demo: there is a model that isn't there");
+    rasterize_frame(&state);
+    CHECK(opened(&state, {path}).empty() && state.has_model && state.depth_buffer && state.renderer, "the demo: no model");
+    rasterize_frame(&state);
+    size_t drawn = 0;
+    for (size_t i = 0; i < 96 * 64; ++i) drawn += (state.frame_buffer_->buffer[i] & 0xFFFFFF) != 0;
+    CHECK(drawn > 500 && drawn < 5000, "the demo: the model has %zu pixels", drawn);
+    CHECK(state.camera.distance == fit_camera_distance(&state.camera, 64.0f / 96.0f), "the demo: the camera is %g away from the model", state.camera.distance);
+    free_state(&state);
+
+    CHECK(file_name("a/b c/d.obj") == "d.obj" && file_name("d.obj") == "d.obj" && file_name("/") .empty(), "the name of a file");
+    CHECK(has_ending("a.Obj", ".obj") && !has_ending("obj", ".obj") && !has_ending("a.obj.txt", ".obj") && has_ending(".glb", ".glb"), "the ending of a file");
+}
+
 } // namespace
 
 void run_application_tests() {
@@ -293,4 +593,8 @@ void run_application_tests() {
     test_picture();
     test_other_light();
     test_too_slow();
+    test_open_model();
+    test_open_again();
+    test_open_environment();
+    test_open_in_demo();
 }

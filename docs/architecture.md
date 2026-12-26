@@ -65,7 +65,7 @@ flowchart TD
 | `src/openrast.hpp` | The header a program that uses the library includes; the library is everything below except `src/main.cpp`, `src/cpu_check.cpp`, `src/application.hpp` and `src/gtkui/` |
 | `src/main.cpp` | Command line parsing, creates the buffers and the renderer, starts the window or renders once |
 | `src/cpu_check.cpp` | Stops the program with a message on a CPU without AVX2 or FMA, before anything else of it runs. It is compiled for any x86-64 CPU |
-| `src/application.hpp` | Application state, `load_model()`, `rasterize_frame()`, `run_benchmark()` |
+| `src/application.hpp` | Application state, `load_model()`, `open_files()`, `rasterize_frame()`, `run_benchmark()` |
 | `src/obj_parser/` | Wavefront OBJ parser, written in C |
 | `src/gltf/` | glTF 2.0 loader: `.gltf` and `.glb`, their buffers, the node tree and materials, into what the OBJ path gives; skins, morph targets and animations (`gltf_animation.*`); and its JSON parser |
 | `src/render/material.*` | MTL parsing, finding texture files on disk, loading them |
@@ -129,9 +129,11 @@ flowchart TD
 
 ## Loading a model
 
-This happens once, in `load_model()`, before GTK starts. Numbers are always read with a `.` as the decimal point: GTK
-switches the process to the system locale, where `strtof` would read `1.5` as 1 with a German one, so the parsers switch
-their own thread to the C locale while they run (`uselocale()`).
+This happens in `load_model()`, at the start of the program and whenever a file is dropped onto the window. `open_model()` lets
+it work on a state of its own then and only takes over what comes out when nothing went wrong, so a file that can't be read
+leaves the model that is there alone. Numbers are always read with a `.` as the decimal point: GTK switches the process to the
+system locale, where `strtof` would read `1.5` as 1 with a German one, so the parsers switch their own thread to the C locale
+while they run (`uselocale()`).
 
 1. **`obj_load()`** reads positions, texture coordinates, normals, vertex colors (`v x y z r g b`), faces with any
    number of corners and negative indices, `mtllib` and `usemtl`. Invalid or non-finite numbers are rejected. It reads

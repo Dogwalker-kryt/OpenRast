@@ -12,6 +12,7 @@
 #include <cmath>
 #include <ctime>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -22,6 +23,7 @@ constexpr float EXPOSURE_STEP = 1.25992105f; // 2^(1/3), cameras have such steps
 constexpr float TURN_STEP = 0.0872665f;   // of the environment, in radians: 5 degrees
 constexpr float SUN_STEP = 2.5f;          // degrees
 constexpr int64_t TITLE_INTERVAL_US = 500000;
+constexpr int64_t NOTICE_US = 5000000;    // how long the title says that a file can't be opened
 
 application_t *app_state(gpointer data) {
     return static_cast<application_t *>(data);
@@ -36,8 +38,10 @@ gboolean quit_on_signal(gpointer data) {
 }
 
 void set_title(application_t *state, const char *status) {
-    char title[256];
-    if (state->has_model) {
+    char title[512];
+    if (!state->notice.empty()) {
+        snprintf(title, sizeof(title), "OpenRast  ·  %s", state->notice.c_str());
+    } else if (state->has_model) {
         char filter[64] = "";
         if (state->mesh.textured()) {
             snprintf(filter, sizeof(filter), "  ·  %s%s", texture_filter_name(state->settings.filter),
@@ -46,14 +50,17 @@ void set_title(application_t *state, const char *status) {
         char environment[32] = "";
         if (state->settings.shade == SHADE_PBR) snprintf(environment, sizeof(environment), " (%s)", environment_name(state));
         const bool no_lights = current_lights(state) == LIGHTING_NONE && !sun_shines(state);
-        snprintf(title, sizeof(title), "OpenRast  ·  %s%s%s  ·  culling %s  ·  msaa %s  ·  %s lights%s  ·  %s  ·  %zu tris",
-                 shade_mode_name(state->settings.shade), environment, filter, culling_name(state->settings.culling),
+        snprintf(title, sizeof(title), "OpenRast  ·  %.80s  ·  %s%s%s  ·  culling %s  ·  msaa %s  ·  %s lights%s  ·  %s  ·  %zu tris",
+                 file_name(state->model_path).c_str(), shade_mode_name(state->settings.shade), environment, filter, culling_name(state->settings.culling),
                  state->settings.msaa == 4 ? "4x" : "off", no_lights ? "no" : current_lights_name(state).c_str(), state->shadows ? ", shadows" : "",
                  status, state->mesh.triangle_count());
     } else {
-        snprintf(title, sizeof(title), "OpenRast  ·  demo  ·  %s", status);
+        snprintf(title, sizeof(title), "OpenRast  ·  demo, drop a model here  ·  %s", status);
     }
-    gtk_window_set_title(GTK_WINDOW(state->window_), title);
+    // the name of a file can be anything, and one that got cut can end in the middle of a letter
+    char *text = g_utf8_make_valid(title, -1);
+    gtk_window_set_title(GTK_WINDOW(state->window_), text);
+    g_free(text);
 }
 
 void draw(GtkDrawingArea *, cairo_t *cr, int, int, gpointer data) {
@@ -248,7 +255,112 @@ void next_animation(application_t *state) {
     log_gtk("animation " ANSI_BOLD "%s" ANSI_RESET ANSI_GRAY " (%.1f s)" ANSI_RESET, play_name(state).c_str(), play_length(state));
 }
 
-gboolean on_key(GtkEventControllerKey *, const guint keyval, guint, GdkModifierType, gpointer data) {
+/**
+ * @brief says something in the title until something else is to be said there, or for NOTICE_US
+ */
+void say(application_t *state, const std::string &text) {
+    state->notice = text;
+    state->notice_until_us = g_get_monotonic_time() + NOTICE_US;
+    set_title(state, "");
+}
+
+/**
+ * @brief opens the files that wait for it. that can take a second, so the title says what is going on before
+ */
+gboolean open_now(gpointer data) {
+    application_t *state = app_state(data);
+    const std::vector<std::string> paths = std::move(state->to_open);
+    state->to_open.clear();
+    if (paths.empty()) return G_SOURCE_REMOVE; // others came right after them and took them along
+
+    const std::string failed = open_files(state, paths);
+    state->needs_render = true;
+    state->last_frame_time_us = 0; // the time it took is none of the animation's
+    if (failed.empty()) state->notice.clear();
+    else say(state, failed);
+    return G_SOURCE_REMOVE;
+}
+
+void open_soon(application_t *state, const std::vector<std::string> &paths) {
+    if (paths.empty()) return;
+    state->to_open = paths;
+    say(state, "opening " + file_name(paths[0]) + (paths.size() > 1 ? " ..." : ""));
+    g_timeout_add(50, open_now, state);
+}
+
+/**
+ * @brief a file manager gives all files that were picked up together
+ */
+gboolean on_drop(GtkDropTarget *, const GValue *value, double, double, gpointer data) {
+    std::vector<std::string> paths;
+    GSList *files = gdk_file_list_get_files(static_cast<GdkFileList *>(g_value_get_boxed(value)));
+    for (const GSList *file = files; file; file = file->next) {
+        char *path = g_file_get_path(G_FILE(file->data));
+        if (path) paths.emplace_back(path); // else it isn't a file on this computer
+        g_free(path);
+    }
+    g_slist_free(files);
+    if (paths.empty()) say(app_state(data), "only files on this computer can be opened");
+    open_soon(app_state(data), paths);
+    return !paths.empty();
+}
+
+#if GTK_CHECK_VERSION(4, 10, 0)
+void on_chosen(GObject *dialog, GAsyncResult *result, gpointer data) {
+    GFile *file = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(dialog), result, nullptr); // null when none was chosen after all
+    if (!file) return;
+    char *path = g_file_get_path(file);
+    if (path) open_soon(app_state(data), {path});
+    g_free(path);
+    g_object_unref(file);
+}
+
+/**
+ * @brief ctrl+o: lets someone choose a file, first of all in the folder of the model
+ */
+void choose_file(application_t *state) {
+    GtkFileDialog *dialog = gtk_file_dialog_new();
+    gtk_file_dialog_set_title(dialog, "Open a model or a panorama");
+    GtkFileFilter *filter = gtk_file_filter_new();
+    gtk_file_filter_set_name(filter, "Models and panoramas (.obj, .gltf, .glb, .hdr)");
+    for (const char *ending : {"obj", "gltf", "glb", "hdr"}) gtk_file_filter_add_suffix(filter, ending);
+    GListStore *filters = g_list_store_new(GTK_TYPE_FILE_FILTER);
+    g_list_store_append(filters, filter);
+    gtk_file_dialog_set_filters(dialog, G_LIST_MODEL(filters));
+    if (state->model_path) {
+        GFile *file = g_file_new_for_path(state->model_path), *folder = g_file_get_parent(file);
+        if (folder) gtk_file_dialog_set_initial_folder(dialog, folder);
+        g_clear_object(&folder);
+        g_object_unref(file);
+    }
+    gtk_file_dialog_open(dialog, GTK_WINDOW(state->window_), nullptr, on_chosen, state);
+    g_object_unref(filters);
+    g_object_unref(filter);
+    g_object_unref(dialog);
+}
+#else
+void choose_file(application_t *state) {
+    say(state, "drop a file onto the window to open it"); // choosing one needs GTK 4.10
+}
+#endif
+
+/**
+ * @brief f5: the same model, with what has been changed in its file in the meantime
+ */
+void open_again(application_t *state) {
+    if (!state->model_path) return;
+    bool opened = false;
+    try {
+        opened = open_model(state, state->model_path, true);
+    } catch (const std::exception &e) {
+        log_error("%s: %s", state->model_path, e.what());
+    }
+    state->last_frame_time_us = 0;
+    if (opened) state->notice.clear();
+    else say(state, "can't open " + file_name(state->model_path));
+}
+
+gboolean on_key(GtkEventControllerKey *, const guint keyval, guint, const GdkModifierType modifiers, gpointer data) {
     application_t *state = app_state(data);
 
     switch (keyval) {
@@ -352,7 +464,15 @@ gboolean on_key(GtkEventControllerKey *, const guint keyval, guint, GdkModifierT
             log_gtk("shadows " ANSI_BOLD "%s" ANSI_RESET, state->shadows ? "on" : "off");
             break;
 
+        case GDK_KEY_F5:
+            open_again(state);
+            break;
+
         case GDK_KEY_o:
+            if (modifiers & GDK_CONTROL_MASK) {
+                choose_file(state);
+                return TRUE;
+            }
             state->soft = !state->soft;
             log_gtk("soft shadows " ANSI_BOLD "%s" ANSI_RESET "%s", state->soft ? "on" : "off", only_for_pbr(state));
             break;
@@ -455,6 +575,7 @@ gboolean realtime_tick(GtkWidget *widget, GdkFrameClock *clock, gpointer data) {
 
     const int64_t window_us = now_us - state->stats_window_start_us;
     if (window_us >= TITLE_INTERVAL_US) {
+        if (g_get_monotonic_time() >= state->notice_until_us) state->notice.clear();
         char status[96];
         if (state->stats_frames > 0) {
             // only frames right after another one say how fast they can come, the others waited for something to change
@@ -523,6 +644,10 @@ void activate(GtkApplication *, gpointer data) {
     GtkEventController *scroll = gtk_event_controller_scroll_new(GTK_EVENT_CONTROLLER_SCROLL_VERTICAL);
     g_signal_connect(scroll, "scroll", G_CALLBACK(on_scroll), state);
     gtk_widget_add_controller(state->area_, scroll);
+
+    GtkDropTarget *drop = gtk_drop_target_new(GDK_TYPE_FILE_LIST, GDK_ACTION_COPY);
+    g_signal_connect(drop, "drop", G_CALLBACK(on_drop), state);
+    gtk_widget_add_controller(state->area_, GTK_EVENT_CONTROLLER(drop));
 
     GtkEventController *keys = gtk_event_controller_key_new();
     g_signal_connect(keys, "key-pressed", G_CALLBACK(on_key), state);

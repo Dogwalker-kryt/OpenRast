@@ -223,6 +223,9 @@ library and builds the example against it, and checks that OpenRast draws the sa
   the same to the bit as the ones the library computes for it. When it stops, fine ones take their place after a few frames. When
   the light changes again before they are done, those for the last light win. And when they take too long the window goes without
   them until the model stops, but never the benchmark.
+- Files that are opened while it runs: the picture of a model is the same to the bit as if the program had been started with it,
+  whatever was there before, one that can't be read changes no pixel, and the same model once more keeps the camera and the moment
+  of its animation. A panorama is seen at once, and the next one takes its place.
 
 ## Fuzzing
 

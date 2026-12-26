@@ -87,7 +87,8 @@ void print_usage() {
         "  f          floor on / off                   n   normal maps on / off\n"
         "  k          stop / go on with the animation  x   next animation\n"
         "  , .        one step back / forward in it    p   screenshot (openrast-<date>-<time>.png)\n"
-        "  q, esc     quit\n"
+        "  ctrl+o     open a model or a panorama. dropping their files onto the window does that too\n"
+        "  f5         read the model again             q, esc  quit\n"
         "and for pbr:\n"
         "  e          next environment                 b   background off / sharp / blurred\n"
         "  left right turn the environment             up down  the sun of the sky\n"
@@ -491,7 +492,8 @@ int run(application_t *state, const int argc, char **argv) {
     if (state->use_gtk_) {
         log_gtk("opening window " ANSI_GRAY "(close it or press q / ctrl+c to quit, -help lists the controls)" ANSI_RESET);
 
-        state->gtk_app_ = gtk_application_new("com.example.cpurasterizer", G_APPLICATION_DEFAULT_FLAGS);
+        // every model gets a program and a window of its own. without this flag the second one would only wake up the first
+        state->gtk_app_ = gtk_application_new("io.github.dogwalker_kryt.OpenRast", G_APPLICATION_NON_UNIQUE);
         g_signal_connect(state->gtk_app_, "activate", G_CALLBACK(activate), state);
         (void)g_application_run(G_APPLICATION(state->gtk_app_), 0, NULL);
         print_realtime_stats(state);
