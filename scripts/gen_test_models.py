@@ -2,7 +2,7 @@
 """
 Generates test models for OpenRast.
 
-usage: gen_test_models.py <out.obj> [<out.obj> ...]
+usage: gen_test_models.py <out> [<out> ...]
 
 The model is picked by the file name:
     torus.obj       ~2.3k triangles, quads with v/vt/vn and vertex colors
@@ -21,8 +21,15 @@ The model is picked by the file name:
                         right (Pm and Pr), for -shade pbr. writes material_spheres.mtl next to it
     room.obj            a room with a red and a blue wall, open to the front and with a hole in the ceiling for the
                         sun, for the light that surfaces give each other. writes room.mtl next to it
+    neon_knot.obj       the knot as a thin tube that glows in all colors, and white spheres, for the light that it
+                        gives them and the ground at dusk. writes neon_knot.mtl and hues.png next to it
+    glass_balls.obj     a circle of 8 glass balls in all colors that cut through each other, with a lamp or a golden
+                        ball in each, for what can be seen through. writes glass_balls.mtl next to it
+    jellyfish.glb       four glowing jellyfish that swim: their bells are glass and bend with a morph target, their arms
+                        and tentacles hang on 720 bones. writes deep_sea.hdr next to it, the light down there (-env)
 """
 
+import json
 import math
 import os
 import struct
@@ -71,7 +78,8 @@ def cube(f):
         f.write("f " + " ".join(f"{k - 9}//{i - 6}" for k in face) + "  # quad\r\n")
 
 
-def knot(f, N, M, p=2, q=3, r=0.35):
+def knot_rings(N, M, p=2, q=3, r=0.35):
+    """a tube along a (p,q) torus knot: N rings of M points"""
     def curve(t):
         return ((2 + math.cos(q * t)) * math.cos(p * t),
                 (2 + math.cos(q * t)) * math.sin(p * t),
@@ -84,20 +92,26 @@ def knot(f, N, M, p=2, q=3, r=0.35):
     def cross(a, b):
         return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 
-    f.write(f"# ({p},{q}) torus knot\no knot\n")
     for i in range(N):
         t = 2 * math.pi * i / N
         P, Q = curve(t), curve(t + 1e-4)
         T = normalize([Q[k] - P[k] for k in range(3)])
         B = normalize(cross(T, P))
         Nn = cross(B, T)
+        angles = [2 * math.pi * j / M for j in range(M)]
+        yield [[P[k] + r * (math.cos(a) * Nn[k] + math.sin(a) * B[k]) for k in range(3)] for a in angles]
 
-        h = i / N
-        color = [0.5 + 0.5 * math.cos(2 * math.pi * (h - k / 3)) for k in range(3)]
 
-        for j in range(M):
-            a = 2 * math.pi * j / M
-            x, y, z = (P[k] + r * (math.cos(a) * Nn[k] + math.sin(a) * B[k]) for k in range(3))
+def rainbow(h):
+    """a color for every h from 0 to 1, and the same one again at 1"""
+    return [0.5 + 0.5 * math.cos(2 * math.pi * (h - k / 3)) for k in range(3)]
+
+
+def knot(f, N, M):
+    f.write("# (2,3) torus knot\no knot\n")
+    for i, ring in enumerate(knot_rings(N, M)):
+        color = rainbow(i / N)
+        for x, y, z in ring:
             f.write(f"v {x:.5f} {y:.5f} {z:.5f} {color[0]:.3f} {color[1]:.3f} {color[2]:.3f}\n")
 
     for i in range(N):
@@ -112,7 +126,7 @@ def knot(f, N, M, p=2, q=3, r=0.35):
 
 # ---- textures, written without any image library ----
 
-def write_png(path, width, height, pixel):
+def encode_png(width, height, pixel):
     """pixel(x, y) -> (r, g, b), 8 bit rgb, every row with filter type 1 (sub)"""
     raw = bytearray()
     for y in range(height):
@@ -126,11 +140,13 @@ def write_png(path, width, height, pixel):
     def chunk(tag, data):
         return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
 
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(bytes(raw), 9)) + chunk(b"IEND", b"")
+
+
+def write_png(path, width, height, pixel):
     with open(path, "wb") as f:
-        f.write(b"\x89PNG\r\n\x1a\n")
-        f.write(chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)))
-        f.write(chunk(b"IDAT", zlib.compress(bytes(raw), 9)))
-        f.write(chunk(b"IEND", b""))
+        f.write(encode_png(width, height, pixel))
 
 
 def write_tga_rle(path, width, height, pixel):
@@ -369,6 +385,30 @@ def lattice_torus(f, R=1.0, r=0.4, N=96, M=48):
 SPHERE_ROWS = (("gold", "1 0.889 0.614", 1), ("copper", "0.98 0.819 0.759", 1), ("plastic", "0.06 0.25 0.8", 0))
 
 
+def sphere(f, center, r, before, N=64, M=32):
+    """
+    writes a sphere of (M - 1) * N * 2 triangles without normals
+    before: how many vertices there are already, returns how many there are then
+    """
+    for j in range(1, M):
+        v = math.pi * j / M
+        for i in range(N):
+            u = 2 * math.pi * i / N
+            f.write(f"v {center[0] + r * math.sin(v) * math.sin(u):.4f} {center[1] + r * math.cos(v):.4f} {center[2] + r * math.sin(v) * math.cos(u):.4f}\n")
+    f.write(f"v {center[0]} {center[1] + r} {center[2]}\nv {center[0]} {center[1] - r} {center[2]}\n")
+    top, bottom = before + (M - 1) * N + 1, before + (M - 1) * N + 2
+
+    def ring(j, i):
+        return before + 1 + (j - 1) * N + i % N
+
+    for i in range(N):
+        f.write(f"f {top} {ring(1, i)} {ring(1, i + 1)}\n")
+        for j in range(1, M - 1):
+            f.write(f"f {ring(j, i)} {ring(j + 1, i)} {ring(j + 1, i + 1)} {ring(j, i + 1)}\n")
+        f.write(f"f {ring(M - 1, i)} {bottom} {ring(M - 1, i + 1)}\n")
+    return bottom
+
+
 def material_spheres(f, columns=6, r=0.45, N=64, M=32):
     with open(os.path.join(os.path.dirname(f.name), "material_spheres.mtl"), "w") as m:
         m.write("# made by gen_test_models.py\n")
@@ -454,24 +494,348 @@ def room(f):
     box((hole[0], y, hole[3]), (hole[2], y + wall, z), "white")
 
     box((0.25, 0, -0.65), (0.75, 0.8, -0.15), "white")
-    center, r, N, M = (-0.45, 0.32, 0.1), 0.32, 64, 32
     f.write("usemtl white\n")
-    for j in range(1, M):
-        v = math.pi * j / M
-        for i in range(N):
-            u = 2 * math.pi * i / N
-            f.write(f"v {center[0] + r * math.sin(v) * math.sin(u):.4f} {center[1] + r * math.cos(v):.4f} {center[2] + r * math.sin(v) * math.cos(u):.4f}\n")
-    f.write(f"v {center[0]} {center[1] + r} {center[2]}\nv {center[0]} {center[1] - r} {center[2]}\n")
-    top, bottom = count + (M - 1) * N + 1, count + (M - 1) * N + 2
+    sphere(f, (-0.45, 0.32, 0.1), 0.32, count)
 
-    def ring(j, i):
-        return count + 1 + (j - 1) * N + i % N
 
+def hue_pixel(x, y, width=256):
+    """all colors in a row, as strong as they can be"""
+    color = rainbow(x / width)
+    return tuple(round(255 * (c / max(color)) ** 1.6) for c in color)
+
+
+def neon_knot(f, N=400, M=32):
+    directory = os.path.dirname(f.name)
+    write_png(os.path.join(directory, "hues.png"), 256, 4, hue_pixel)
+    with open(os.path.join(directory, "neon_knot.mtl"), "w") as m:
+        m.write("# made by gen_test_models.py\nnewmtl neon\nKd 0 0 0\nPr 0.4\nKe 8 8 8\nmap_Ke hues.png\nnewmtl white\nKd 0.85 0.85 0.85\nPr 0.6\n")
+
+    f.write("# a knot that glows, and white spheres around it\nmtllib neon_knot.mtl\nusemtl neon\n")
+    rings = list(knot_rings(N, M, r=0.16))
+    low = min(y for ring in rings for _, y, _ in ring)  # it stands on the ground
+    for ring in rings:
+        for x, y, z in ring:
+            f.write(f"v {x:.5f} {y - low:.5f} {z:.5f}\n")
+    for i in range(N + 1):
+        f.write(f"vt {i / N:.5f} 0.5\n")
     for i in range(N):
-        f.write(f"f {top} {ring(1, i)} {ring(1, i + 1)}\n")
-        for j in range(1, M - 1):
-            f.write(f"f {ring(j, i)} {ring(j + 1, i)} {ring(j + 1, i + 1)} {ring(j, i + 1)}\n")
-        f.write(f"f {ring(M - 1, i)} {bottom} {ring(M - 1, i + 1)}\n")
+        for j in range(M):
+            a, d = i * M + j + 1, i * M + (j + 1) % M + 1
+            b, c = (i + 1) % N * M + j + 1, (i + 1) % N * M + (j + 1) % M + 1
+            f.write(f"f {a}/{i + 1} {d}/{i + 1} {c}/{i + 2} {b}/{i + 2}\n")
+
+    f.write("usemtl white\n")
+    count = N * M
+    for x, z, r in ((-3.4, -2.0, 0.9), (3.3, -1.6, 0.7), (-1.9, 1.7, 0.35), (1.7, 1.9, 0.35)):
+        count = sphere(f, (x, r, z), r, count)
+
+
+def glass_balls(f, count=8, r=0.5):
+    with open(os.path.join(os.path.dirname(f.name), "glass_balls.mtl"), "w") as m:
+        m.write("# made by gen_test_models.py\nnewmtl lamp\nKd 0 0 0\nPr 0.5\nKe 14 10 5\nnewmtl gold\nKd 1 0.889 0.614\nPm 1\nPr 0.15\n")
+        for i in range(count):
+            color = rainbow(i / count)
+            m.write(f"newmtl glass_{i}\nKd " + " ".join(f"{(c / max(color)) ** 1.6:.3f}" for c in color) + "\nPr 0.05\nd 0.3\n")
+
+    f.write("# a circle of glass balls that cut through each other, with a lamp or a golden ball in each\nmtllib glass_balls.mtl\n")
+    vertices = 0
+    for i in range(count):
+        a = 2 * math.pi * i / count
+        center = (math.sin(a), r, math.cos(a))
+        f.write(f"usemtl glass_{i}\n")
+        vertices = sphere(f, center, r, vertices)
+        f.write("usemtl gold\n" if i % 2 else "usemtl lamp\n")
+        vertices = sphere(f, center, 0.2 if i % 2 else 0.12, vertices)
+
+
+class Glb:
+    """a binary glTF file in the making"""
+
+    def __init__(self):
+        self.data = bytearray()
+        self.doc = {"asset": {"version": "2.0", "generator": "gen_test_models.py"}}
+
+    def add(self, kind, item):
+        """appends item to one of the lists of the document, and says which number it has there"""
+        self.doc.setdefault(kind, []).append(item)
+        return len(self.doc[kind]) - 1
+
+    def view(self, data):
+        self.data += b"\0" * (-len(self.data) % 4) + data
+        return self.add("bufferViews", {"buffer": 0, "byteOffset": len(self.data) - len(data), "byteLength": len(data)})
+
+    def accessor(self, values, component="f"):
+        """a list of numbers, or of tuples of 2, 3, 4 or 16"""
+        rows = [v if isinstance(v, (tuple, list)) else (v,) for v in values]
+        data = struct.pack(f"<{len(rows) * len(rows[0])}{component}", *(c for row in rows for c in row))
+        item = {"bufferView": self.view(data), "componentType": {"H": 5123, "I": 5125, "f": 5126}[component], "count": len(rows),
+                "type": {1: "SCALAR", 2: "VEC2", 3: "VEC3", 4: "VEC4", 16: "MAT4"}[len(rows[0])]}
+        if component == "f":
+            stored = list(struct.iter_unpack(f"<{len(rows[0])}f", data))
+            item.update(min=[min(c) for c in zip(*stored)], max=[max(c) for c in zip(*stored)])
+        return self.add("accessors", item)
+
+    def write(self, f):
+        self.doc["buffers"] = [{"byteLength": len(self.data)}]
+        text = json.dumps(self.doc, separators=(",", ":")).encode()
+        text += b" " * (-len(text) % 4)
+        data = bytes(self.data) + b"\0" * (-len(self.data) % 4)
+        f.write(struct.pack("<III", 0x46546C67, 2, 28 + len(text) + len(data)))
+        f.write(struct.pack("<II", len(text), 0x4E4F534A) + text + struct.pack("<II", len(data), 0x004E4942) + data)
+
+
+def add3(a, b, scale=1.0):
+    return tuple(x + y * scale for x, y in zip(a, b))
+
+
+def cross3(a, b):
+    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+
+def unit3(v):
+    length = math.sqrt(sum(c * c for c in v))
+    return tuple(c / length for c in v)
+
+
+def curved(point, rows, columns):
+    """
+    rows + 1 times columns + 1 points of the surface point(s, t), both from 0 to 1, with their normals: on the side where s goes down
+    and t to the right. returns both lists and the triangles between them
+    """
+    points, normals, triangles = [], [], []
+    step = 1e-4
+    for i in range(rows + 1):
+        for j in range(columns + 1):
+            s, t = i / rows, j / columns
+            points.append(point(s, t))
+            s = min(max(s, 0.01), 0.99)  # it can end in a single point, which has no normal
+            down = add3(point(s + step, t), point(s - step, t), -1.0)
+            right = add3(point(s, t + step), point(s, t - step), -1.0)
+            normals.append(unit3(cross3(down, right)))
+            if i < rows and j < columns:
+                a = i * (columns + 1) + j
+                triangles += [a, a + columns + 1, a + columns + 2, a, a + columns + 2, a + 1]
+    return points, normals, triangles
+
+
+def around(path, radius, s, t, side):
+    """a point of a tube along path(s), t goes around it. side: a direction that isn't the one of the path"""
+    along = unit3(add3(path(s + 1e-3), path(s - 1e-3), -1.0))
+    across = unit3(cross3(along, side))
+    a = -2 * math.pi * t
+    return add3(add3(path(s), across, radius * math.cos(a)), cross3(along, across), radius * math.sin(a))
+
+
+def bell(s, a, squeezed, depth=0.0):
+    """a point of the jellyfish's bell: s from 0 at its top to 1 at its rim, a around it, squeezed from 0 to 1, depth 1 = its inside"""
+    bow = s * 1.95
+    thick = depth * (0.02 + 0.16 * (1.0 - s * s))
+    r = math.sin(bow) * (1.0 - 0.36 * squeezed * s * s) * (1.0 + 0.04 * s ** 8 * math.cos(16 * a)) - thick * math.sin(bow)
+    y = 0.74 * math.cos(bow) * (1.0 + 0.2 * squeezed) - thick * math.cos(bow)
+    return r * math.cos(a), y, r * math.sin(a)
+
+
+def deep_sea(path, width=128, height=64):
+    """the light under water as a Radiance .hdr panorama: some from above, where the surface is, and nearly none from below"""
+    def light(up):
+        glimmer, window = math.exp(2.6 * (up - 1.0)), max(0.0, min((up - 0.8) / 0.2, 1.0)) ** 2
+        return [deep + g * glimmer + w * window for deep, g, w in ((0.0008, 0.012, 1.0), (0.003, 0.12, 2.4), (0.010, 0.26, 3.0))]
+
+    with open(path, "wb") as f:
+        f.write(b"#?RADIANCE\n# made by gen_test_models.py\nFORMAT=32-bit_rle_rgbe\n\n" + f"-Y {height} +X {width}\n".encode())
+        for y in range(height):
+            rgb = light(math.cos(math.pi * (y + 0.5) / height))
+            mantissa, exponent = math.frexp(max(rgb))
+            f.write(bytes([int(c * mantissa * 256 / max(rgb)) for c in rgb] + [exponent + 128]) * width)
+
+
+def together(parts):
+    """several surfaces as one"""
+    points, normals, triangles = [], [], []
+    for p, n, corners in parts:
+        triangles += [len(points) + c for c in corners]
+        points += p
+        normals += n
+    return points, normals, triangles
+
+
+def turned(x, y, z):
+    """a turn around the axis (x, y, z), as far as that is long"""
+    angle = math.sqrt(x * x + y * y + z * z)
+    k = math.sin(angle / 2) / angle if angle > 0 else 0.5
+    return x * k, y * k, z * k, math.cos(angle / 2)
+
+
+def jellyfish(f, pulse=2.5, pulses=2, keys_per_second=12):
+    """everything a glTF file can move: bells with a morph target, arms and tentacles with bones, and all of it with nodes"""
+    deep_sea(os.path.join(os.path.dirname(f.name), "deep_sea.hdr"))
+    glb = Glb()
+    turn = 2 * math.pi
+
+    def glowing(color, strength, **more):
+        return glb.add("materials", {"pbrMetallicRoughness": {"baseColorFactor": [0, 0, 0, 1], "metallicFactor": 0, "roughnessFactor": 0.5}, "emissiveFactor": color,
+                                     "extensions": {"KHR_materials_emissive_strength": {"emissiveStrength": strength}}, **more})
+
+    def clear(color, roughness, glow, **more):
+        return glb.add("materials", {"pbrMetallicRoughness": {"baseColorFactor": color, "metallicFactor": 0, "roughnessFactor": roughness}, "emissiveFactor": glow,
+                                     "alphaMode": "BLEND", **more})
+
+    def dots(x, _):
+        """brighter dots on the way down a tentacle, which is blue at the top and violet at its end"""
+        dot, end = math.exp(-((x % 16 - 8) / 2.2) ** 2), x / 255
+        return tuple(int(255 * c * (0.22 + 0.78 * dot)) for c in (0.25 + 0.55 * end, 0.75 - 0.5 * end, 1.0))
+
+    image = glb.add("images", {"bufferView": glb.view(encode_png(256, 1, dots)), "mimeType": "image/png"})
+    glass = clear([0.6, 0.75, 1.0, 0.5], 0.08, [0.010, 0.030, 0.075])
+    veil = clear([1.0, 0.6, 0.8, 0.45], 0.4, [0.12, 0.025, 0.08], doubleSided=True)
+    canal, bead, ring = glowing([0.15, 0.6, 1.0], 1.6), glowing([0.55, 0.35, 1.0], 7.0), glowing([1.0, 0.32, 0.16], 5.0)
+    thread = glowing([1, 1, 1], 3.0, emissiveTexture={"index": glb.add("textures", {"source": image})})
+
+    # the bell and what it takes along. each made relaxed, and once more squeezed for the morph target
+    def glass_bell(squeezed):
+        return [curved(lambda s, t: bell(s, -turn * t, squeezed), 32, 96), curved(lambda s, t: bell(s, turn * t, squeezed, 1.0), 32, 96)]
+
+    def canals(squeezed):
+        def tube(a):
+            side = (-math.sin(a), 0, math.cos(a))
+            return curved(lambda s, t: around(lambda k: bell(0.16 + 0.84 * k, a, squeezed, 1.12), 0.009, s, t, side), 24, 6)
+        return [tube(turn * i / 16) for i in range(16)]
+
+    def beads(squeezed):
+        def ball(center, r):
+            return curved(lambda s, t: add3(center, (math.sin(math.pi * s) * math.cos(turn * t), math.cos(math.pi * s), -math.sin(math.pi * s) * math.sin(turn * t)), r), 8, 12)
+        return [ball(bell(1.0, turn * i / 32, squeezed, 0.5), 0.026 if i % 2 else 0.016) for i in range(32)]
+
+    def horseshoes(squeezed):
+        def horseshoe(a):
+            def path(k):
+                bow = turn * 0.8 * (k - 0.5)
+                x, z = 0.27 * (1.0 - 0.25 * squeezed) + 0.15 * (1.0 - 0.2 * squeezed) * math.cos(bow), 0.15 * (1.0 - 0.2 * squeezed) * math.sin(bow)
+                return x * math.cos(a) - z * math.sin(a), 0.36 * (1.0 + 0.25 * squeezed) - 0.3 * x * x, x * math.sin(a) + z * math.cos(a)
+            return curved(lambda s, t: around(path, 0.028 * math.sqrt(math.sin(math.pi * (0.06 + 0.88 * s))), s, t, (0, 1, 0)), 32, 10)
+        return [horseshoe(turn * i / 4 + 0.4) for i in range(4)]
+
+    primitives = []
+    for material, make in ((glass, glass_bell), (canal, canals), (bead, beads), (ring, horseshoes)):
+        (points, normals, triangles), (to, bent, _) = together(make(0.0)), together(make(1.0))
+        attributes = {"POSITION": glb.accessor(points), "NORMAL": glb.accessor(normals)}
+        if material == glass:  # clearer at the top than at the rim
+            attributes["COLOR_0"] = glb.accessor([(1, 1, 1, 0.25 + 0.75 * (i / 32) ** 3) for _ in range(2) for i in range(33) for _ in range(97)])
+        target = {"POSITION": glb.accessor([add3(b, a, -1.0) for a, b in zip(points, to)]), "NORMAL": glb.accessor([add3(b, a, -1.0) for a, b in zip(normals, bent)])}
+        primitives.append({"attributes": attributes, "indices": glb.accessor(triangles, "H"), "material": material, "targets": [target]})
+    glb.add("meshes", {"name": "bell", "primitives": primitives, "weights": [0]})
+
+    # arms and tentacles hang straight down in the file, each on a chain of bones
+    bones = 9
+    chains, unbent = [], []
+    hanging = {veil: [], thread: []}  # per material points, normals, triangles, and for every point its bones and how much it follows them
+
+    def hang(material, name, a, top, length, surface):
+        """hangs a surface on bones of its own. a: the direction it hangs in, seen from the axis. top(squeezed): where it begins"""
+        first, start = len(unbent), top(0.0)
+        chains.append((name, a, top, length))
+        unbent.extend((1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -start[0], length / bones * k - start[1], -start[2], 1) for k in range(bones))
+        followed, shares = [], []
+        for _, y, _ in surface[0]:
+            k = min(max((start[1] - y) / length * bones - 0.5, 0.0), bones - 1.0)
+            low = min(int(k), bones - 2)
+            followed.append((first + low, first + low + 1, 0, 0))
+            shares.append((1.0 - (k - low), k - low, 0.0, 0.0))
+        hanging[material].append((*surface, followed, shares))
+
+    def tentacle(i):
+        a, length = turn * (i + 0.5) / 16, 2.3 + 0.35 * math.sin(2.4 * i)
+
+        def top(squeezed):
+            return bell(0.99, a, squeezed, 0.5)
+
+        def path(k):
+            return add3(top(0.0), (0, -length, 0), k)
+
+        hang(thread, f"tentacle {i}", a, top, length, curved(lambda s, t: around(path, 0.016 * (1.05 - s), s, t, (1, 0, 0)), 54, 6))
+
+    def arm(i):
+        a, length = turn * i / 4 + 0.4, 1.75 + 0.15 * (-1) ** i
+
+        def top(squeezed):
+            return 0.1 * math.cos(a), 0.3 * (1.0 + 0.2 * squeezed), 0.1 * math.sin(a)
+
+        def ruffled(s, t):
+            across = 2 * t - 1
+            width = 0.17 * (1.0 - s) ** 0.6 * min(1.0, 0.35 + 3 * s) + 0.008
+            x, z = 0.55 * width * across * across * math.sin(26 * s + 2.2 * across + 1.7 * i), across * width
+            return add3(top(0.0), (x * math.cos(a) - z * math.sin(a), -length * s, x * math.sin(a) + z * math.cos(a)))
+
+        hang(veil, f"arm {i}", a, top, length, curved(ruffled, 72, 10))
+
+    for i in range(16):
+        tentacle(i)
+    for i in range(4):
+        arm(i)
+
+    primitives = []
+    for material, parts in hanging.items():
+        points, normals, triangles = together(part[:3] for part in parts)
+        attributes = {"POSITION": glb.accessor(points), "NORMAL": glb.accessor(normals), "JOINTS_0": glb.accessor([j for part in parts for j in part[3]], "H"),
+                      "WEIGHTS_0": glb.accessor([w for part in parts for w in part[4]])}
+        if material == thread:
+            attributes["TEXCOORD_0"] = glb.accessor([(i / 54, 0.5) for _ in parts for i in range(55) for _ in range(7)])
+        primitives.append({"attributes": attributes, "indices": glb.accessor(triangles, "H"), "material": material})
+    glb.add("meshes", {"name": "arms and tentacles", "primitives": primitives})
+    unbent = glb.accessor(unbent)
+
+    seconds = pulse * pulses
+    keys = [seconds * i / round(seconds * keys_per_second) for i in range(round(seconds * keys_per_second) + 1)]
+    times = glb.accessor(keys)
+    swing, drift = turn / pulse, turn / seconds
+    samplers, channels, top_nodes = [], [], []
+
+    def move(node, path, values):
+        samplers.append({"input": times, "output": glb.accessor(values)})
+        channels.append({"sampler": len(samplers) - 1, "target": {"node": node, "path": path}})
+
+    def swimmer(name, place, size, ahead):
+        """a jellyfish with nodes and bones of its own, some seconds ahead of the others"""
+        moments = [time + ahead for time in keys]
+
+        def squeeze(time):
+            k = time / pulse % 1.0  # quickly together, slowly apart
+            return (0.5 - 0.5 * math.cos(math.pi * k / 0.3)) if k < 0.3 else (0.5 + 0.5 * math.cos(math.pi * (k - 0.3) / 0.7))
+
+        root = glb.add("nodes", {"name": name, "translation": place, "scale": [size] * 3})
+        body = glb.add("nodes", {"name": name + " bell", "mesh": 0})
+        glb.doc["nodes"][root]["children"] = [body]
+        move(root, "translation", [add3(place, (0, 0.09 * math.sin(swing * time - 2.0), 0), size) for time in moments])
+        move(root, "rotation", [turned(0.05 * math.cos(drift * time), 0.0, 0.07 * math.sin(drift * time)) for time in moments])
+        move(body, "weights", [squeeze(time) for time in moments])
+
+        joints = []
+        for chain, a, top, length in chains:
+            for k in range(bones):
+                node = glb.add("nodes", {"name": f"{name} {chain} bone {k}", "translation": [0, -length / bones, 0] if k else top(0.0)})
+                glb.doc["nodes"][joints[-1] if k else root].setdefault("children", []).append(node)
+                joints.append(node)
+                if k == 0:
+                    move(node, "translation", [top(squeeze(time)) for time in moments])
+                # waves run down: one with every pulse of the bell, and a slow one to the side
+                turns = []
+                for time in moments:
+                    out = (0.055 + 0.012 * k) * math.sin(swing * time - 0.8 * k - 1.2) + (0.02 if k == 0 else -0.012)
+                    side = (0.05 + 0.012 * k) * math.sin(drift * time - 0.7 * k + 7.0 * a)
+                    turns.append(turned(side * math.cos(a) - out * math.sin(a), 0.0, side * math.sin(a) + out * math.cos(a)))
+                move(node, "rotation", turns)
+        skin = glb.add("skins", {"joints": joints, "inverseBindMatrices": unbent})
+        top_nodes.extend([root, glb.add("nodes", {"name": name + " arms and tentacles", "mesh": 1, "skin": skin})])
+
+    swimmer("first", (0.0, 0.0, 0.0), 1.0, 0.0)
+    swimmer("second", (-2.9, 0.3, -1.2), 0.72, 0.9)
+    swimmer("third", (2.9, -0.45, -0.5), 0.82, 1.7)
+    swimmer("fourth", (6.1, 1.2, -3.0), 0.78, 3.4)
+    glb.add("animations", {"name": "swim", "samplers": samplers, "channels": channels})
+    glb.doc["scenes"] = [{"nodes": top_nodes}]
+    glb.doc["scene"] = 0
+    glb.doc["extensionsUsed"] = ["KHR_materials_emissive_strength"]
+    glb.write(f)
 
 
 MODELS = {
@@ -485,6 +849,9 @@ MODELS = {
     "lattice_torus.obj": lattice_torus,
     "material_spheres.obj": material_spheres,
     "room.obj": room,
+    "neon_knot.obj": neon_knot,
+    "glass_balls.obj": glass_balls,
+    "jellyfish.glb": jellyfish,
 }
 
 
@@ -501,7 +868,7 @@ def main():
 
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         # newline="" so the cube keeps its CRLF line endings
-        with open(path, "w", newline="") as f:
+        with open(path, "wb") if name.endswith(".glb") else open(path, "w", newline="") as f:
             MODELS[name](f)
         print(f"[info] generated {path}")
 

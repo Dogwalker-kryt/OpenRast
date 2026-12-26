@@ -18,6 +18,9 @@
 
 namespace openrast {
 
+struct animation_t;
+struct pose_t;
+
 enum shade_mode_t : uint8_t {
     SHADE_FLAT,    // one color per triangle
     SHADE_SMOOTH,  // per pixel lighting with interpolated normals
@@ -60,9 +63,23 @@ const char *culling_name(culling_t culling);
  */
 bool culling_parse(const char *name, culling_t *culling);
 
+/**
+ * @brief which triangles of a mesh get drawn
+ */
+enum mesh_parts_t : uint8_t {
+    PARTS_ALL,     // first the solid ones, then those something can be seen through (mesh_t::blended_triangles)
+    PARTS_SOLID,   // only the solid ones
+    PARTS_BLENDED, // only the others. everything that can be seen through them has to be there already
+    PARTS_COUNT
+};
+
 struct render_settings_t {
     shade_mode_t shade = SHADE_SMOOTH;
     culling_t culling = CULLING_AUTO;
+    // glass, smoke and the like can only be mixed with what is behind it once that has been drawn. with a single mesh and no
+    // background PARTS_ALL takes care of it. else draw PARTS_SOLID of all meshes, then the background, then PARTS_BLENDED of all
+    // meshes, from the farthest to the nearest. the triangles of a mesh can come in any order, every pixel sorts them
+    mesh_parts_t parts = PARTS_ALL;
     texture_filter_t filter = FILTER_TRILINEAR;
     // smooth and pbr shading: the normal maps of the materials (mesh_t::tangents) bump the surface. false draws it as
     // if there were none
@@ -87,6 +104,9 @@ struct render_settings_t {
     float environment_brightness = 1.0f;
     float environment_turn = 0.0f; // turns the environment around the y axis, in radians, counterclockwise seen from above
     float exposure = 1.0f; // pbr shading: all light times this, like the exposure of a camera
+    // pbr shading and render_background(): how much of the light that is too bright for the screen render_glow() spreads around
+    // it, from 0 to 1. above 0 the pixels say how bright they are until then: the A of those that are too bright isn't 255
+    float glow = 0.0f;
 };
 
 /**
@@ -147,11 +167,21 @@ public:
      *        mapping of SHADE_PBR. the lights that have a disc can be seen
      * @param ground null = none. a model that stands on it throws the shadows of settings->shadows onto it, and those of
      *        settings->soft_shadows when they were made for ground at that height
-     * @note call it after the last render_mesh() of a frame, then the pixels behind the meshes cost nothing. after
-     *       draws with msaa it fills the samples no mesh covers and resolves them, so the edges stay smooth
+     * @note call it after the last render_mesh() of a frame, then the pixels behind the meshes cost nothing. only what is
+     *       see-through comes after it (PARTS_BLENDED). after draws with msaa it fills the samples no mesh covers and resolves
+     *       them, so the edges stay smooth
      */
     void render_background(openrast::FB2 *fb, const openrast::DB *db, const hdr_image_t *panorama, const camera_t *camera,
                            const render_settings_t *settings, const ground_t *ground = nullptr);
+
+    /**
+     * @brief makes everything that is too bright for the screen shine onto the pixels around it, like it does in a camera or an
+     *        eye: things that glow, the sun and what mirrors it
+     * @param settings the ones of the draws into fb. the glow of the last one counts, 0 = nothing happens
+     * @note call it last, after render_background(). it costs little when nothing is that bright. a clear color needs an A
+     *       of 255
+     */
+    void render_glow(openrast::FB2 *fb, const render_settings_t *settings);
 
     /**
      * @brief draws the depth of mesh as the light of map sees it into map, so it casts shadows
@@ -159,6 +189,14 @@ public:
      *       shadows goes in with one call, then render_mesh() with render_settings_t::shadows set to map
      */
     void render_shadow_map(shadow_map_t *map, const mesh_t *mesh, const mat4f_t *model_matrix);
+
+    /**
+     * @brief puts a mesh that can move into a pose, before it gets drawn
+     * @param mesh the one that was built with animation. its positions, normals, tangents and face normals change, and the order of the
+     *        corners of what gets mirrored. shadow maps and soft shadows have to be made again
+     * @note the result is bit for bit the same for any number of threads
+     */
+    void pose_mesh(const animation_t &animation, const pose_t &pose, mesh_t *mesh);
 
     /**
      * @brief goes on with the soft shadows of some meshes

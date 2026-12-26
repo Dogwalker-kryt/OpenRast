@@ -7,6 +7,7 @@
  */
 
 #include "../Framebuffer/Framebuffer.hpp"
+#include "stores.hpp"
 #include <immintrin.h>
 #include <algorithm>
 #include <cmath>
@@ -56,6 +57,13 @@ constexpr float SUBPIXEL_STEPS = 16.0f;
  *        255 * 16 * 256 * 16 < 2^24
  */
 constexpr float EXACT_FLOAT_EXTENT = 255.0f;
+
+/**
+ * @brief with one sample per pixel a pixel can be up to that much nearer than the nearest corner of its triangle: the depth is that
+ *        of a corner plus two steps, which are at most 2 long together and have 5 roundings each, and two sums, so 12 roundings of
+ *        2^-24. msaa samples are never nearer than the nearest corner
+ */
+constexpr float DEPTH_ERROR = 1e-6f;
 
 /**
  * @brief edge values are multiples of 1 / 256 (two 1/16 factors multiplied), so anything above half of that is > 0
@@ -238,7 +246,7 @@ struct double_edges_t {
 /**
  * @brief the edge values of every sample, each one computed on its own with Base (float_edges_t or double_edges_t)
  * @note row() gives ev[s][k], edge k at sample s, and with msaa also the edges at the pixel centers when center
- *       isn't null. center_row() gives only those
+ *       isn't null. center_row() gives only those, with one sample too
  */
 template <int S, typename Base>
 struct per_sample_edges_t {
@@ -265,7 +273,11 @@ struct per_sample_edges_t {
     }
 
     __always_inline void center_row(const int32_t y, __m256 *out) const {
-        pixel_center.row(y, out);
+        if constexpr (S == 1) {
+            samples[0].row(y, out);
+        } else {
+            pixel_center.row(y, out);
+        }
     }
 };
 
@@ -370,20 +382,21 @@ struct any_size_edges_t {
 
 enum block_cover_t {
     BLOCK_OUTSIDE, // no sample of the block is inside the triangle
-    BLOCK_PARTIAL,
+    BLOCK_PARTIAL, // some may be
     BLOCK_INSIDE,  // every sample is
 };
 
 /**
- * @brief msaa: whether all samples of the pixels [x, x + 7] x [y, y + rows - 1] are inside the triangle, or none
+ * @brief whether all samples of the pixels in block are inside the triangle, or none
+ * @param reach how far the samples are from the pixel centers, 0 for one sample per pixel, MSAA_REACH for msaa
  * @note exact: the rectangle around the samples has its corners on the subpixel grid, where double holds the edge values
  *       exactly, and an edge function is linear, so its smallest and largest value in the rectangle are at the corners
  */
-__always_inline block_cover_t classify_block(const edge_setup_t &e, const int32_t x, const int32_t y, const int32_t rows) {
-    const double x0 = x + (0.5 - MSAA_REACH);
-    const double x1 = x + (7.5 + MSAA_REACH);
-    const double y0 = y + (0.5 - MSAA_REACH);
-    const double y1 = y + (rows - 0.5 + MSAA_REACH);
+__always_inline block_cover_t classify_block(const edge_setup_t &e, const pixel_rect_t &block, const float reach) {
+    const double x0 = block.min_x + (0.5 - static_cast<double>(reach));
+    const double x1 = block.max_x + (0.5 + static_cast<double>(reach));
+    const double y0 = block.min_y + (0.5 - static_cast<double>(reach));
+    const double y1 = block.max_y + (0.5 + static_cast<double>(reach));
     const __m256d cx = _mm256_setr_pd(x0, x1, x0, x1);
     const __m256d cy = _mm256_setr_pd(y0, y0, y1, y1);
 
@@ -482,6 +495,44 @@ struct shader_position<Shader, std::void_t<decltype(Shader::POSITION)>> {
 };
 
 /**
+ * @brief a shader that has static constexpr bool DRAWN = true gets one more argument at the end: a mask of the pixels that take
+ *        their color, so that it can spare itself the work for the others
+ */
+template <typename Shader, typename = void>
+struct shader_drawn {
+    static constexpr bool value = false;
+};
+
+template <typename Shader>
+struct shader_drawn<Shader, std::void_t<decltype(Shader::DRAWN)>> {
+    static constexpr bool value = Shader::DRAWN;
+};
+
+template <typename Shader, typename... What>
+__always_inline __m256i shade_drawn(const Shader &shader, [[maybe_unused]] const __m256i drawn, const What... what) {
+    if constexpr (shader_drawn<Shader>::value) {
+        return shader.shade(what..., drawn);
+    } else {
+        return shader.shade(what...);
+    }
+}
+
+/**
+ * @brief asks a shader for the colors of 8 pixels, with what it wants to know about them
+ */
+template <typename Shader>
+__always_inline __m256i shade_pixels(const Shader &shader, const __m256 *var, [[maybe_unused]] const __m256 *ddx, [[maybe_unused]] const __m256 *ddy,
+                                     [[maybe_unused]] const __m256 w, [[maybe_unused]] const int32_t x, [[maybe_unused]] const int32_t y, const __m256i drawn) {
+    if constexpr (shader_position<Shader>::value) {
+        return shade_drawn(shader, drawn, var, ddx, ddy, w, x, y);
+    } else if constexpr (shader_derivatives<Shader>::count > 0) {
+        return shade_drawn(shader, drawn, var, ddx, ddy);
+    } else {
+        return shade_drawn(shader, drawn, var);
+    }
+}
+
+/**
  * @brief a shader that has static constexpr bool COLLECT = true gets asked first with collect<S>(var, ddx, ddy, w, x, y, any,
  *        pass), where any has the lanes that count and pass the same for each of the S samples. it can take these pixels and
  *        draw them later on its own, for a small triangle covers only a few of the 8 and there are more to come. it returns
@@ -515,14 +566,60 @@ struct shader_cutout<Shader, std::void_t<decltype(Shader::CUTOUT)>> {
 };
 
 /**
+ * @brief a shader that has static constexpr bool WINS_TIES = true also draws where its triangle is exactly as far away as what is
+ *        there, in the lanes that wins_tie(x, y, s) gives it: of sample s, for the 8 pixels from x, y on
+ */
+template <typename Shader, typename = void>
+struct shader_wins_ties {
+    static constexpr bool value = false;
+};
+
+template <typename Shader>
+struct shader_wins_ties<Shader, std::void_t<decltype(Shader::WINS_TIES)>> {
+    static constexpr bool value = Shader::WINS_TIES;
+};
+
+/**
+ * @brief a shader that has static constexpr bool OWNED = true knows already where its triangle can be seen: it gets the lanes
+ *        that owned(x, y, s) gives it, of sample s for the 8 pixels from x, y on. their depth is there already, too
+ */
+template <typename Shader, typename = void>
+struct shader_owned {
+    static constexpr bool value = false;
+};
+
+template <typename Shader>
+struct shader_owned<Shader, std::void_t<decltype(Shader::OWNED)>> {
+    static constexpr bool value = Shader::OWNED;
+};
+
+/**
+ * @brief a shader that has static constexpr bool LAYERS = true draws something see-through: instead of being asked for colors it
+ *        gets everything there is with add_layer<S>(var, ddx, ddy, w, x, y, any, pass, z). that is what collect() gets, and how far
+ *        away each of the S samples is. it returns a mask: the depth is only written where nothing can be seen through it after all
+ */
+template <typename Shader, typename = void>
+struct shader_layers {
+    static constexpr bool value = false;
+};
+
+template <typename Shader>
+struct shader_layers<Shader, std::void_t<decltype(Shader::LAYERS)>> {
+    static constexpr bool value = Shader::LAYERS;
+};
+
+/**
  * @brief the pixel loop of fill_triangle_shaded(), Edges computes the edge values of a row for every sample
  *        (per_sample_edges_t, center_offset_edges_t or any_size_edges_t)
  * @tparam S samples per pixel, 1 or MSAA_SAMPLES
- * @param classify_blocks msaa: look for blocks that are all inside or outside first, only pays off for bigger triangles
+ * @param left where the first block of 8 pixels starts, see fill_triangle_shaded()
+ * @param whole all 8 pixels of every block may be written, those that aren't drawn with what they have
+ * @param classify_blocks look for blocks that are all inside or outside first, only pays off for bigger triangles
  */
 template <int N, int S, typename Edges, bool Cut, typename Shader>
 inline void fill_triangle_core(const sample_target_t &target, const raster_triangle_t<N> &tri, const int i1, const int i2, const float area,
-                               const edge_setup_t &edges, const pixel_rect_t &bounds, const bool classify_blocks, const Shader &shader) {
+                               const edge_setup_t &edges, const pixel_rect_t &bounds, const int32_t left, const bool whole, const bool classify_blocks,
+                               const Shader &shader) {
     static_assert(S == 1 || S == MSAA_SAMPLES, "1 sample or msaa");
 
     Edges edge_values(edges);
@@ -552,6 +649,10 @@ inline void fill_triangle_core(const sample_target_t &target, const raster_trian
     static_assert(D == 0 || (DF >= 0 && DF + D <= N), "derivatives of varyings the shader doesn't have");
     constexpr bool DEPTH_ONLY = shader_depth_only<Shader>::value;
     static_assert(!Cut || (shader_cutout<Shader>::value && D > 0), "cover() of a cutout shader, it gets the derivatives");
+    constexpr bool OWNED = shader_owned<Shader>::value;
+    static_assert(!OWNED || (!Cut && !DEPTH_ONLY), "what can be seen has been decided and has its depth");
+    constexpr bool LAYERS = shader_layers<Shader>::value;
+    static_assert(!LAYERS || (!Cut && !OWNED && !DEPTH_ONLY), "what is see-through has a depth only where it isn't");
 
     const float dev20_dx = -edges.dy[2];
     const float dev20_dy = edges.dx[2];
@@ -576,7 +677,10 @@ inline void fill_triangle_core(const sample_target_t &target, const raster_trian
     }
 
     // msaa takes the depth at the pixel center and adds how much it changes from there to each sample. that makes
-    // a sample's depth the same however its edge values were found (or not at all, inside a BLOCK_INSIDE block)
+    // a sample's depth the same however its edge values were found (or not at all, inside a BLOCK_INSIDE block).
+    // the center can be outside of a triangle, and when that is extremely thin the depth there is huge. what rounding leaves of
+    // the sum could be nearer than any corner then, so that is as near as it gets
+    [[maybe_unused]] const __m256 z_nearest = _mm256_set1_ps(std::min(std::min(tri.z[0], tri.z[1]), tri.z[2]));
     [[maybe_unused]] __m256 z_offset[S];
     if constexpr (S > 1) {
         for (int s = 0; s < S; ++s) {
@@ -586,6 +690,8 @@ inline void fill_triangle_core(const sample_target_t &target, const raster_trian
         }
     }
 
+    // with one sample per pixel and in float the edge values take no longer than a second way without them
+    constexpr bool INSIDE_COUNTS = S > 1 || std::is_same_v<Edges, per_sample_edges_t<S, double_edges_t>>;
     const __m256i lane_index = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
     const __m256 one = _mm256_set1_ps(1.0f);
     [[maybe_unused]] const __m256 zero = _mm256_setzero_ps();
@@ -594,32 +700,42 @@ inline void fill_triangle_core(const sample_target_t &target, const raster_trian
     for (int32_t tile_y = bounds.min_y; tile_y <= bounds.max_y; tile_y += 8) {
         const int32_t rows = std::min(8, bounds.max_y - tile_y + 1);
 
-        for (int32_t tile_x = bounds.min_x; tile_x <= bounds.max_x; tile_x += 8) {
+        for (int32_t tile_x = left; tile_x <= bounds.max_x; tile_x += 8) {
             const __m256i valid = _mm256_cmpgt_epi32(_mm256_set1_epi32(bounds.max_x - tile_x + 1), lane_index);
 
-            // msaa: blocks that are all inside or all outside are known without looking at the samples, which
+            // blocks that are all inside or all outside are known without looking at the samples, which
             // saves most of the work for big triangles
             [[maybe_unused]] bool all_inside = false;
-            if (S > 1 && classify_blocks) {
-                const block_cover_t cover = classify_block(edges, tile_x, tile_y, rows);
+            if (!OWNED && classify_blocks) {
+                const block_cover_t cover = classify_block(edges, {tile_x, tile_y, tile_x + 7, tile_y + rows - 1}, S > 1 ? MSAA_REACH : 0.0f);
                 if (cover == BLOCK_OUTSIDE) continue;
-                all_inside = cover == BLOCK_INSIDE;
+                all_inside = INSIDE_COUNTS && cover == BLOCK_INSIDE;
             }
             edge_values.begin_tile(tile_x);
 
             for (int32_t row = 0; row < rows; ++row) {
                 const int32_t y = tile_y + row;
 
-                // ev[s][0] is ev01, [1] ev12, [2] ev20 at sample s, center the same at the pixel centers (msaa only)
+                __m256i pass[S];
+                __m256i any_pass = _mm256_setzero_si256();
+                if constexpr (OWNED) {
+                    for (int s = 0; s < S; ++s) {
+                        pass[s] = shader.owned(tile_x, y, s);
+                        any_pass = _mm256_or_si256(any_pass, pass[s]);
+                    }
+                    if (_mm256_testz_si256(any_pass, any_pass)) continue;
+                }
+
+                // ev[s][0] is ev01, [1] ev12, [2] ev20 at sample s, center the same at the pixel centers
                 __m256 ev[S][3];
                 [[maybe_unused]] __m256 center[3];
                 __m256i coverage[S];
-                if (S > 1 && all_inside) {
+                if (INSIDE_COUNTS && all_inside) {
                     edge_values.center_row(y, center);
                     for (int s = 0; s < S; ++s) {
                         coverage[s] = valid;
-                        // never read when all samples are inside, set anyway so the compiler can see that ev is
-                        // always initialized (with big shaders inlined, gcc can't tell)
+                        // with msaa never read when all samples are inside, set anyway so the compiler can see that ev
+                        // is always initialized (with big shaders inlined, gcc can't tell)
                         for (int k = 0; k < 3; ++k) ev[s][k] = center[k];
                     }
                 } else {
@@ -635,38 +751,42 @@ inline void fill_triangle_core(const sample_target_t &target, const raster_trian
                                 valid));
                         any_coverage = _mm256_or_si256(any_coverage, coverage[s]);
                     }
-                    if (_mm256_testz_si256(any_coverage, any_coverage)) continue;
+                    if (!OWNED && _mm256_testz_si256(any_coverage, any_coverage)) continue;
                 }
 
                 const size_t index = static_cast<size_t>(y) * stride + static_cast<size_t>(tile_x);
 
-                __m256 z[S];
+                [[maybe_unused]] __m256 z[S];
                 if constexpr (S == 1) {
                     z[0] = _mm256_fmadd_ps(z_step1, ev[0][2], _mm256_fmadd_ps(z_step2, ev[0][0], z0));
                 } else {
                     const __m256 z_center = _mm256_fmadd_ps(z_step1, center[2], _mm256_fmadd_ps(z_step2, center[0], z0));
-                    for (int s = 0; s < S; ++s) z[s] = _mm256_add_ps(z_center, z_offset[s]);
+                    for (int s = 0; s < S; ++s) z[s] = _mm256_max_ps(z_nearest, _mm256_add_ps(z_center, z_offset[s]));
                 }
 
-                __m256i pass[S];
-                __m256i any_pass = _mm256_setzero_si256();
-                for (int s = 0; s < S; ++s) {
-                    // only covered lanes get loaded, the others could be past the end of the buffer
-                    float *depth = target.depth + static_cast<size_t>(s) * target.plane + index;
-                    const __m256 stored_z = _mm256_maskload_ps(depth, coverage[s]);
-                    pass[s] = _mm256_and_si256(coverage[s], _mm256_castps_si256(_mm256_cmp_ps(z[s], stored_z, _CMP_LT_OQ)));
-                    any_pass = _mm256_or_si256(any_pass, pass[s]);
+                [[maybe_unused]] const auto depth_at = [&target, index](const int s) { return target.depth + static_cast<size_t>(s) * target.plane + index; };
+                if constexpr (!OWNED) {
+                    for (int s = 0; s < S; ++s) {
+                        const __m256 stored_z = load_lanes(depth_at(s), coverage[s], whole);
+                        __m256i nearer = _mm256_castps_si256(_mm256_cmp_ps(z[s], stored_z, _CMP_LT_OQ));
+                        if constexpr (shader_wins_ties<Shader>::value) {
+                            const __m256i tie = _mm256_castps_si256(_mm256_cmp_ps(z[s], stored_z, _CMP_EQ_OQ));
+                            nearer = _mm256_or_si256(nearer, _mm256_and_si256(tie, shader.wins_tie(tile_x, y, s)));
+                        }
+                        pass[s] = _mm256_and_si256(coverage[s], nearer);
+                        any_pass = _mm256_or_si256(any_pass, pass[s]);
+                    }
+                    if (_mm256_testz_si256(any_pass, any_pass)) continue;
                 }
-                if (_mm256_testz_si256(any_pass, any_pass)) continue;
 
                 // a cutout's depth waits for cover()
-                if constexpr (!Cut) {
-                    for (int s = 0; s < S; ++s) _mm256_maskstore_ps(target.depth + static_cast<size_t>(s) * target.plane + index, pass[s], z[s]);
+                if constexpr (!Cut && !OWNED && !LAYERS) {
+                    for (int s = 0; s < S; ++s) store_lanes(depth_at(s), pass[s], z[s], whole);
                     if constexpr (DEPTH_ONLY) continue;
                 }
 
                 // msaa shades once per pixel: at the center when the triangle covers it, so the inside of a triangle looks
-                // just like without msaa, else at the first sample that passed, so it never shades outside the triangle.
+                // just like without msaa, else at the first sample it covers, so it never shades outside the triangle.
                 // when all samples are inside the center is too, it's their average and the edge functions are linear
                 __m256 ev01;
                 __m256 ev20;
@@ -687,7 +807,7 @@ inline void fill_triangle_core(const sample_target_t &target, const raster_trian
                         shade_y = _mm256_set1_ps(MSAA_SAMPLE_Y[S - 1]);
                     }
                     for (int s = S - 2; s >= 0; --s) {
-                        const __m256 mask = _mm256_castsi256_ps(pass[s]);
+                        const __m256 mask = _mm256_castsi256_ps(coverage[s]);
                         ev01 = _mm256_blendv_ps(ev01, ev[s][0], mask);
                         ev20 = _mm256_blendv_ps(ev20, ev[s][2], mask);
                         if constexpr (Cut) {
@@ -753,26 +873,21 @@ inline void fill_triangle_core(const sample_target_t &target, const raster_trian
                         }
                     }
                     if (_mm256_testz_si256(any_pass, any_pass)) continue;
-                    for (int s = 0; s < S; ++s) _mm256_maskstore_ps(target.depth + static_cast<size_t>(s) * target.plane + index, pass[s], z[s]);
+                    for (int s = 0; s < S; ++s) store_lanes(depth_at(s), pass[s], z[s], whole);
                 }
 
-                if constexpr (shader_collect<Shader>::value) {
+                if constexpr (LAYERS) {
+                    const __m256i solid = shader.template add_layer<S>(var, D > 0 ? ddx : nullptr, D > 0 ? ddy : nullptr, w, tile_x, y, any_pass, pass, z);
+                    if (_mm256_testz_si256(solid, solid) == 0) {
+                        for (int s = 0; s < S; ++s) store_lanes(depth_at(s), _mm256_and_si256(pass[s], solid), z[s], whole);
+                    }
+                }
+                if constexpr (shader_collect<Shader>::value && !LAYERS) {
                     if (shader.template collect<S>(var, D > 0 ? ddx : nullptr, D > 0 ? ddy : nullptr, w, tile_x, y, any_pass, pass)) continue;
                 }
-                if constexpr (!DEPTH_ONLY) {
-                    __m256i color;
-                    if constexpr (shader_position<Shader>::value) {
-                        color = shader.shade(var, D > 0 ? ddx : nullptr, D > 0 ? ddy : nullptr, w, tile_x, y);
-                    } else if constexpr (N == 0) {
-                        color = shader.shade(nullptr);
-                    } else if constexpr (D > 0) {
-                        color = shader.shade(var, ddx, ddy);
-                    } else {
-                        color = shader.shade(var);
-                    }
-                    for (int s = 0; s < S; ++s) {
-                        _mm256_maskstore_epi32(reinterpret_cast<int *>(target.color + static_cast<size_t>(s) * target.plane + index), pass[s], color);
-                    }
+                if constexpr (!DEPTH_ONLY && !LAYERS) {
+                    const __m256i color = shade_pixels(shader, N > 0 ? var : nullptr, D > 0 ? ddx : nullptr, D > 0 ? ddy : nullptr, w, tile_x, y, any_pass);
+                    for (int s = 0; s < S; ++s) store_lanes(target.color + static_cast<size_t>(s) * target.plane + index, pass[s], color, whole);
                 }
             }
         }
@@ -781,26 +896,28 @@ inline void fill_triangle_core(const sample_target_t &target, const raster_trian
 
 /**
  * @brief fill_triangle_core() with the edge values that suit the size of the triangle
- * @note a cutout takes any_size_edges_t, one pixel loop for every size
+ * @note a cutout takes any_size_edges_t, one pixel loop for every size, and so do a triangle that knows where it can be seen and one
+ *       that is see-through
  */
 template <int S, bool Cut, int N, typename Shader>
 inline void fill_triangle_edges(const sample_target_t &target, const raster_triangle_t<N> &tri, const int i1, const int i2, const float area,
-                                const edge_setup_t &edges, const pixel_rect_t &bounds, const float extent, const Shader &shader) {
-    // below that a triangle hardly ever has a block all inside, the test would cost more than it saves
-    const bool classify_blocks = extent >= 16.0f;
-    if constexpr (Cut) {
-        fill_triangle_core<N, S, any_size_edges_t<S>, true>(target, tri, i1, i2, area, edges, bounds, classify_blocks, shader);
+                                const edge_setup_t &edges, const pixel_rect_t &bounds, const int32_t left, const bool whole, const float extent,
+                                const Shader &shader) {
+    // below that a triangle has few blocks that are all inside or outside, the test would cost more than it saves
+    const bool classify_blocks = extent >= (S > 1 ? 16.0f : 48.0f);
+    if constexpr (Cut || shader_owned<Shader>::value || shader_layers<Shader>::value) {
+        fill_triangle_core<N, S, any_size_edges_t<S>, Cut>(target, tri, i1, i2, area, edges, bounds, left, whole, classify_blocks, shader);
     } else {
         if constexpr (S > 1) {
             if (extent <= OFFSET_EDGES_EXTENT) {
-                fill_triangle_core<N, S, center_offset_edges_t<S>, false>(target, tri, i1, i2, area, edges, bounds, classify_blocks, shader);
+                fill_triangle_core<N, S, center_offset_edges_t<S>, false>(target, tri, i1, i2, area, edges, bounds, left, whole, classify_blocks, shader);
                 return;
             }
         }
         if (extent <= EXACT_FLOAT_EXTENT) {
-            fill_triangle_core<N, S, per_sample_edges_t<S, float_edges_t>, false>(target, tri, i1, i2, area, edges, bounds, classify_blocks, shader);
+            fill_triangle_core<N, S, per_sample_edges_t<S, float_edges_t>, false>(target, tri, i1, i2, area, edges, bounds, left, whole, classify_blocks, shader);
         } else {
-            fill_triangle_core<N, S, per_sample_edges_t<S, double_edges_t>, false>(target, tri, i1, i2, area, edges, bounds, classify_blocks, shader);
+            fill_triangle_core<N, S, per_sample_edges_t<S, double_edges_t>, false>(target, tri, i1, i2, area, edges, bounds, left, whole, classify_blocks, shader);
         }
     }
 }
@@ -813,19 +930,22 @@ inline void fill_triangle_edges(const sample_target_t &target, const raster_tria
  * @param tri corners must be snapped with snap_to_subpixel()
  * @param area from triangle_area_exact(), either winding gets filled, must not be 0
  * @param bounds from triangle_pixel_bounds() (with MSAA_REACH for msaa), must lie inside the target
+ * @param tile the pixels only this thread draws to, bounds have to lie inside. those next to the triangle get written with what
+ *        they have, so nobody else may use them at the same time
  * @param shader __m256i shade(const __m256 *varyings) const, returns 8 packed ARGB colors.
  *        it only runs for pixels that passed the depth test. with static constexpr bool DEPTH_ONLY = true it
  *        never runs and only the depth gets written, target.color can be null then. with static constexpr bool
  *        CUTOUT = true and its member cutout set, its cover() can leave out pixels after the depth test, see
- *        shader_cutout. shader_derivatives and shader_position say what else shade() can get, and
- *        shader_collect is for shaders that wait until they have 8 pixels
+ *        shader_cutout. shader_derivatives, shader_position and shader_drawn say what else shade() can get, and
+ *        shader_collect is for shaders that wait until they have 8 pixels. shader_wins_ties and shader_owned are for drawing
+ *        in two steps: first which triangle can be seen where, then the colors. shader_layers is for what is see-through
  * @note the edge functions are computed exactly (in float for small triangles, in double for big ones), so
  *       the top left rule works: triangles sharing edges or vertices never leave a gap or draw a pixel (or sample) twice
  * @note the result of a pixel never depends on bounds, so splitting the screen into tiles gives the same image
  */
 template <int S = 1, int N, typename Shader>
 inline void fill_triangle_shaded(const sample_target_t &target, const raster_triangle_t<N> &tri, const float area, const pixel_rect_t &bounds,
-                                 const Shader &shader) {
+                                 const pixel_rect_t &tile, const Shader &shader) {
     // walk the corners as 0, i1, i2 so the area is always positive
     const int flip = area < 0.0f;
     const int i1 = 1 + flip;
@@ -837,15 +957,31 @@ inline void fill_triangle_shaded(const sample_target_t &target, const raster_tri
     edge_setup_t edges;
     setup_edges(xs, ys, edges);
 
+    // blocks start where the triangle does, few small triangles need more than one then. where the last one would reach out of the
+    // tile they start further left. only tiles that are too narrow for that need stores with a mask, see store_lanes()
+    const int32_t beyond = std::max(0, bounds.min_x + ((bounds.max_x - bounds.min_x) | 7) - tile.max_x);
+    const bool whole = bounds.min_x - beyond >= tile.min_x;
+    const int32_t left = whole ? bounds.min_x - beyond : bounds.min_x;
+
     // a triangle of a cutout gets its own copy of the pixel loop, the others don't pay for it
     const float extent = std::max(max_lane(xs) - min_lane(xs), max_lane(ys) - min_lane(ys));
     if constexpr (shader_cutout<Shader>::value) {
         if (shader.cutout) {
-            fill_triangle_edges<S, true>(target, tri, i1, i2, std::fabs(area), edges, bounds, extent, shader);
+            fill_triangle_edges<S, true>(target, tri, i1, i2, std::fabs(area), edges, bounds, left, whole, extent, shader);
             return;
         }
     }
-    fill_triangle_edges<S, false>(target, tri, i1, i2, std::fabs(area), edges, bounds, extent, shader);
+    fill_triangle_edges<S, false>(target, tri, i1, i2, std::fabs(area), edges, bounds, left, whole, extent, shader);
+}
+
+/**
+ * @brief the same for threads that share a target without tiles: only pixels the triangle covers get written
+ */
+template <int S = 1, int N, typename Shader>
+inline void fill_triangle_shaded(const sample_target_t &target, const raster_triangle_t<N> &tri, const float area, const pixel_rect_t &bounds,
+                                 const Shader &shader) {
+    constexpr pixel_rect_t NOTHING = {0, 0, -1, -1};
+    fill_triangle_shaded<S>(target, tri, area, bounds, NOTHING, shader);
 }
 
 /**

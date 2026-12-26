@@ -31,6 +31,11 @@ struct shadow_map_t {
     mat4f_t world_to_texel;    // world space -> texel x, texel y (texel (i, j) covers [i, i + 1) x [j, j + 1)), NDC depth
     std::vector<float> depth;  // size * size, row by row, NDC depth seen from the light, infinity where nothing is
     bool empty = true;         // nothing drawn since it was aimed, render_shadow_map() clears it first
+    // how big the light looks, the radius of its disc in radians: that of the light it was aimed with, but it can be changed at any
+    // time. the edges of shadows get wider with the distance from what casts them, 0 makes all equally sharp
+    float disc = 0.0f;
+    // which drawing depth has, render_shadow_map() gives every one another number. after changing depth by hand it has to be 0
+    uint64_t drawing = 0;
 };
 
 /**

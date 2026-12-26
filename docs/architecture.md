@@ -19,21 +19,25 @@ flowchart TD
         mesh --> tex["texture_build()<br/>render/texture.cpp: mip levels"]
         tex --> fit["fit_model_matrix(), fit_camera_distance()<br/>render/camera.hpp"]
         pano["hdr_load() or sky_build(): a panorama<br/>image/hdr.cpp, render/sky.cpp"] --> env["environment_from_panorama()<br/>render/environment.cpp: blurred for every roughness"]
-        fit --> soft["renderer_t::render_soft_shadows(), again when the light moves<br/>render/soft_shadows.cpp, soft_bounces.cpp"]
+        fit --> soft["renderer_t::render_soft_shadows(), again when the light moves<br/>render/soft_*.cpp"]
         env --> soft
     end
 
-    subgraph frame["Every frame: renderer_t::render_mesh(), render/renderer.cpp, renderer_detail.hpp"]
+    subgraph frame["Every frame: renderer_t::render_mesh(), render/renderer.cpp, renderer_detail.hpp<br/>first for what is solid, after the background once more for what is see-through"]
         smap["render_shadow_map(): depth seen from the light<br/>same pipeline, depth only"] -.->|shadows| setup
-        setup["frame setup<br/>MVP, normal matrix, lights"] --> vtx["vertex stage<br/>transform_vertices()"]
-        vtx --> walk["triangle walk<br/>walk_triangles(): reject, clip_triangle()"]
-        walk -->|1 thread| direct["direct_sink_t: draw right away"]
-        walk -->|n threads or msaa| bin["bin_sink_t: sort into 32 / 64 px tiles"]
-        bin --> tiles["draw_tile(): heaviest tiles first"]
-        direct --> fill["shade_and_fill(): facing, culling, bounds"]
+        setup["frame setup<br/>MVP, normal matrix, lights"] --> vtx["vertex stage, 8 at a time<br/>transform_vertices()"]
+        vtx --> walk["triangle walk, 8 at a time<br/>walk_triangles(): facing, culling, bounds, clip_triangle()"]
+        walk -->|1 thread, few layers| direct["direct_sink_t: draw right away"]
+        walk -->|n threads, msaa or many layers| bin["bin_sink_t: sort into 32 / 64 px tiles"]
+        bin --> tiles["draw_tile(): every thread its part of the picture"]
+        direct --> fill["shade_and_fill(): varyings, shader"]
         tiles --> fill
+        tiles -.->|many layers| visible["find_visible(): which triangle can be seen where<br/>render/visible_first.cpp"]
+        visible -.-> raster
         fill --> raster["fill_triangle_shaded()<br/>rasterizer/simd/triangle_shaded_avx2.hpp"]
         raster --> shade["shaders<br/>render/shading.hpp, pbr.cpp, texture_sample.hpp"]
+        shade -.->|see-through| layers["tile_layers_t: all layers of every pixel<br/>mix_layers(): from the farthest to the nearest<br/>render/layers.hpp, blended.cpp"]
+        layers -.-> samples
         shade -.->|msaa| samples[("4 color + depth samples per pixel<br/>msaa_buffers_t")]
         samples -.-> resolve["resolve_samples(): average color, closest depth"]
     end
@@ -42,10 +46,12 @@ flowchart TD
     env -.->|pbr| shade
     soft -.->|pbr| shade
     shade --> fb[("FB2 framebuffer + DB depth buffer<br/>rasterizer/Framebuffer/Framebuffer.hpp")]
+    layers -.-> fb
     resolve -.-> fb
     pano -.->|background| behind["renderer_t::render_background()<br/>where no mesh is"]
     soft -.-> behind
     behind -.-> fb
+    fb <-.->|pbr| shine["renderer_t::render_glow()<br/>the last step, render/glow.cpp"]
     fb --> png["-png: png_write()<br/>image/png.cpp, deflate.cpp"]
     fb --> ppm["-ppm: write_ppm_FB2()"]
     fb --> gtk["-gtk: cairo draws the buffer<br/>gtkui/ui.cpp"]
@@ -61,12 +67,13 @@ flowchart TD
 | `src/cpu_check.cpp` | Stops the program with a message on a CPU without AVX2 or FMA, before anything else of it runs. It is compiled for any x86-64 CPU |
 | `src/application.hpp` | Application state, `load_model()`, `rasterize_frame()`, `run_benchmark()` |
 | `src/obj_parser/` | Wavefront OBJ parser, written in C |
-| `src/gltf/` | glTF 2.0 loader: `.gltf` and `.glb`, their buffers, the node tree and materials, into what the OBJ path gives; and its JSON parser |
+| `src/gltf/` | glTF 2.0 loader: `.gltf` and `.glb`, their buffers, the node tree and materials, into what the OBJ path gives; skins, morph targets and animations (`gltf_animation.*`); and its JSON parser |
 | `src/render/material.*` | MTL parsing, finding texture files on disk, loading them |
 | `src/render/image_jobs.hpp` | Decodes and converts the images of a model side by side, for both loaders |
 | `src/image/` | Image decoders written from scratch: PNG with its own inflate, JPEG, TGA, PNM, Radiance `.hdr`; and the PNG encoder with its own deflate |
 | `src/render/texture.*`, `texture_sample.hpp` | Mipmapped textures and the AVX2 samplers |
 | `src/render/mesh.*` | Turns the parsed model into a render mesh; `mesh_load()` picks the loader by extension |
+| `src/render/animation.*`, `animation_detail.hpp` | Models that move: poses from clips, and the mesh in a pose |
 | `src/render/camera.hpp` | Orbit camera, view and projection matrices, fitting the model into view |
 | `src/render/renderer.*` | `renderer_t`: sets up a frame and picks the policy of the shade mode |
 | `src/render/renderer_detail.hpp` | The frame: vertex stage, clipping, binning, tiles, threads, the policies |
@@ -77,20 +84,28 @@ flowchart TD
 | `src/render/environment.*`, `environment_sample.hpp` | The light from all around for pbr shading: made from a panorama or a function, blurred for every roughness, and looked up for 8 directions at a time |
 | `src/render/panorama.*`, `panorama_sample.hpp` | Panoramas, the pictures of everything around that environments are made from and backgrounds show: computing one, taking the sun out, and looking up 8 directions at a time |
 | `src/render/sky.*` | The computed sky, its ground and its sun |
-| `src/render/pbr.*` | The physically based shader, its table of how much microfacets reflect, tone mapping |
+| `src/render/pbr.*` | The physically based shader and its table of how much microfacets reflect |
+| `src/render/tone.hpp` | Tone mapping: light of any brightness into colors of the screen, and back |
 | `src/render/renderer_pbr.cpp` | Compiles the pbr draws, in parallel with `renderer.cpp` |
+| `src/render/visible_first.*` | Finds out which triangle can be seen at every pixel of a tile before any of them gets its color |
+| `src/render/blended.*`, `layers.hpp` | Glass, smoke and everything else that is see-through: collects the layers of every pixel of a tile, sorts and mixes them |
+| `src/render/renderer_blended*.cpp` | Compile the draws of what is see-through, in parallel with `renderer.cpp` |
+| `src/render/glow.*` | How bright a pixel really is, kept in its alpha, and the glow around what is too bright for the screen |
 | `src/render/srgb.hpp`, `lanes.hpp` | Small AVX2 helpers: screen colors to linear light and back, masks for the last lanes |
 | `src/render/shadow_map.*` | Shadow maps: aiming one at the scene from a light |
-| `src/render/soft_shadows.*`, `soft_bounces.cpp`, `soft_shadows_detail.hpp` | Soft shadows in the light from all around, and the light that surfaces give each other |
+| `src/render/shadow_filter.*` | Looking a shadow map up for 8 pixels at a time, with edges that get softer the farther away what casts them is |
+| `src/render/soft_shadows.*`, `soft_directions.cpp`, `soft_ground.cpp`, `soft_bounces.cpp`, `soft_shadows_detail.hpp` | Soft shadows in the light from all around: on the meshes, where to look at them from, on the ground; and the light that surfaces give each other |
 | `src/render/soft_shadows_sample.hpp` | Looking both up for 8 pixels at a time |
-| `src/render/shading.hpp` | Lights in view space, Blinn-Phong, shadow lookups and the per-pixel shaders |
+| `src/render/shading.hpp` | Lights in view space, Blinn-Phong and the per-pixel shaders |
 | `src/render/thread_pool.*` | Persistent worker threads |
+| `src/render/tile_shares.*` | Which thread draws which tiles |
 | `src/render/cpus.*` | How many CPUs and cores the process may use |
 | `src/rasterizer/simd/triangle_shaded_avx2.hpp` | The rasterizer: exact edge functions, depth test, interpolation |
+| `src/rasterizer/simd/triangles8.hpp`, `vectors8.hpp` | Facing and pixel bounds of 8 triangles at once, and 8 vectors in and out of the registers |
 | `src/rasterizer/simd/lane_collector.hpp` | Putting pixels from several triangles next to each other |
 | `src/rasterizer/Framebuffer/` | `FB2` color buffer, `DB` depth buffer, PPM output |
 | `src/gtkui/` | The GTK4 window |
-| `src/rasterizer/openrast_rasterizer.hpp`, `simd/triangle_avx2.hpp` | The older flat-color path, used for the demo triangles without `-model` |
+| `src/rasterizer/openrast_rasterizer.hpp`, `simd/triangle_avx2.hpp` | The older flat-color path, used for the demo triangles without a model |
 | `examples/render_obj.cpp` | The smallest program that renders a model with the library |
 | `cmake/` | Templates for the installed CMake package, the pkg-config file and `openrast_version.h` |
 
@@ -132,7 +147,9 @@ their own thread to the C locale while they run (`uselocale()`).
    `normal_map_from_normals()` only applies `-bm`. `map_d` makes the material a cutout: its image goes into the alpha
    of the texture of `map_Kd` (a white one without `map_Kd`), resized to it by nearest texel, from the channel
    `-imfchan` names, else from the image's own alpha when it has one and from its brightness when it hasn't. Each
-   pair of color and alpha image is built once. Paths written on Windows still resolve: backslashes become slashes
+   pair of color and alpha image is built once. A `d` below 1, or without a `d` a `Tr` above 0, makes it
+   [see-through](#glass-and-smoke) instead (`material_t::blended`), `map_d` then says texel by texel how much. Some programs
+   write 1 into `Tr` for solid things, so that alone doesn't make them vanish. Paths written on Windows still resolve: backslashes become slashes
    and every path component is matched without regard to case (`find_file()`). Each texture is decoded by
    `image_load()`, which picks the decoder from the file's first bytes; TGA has no signature and is chosen by the
    `.tga` ending. Images with more than `IMAGE_MAX_PIXELS` pixels (as many as 8192 × 8192) or a side longer than 16384
@@ -178,10 +195,15 @@ their own thread to the C locale while they run (`uselocale()`).
      otherwise `surface_map_build()` puts the two together. Each image is decoded once. A material that only has
      `KHR_materials_pbrSpecularGlossiness`, the model of older files, is converted by `metallic_from_specular()`, texel
      by texel when it has textures.
+   - `KHR_materials_unlit` makes a material [unlit](#shading). Then its base color is all it has. The rest is there for
+     programs that don't know the extension, so those images don't even get decoded.
    - `alphaMode` `MASK` makes a cutout. glTF compares the factor's alpha times the texture's with `alphaCutoff`; the
      shaders only look at the texture, so the factor moves into the cutoff the texture gets (`alphaCutoff / alpha`).
      A material whose factor alone is below the cutoff is see-through everywhere, and its primitives are left out.
-     `BLEND` draws solid, with a warning.
+   - `alphaMode` `BLEND` makes it [see-through](#glass-and-smoke): how much of what is behind it a place hides is the alpha of
+     the factor times that of the texture and that of the vertex color. With a factor of 0 the primitives are left out.
+   - Skins, morph targets and animations make the model [move](#models-that-move). A program that doesn't ask for them gets the
+     model in the pose the file has it in.
    - The file can't make the loader take more than it may: more than `GLTF_MAX_TRIANGLES` triangles (2^25), three
      times as many vertices, or as many placements of primitives that add none, fail with a reason, since nodes and
      instances can place one mesh again and again.
@@ -209,6 +231,11 @@ their own thread to the C locale while they run (`uselocale()`).
    - Corners with the same position, normal, texture coordinate and material are merged into one render vertex.
      Vertices on hard edges, texture seams and material borders are split. With normal maps also where a texture is
      mirrored: there the two sides have tangent frames of opposite handedness, which can't be averaged.
+   - What is see-through goes to the end of the triangles (`mesh_t::blended_triangles` says how many they are), so solid
+     triangles and these can be drawn separately, and every vertex gets an alpha (`mesh_t::alphas`). A blended material only
+     counts when its alpha, a texel of its image or one of its vertices isn't solid: some programs call all materials blended.
+     These triangles never count as closed, their back faces show, and the ones that hide less than half of what is behind them
+     get `SIDE_NO_SHADOW`.
    - With normal maps every vertex gets a **tangent**: the direction in which u grows, averaged over its triangles by
      area and made perpendicular to its normal, plus the handedness in w. The bitangent, where v grows, is
      `w · cross(normal, tangent)` and is computed per pixel instead of stored.
@@ -222,9 +249,20 @@ their own thread to the C locale while they run (`uselocale()`).
      map at the end for the triangles without one. A texture carries the alpha cutoff of the material that uses it and
      its sampler (`texture_sampler_t`: what it shows past its edges, and whether its texels are squares up close). An
      image that materials use in different ways gets a copy for each of them, and a normal map has no cutoff. Averaging
-     thins out the alpha of thin things, so in the smaller levels of a cutout less and less would be solid;
+     thins out the alpha of thin things, so in the smaller levels of a cutout less and less would be solid (smoke has to get
+     thinner that way, and keeps it);
      `texture_keep_coverage()` counts the solid texels of level 0 and scales the alpha of every other level so that about
      the same share of it reaches the cutoff, as texture tools do with their "preserve alpha coverage" option.
+     Texels that can't be seen have a color too, often black or white, and averages and filters mix it into their neighbours:
+     leaves get a dark or a bright fringe that grows with the distance. So where the alpha counts, **`texture_keep_colors()`**
+     averages the smaller levels again with every color weighted by its alpha, and then goes back from the smallest level to
+     level 0 and gives each texel with an alpha of 0 the color that is next to it in the level below, filtered and
+     weighted by alpha as well. Coloring only the next texel would do for bilinear filtering, but the samples of anisotropic
+     filtering lie up to 8 texels away from the middle of a pixel. Exact would be to filter colors that are multiplied by their
+     alphas and to divide in the shader, which costs every pixel something. Leaves with 12 texels per pixel are 2.5 steps of
+     255 away from the truth on average with trilinear filtering, before it was 32 where what can't be seen is black and
+     53 where it is white. Maps of what glows and of the surface only get these colors when they are the image of the
+     color too, and textures whose alpha nobody looks at keep every bit.
      `texture_build()` builds the mip levels down to 1 × 1 (at most 16) with a 2 × 2 box filter. All levels live in one
      array; `level_offset`, `level_width` and `level_height` hold 16 entries each, so the sampler can look up the level
      of 8 pixels with two AVX2 registers.
@@ -233,6 +271,64 @@ their own thread to the C locale while they run (`uselocale()`).
 
 For programs that use the library, `mesh_load()` does steps 1 to 3 in one call, for either format by the file's
 extension; `mesh_load_obj()` reads OBJ whatever the name.
+
+## Models that move
+
+A glTF file can say how its model moves. Clips turn, move and scale the nodes of its tree, and everything below them goes along.
+The vertices of a **skin** follow several nodes, its bones, each vertex some of them and more or less. **Morph targets** say
+where vertices go when something bends the shape, and by how much of each target is a number that clips change too.
+
+The renderer knows nothing about all this. A mesh is always in one pose, and `renderer_t::pose_mesh()` puts it into another one:
+
+```mermaid
+flowchart LR
+    file["glTF file"] -- "mesh_load()" --> mesh["mesh_t"] & animation["animation_t"]
+    animation -- "animation_rest(),<br>animation_sample()" --> pose["pose_t"]
+    pose -- "pose_mesh()" --> mesh
+    mesh -- "render_mesh()" --> picture["frame"]
+```
+
+**Loading.** With an `animation_t` to fill, `mesh_load()` leaves every vertex where the file has it instead of moving it into the
+scene. `mesh_build()` does its work there: which triangles belong together, which way they face, normals and tangents don't depend
+on the pose. Then `animation_bind()` keeps the unbent positions, normals and tangents, and ties them to what moves them. Every
+primitive a node places is a **part** (`animation_part_t`) with a node, a skin or morph targets. A part has one material, so its
+vertices and its triangles stay next to each other in the mesh, also when see-through ones go to the end.
+- The nodes are sorted so that parents come before their children. One pass from the first to the last finds where all of them are.
+- A vertex keeps its 8 strongest bones (files can name 16), in as few numbers as the part needs: 1, 2, 3, 4 or 8 for each vertex.
+  Their weights add up to 1.
+- Of a morph target only the vertices that it moves are stored, sorted by their number. A face with 50 expressions costs little
+  that way, each of them only moves a few places.
+- Something wrong with a skin, a target or a clip only costs the movement. A warning says what is left out, and the model still
+  shows.
+- When nothing in the file can move, `animation_t` stays empty and the vertices go where they belong, as without asking for it.
+
+**A pose** (`pose_t`) has the translation, rotation and scale of every node and the weights of the morph targets.
+`animation_sample()` looks up where a clip has them at some moment. Between two keys values change at once (`STEP`), in a straight
+line (`LINEAR`; rotations at an even speed the shorter way around) or along a curve (`CUBICSPLINE`). Several clips can play at
+once when they move different things, `animation_together()` says which do. `pose_mix()` gives a pose between two others, from
+walking to running for example, and a program can also turn a head or open a door itself.
+
+**The mesh in a pose** (`posing_t`). First the matrices, in double from the top of the tree down, then the vertices and after them
+the triangles, 1024 at a time on all threads:
+- What only moves with a node gets one matrix. What has bones gets the average of their matrices, by how much the vertex follows
+  each of them, computed two columns at a time. Before that the morph targets with a weight other than 0 move its vertices.
+- Normals turn with the cofactors of the matrix, here simply the cross products of its columns. They stay at right angles to the
+  surface that way, also where bones squeeze or stretch it, and there is no matrix to invert.
+- Tangents move like directions in the surface and are made perpendicular to their normal again.
+- Face normals of what bends come from the corners where they are now. When the file has no normals the surface is flat, and
+  they are also the normals of its vertices. For that every triangle of such a part has three vertices of its own.
+- A node or bones that mirror turn a part inside out. Its triangles are wound the other way round then, so that their front is
+  still their outside. For a skin the majority of its bones decides.
+- What only moves stays as closed as it was, and its back faces can be [left out](#facing-and-culling). What bends can turn inside
+  out here and there, so its back faces count as visible, unless the material is one-sided.
+
+The same pose gives the same bits with any number of threads, and the pose at rest gives back exactly the mesh that was loaded.
+It takes 0.25 ms on one thread and 0.1 ms on four for the 34,000 vertices of a robot with 18 bones (BrainStem of the glTF
+sample models).
+
+**In the program** a model plays its animation in the window, and `-time` picks a moment of it for a picture. The camera and the
+floor fit to all of the movement: `fit_model()` looks at up to 64 moments. The shadow map is drawn again for every pose. Soft
+shadows take longer than a frame, so there are none while the model moves, and they come back when it stands still.
 
 ## A frame
 
@@ -250,21 +346,30 @@ matrix inverse. A model matrix can also mirror. Then front faces go around the o
 
 ### Vertex stage
 
-`transform_vertices()` runs once per vertex, not per triangle corner, and stores its results in `render_scratch_t`,
-which is kept between frames so a frame doesn't allocate:
+`transform_vertices()` runs once per vertex, not per triangle corner, 8 vertices at a time, and stores its results in
+`render_scratch_t`, which is kept between frames so a frame doesn't allocate:
 
-- **Clip coordinates** and an **outcode**: one bit for each frustum plane the vertex is outside of, and one for each
+- An **outcode** from the clip coordinates: one bit for each frustum plane the vertex is outside of, and one for each
   side of the **guard band**, which is four times as far from the center as the screen edges (NDC x, y in [−4, 4]).
-- **Screen coordinates**, unless the vertex is behind the near plane: x and y in pixels, **snapped to 1/16 pixel**
-  (`snap_to_subpixel()`), NDC z for the depth test and 1 / w for perspective correction.
+- **Screen coordinates**: x and y in pixels, **snapped to 1/16 pixel** (`snap_to_subpixel()`), NDC z for the depth test and
+  1 / w for perspective correction. Behind the near plane or outside the guard band x is infinite instead, which tells the next
+  step that this triangle has to be clipped.
 - **View-space normals**, when the shading mode needs them, and **view-space tangents** for normal maps.
 - **Shadow map coordinates**, with shadows: texel x, y and depth as the light sees the vertex (see [Shadows](#shadows)).
 
-With several threads the vertices are transformed in blocks of 4096.
+With several threads the vertices are transformed in blocks of 4096. Clipping needs the clip coordinates of a few corners once
+more and computes them again, one by one, so both ways have to do the same steps in the same order to get the same numbers to
+the bit.
 
 ### Rejecting and clipping
 
-`walk_triangles()` goes through the triangles in mesh order:
+`walk_triangles()` goes through the triangles in mesh order, 8 at a time (`look8_t`). It loads their 24 corners and finds out for
+all of them at once which side is seen, whether that is hidden and which pixels they can cover, see
+[below](#facing-and-culling). In a model with many triangles most of them end here: they show their back, or they are so small
+that they lie between the centers of the pixels. The others go on one by one.
+
+When one of the 8 has a corner at infinity, or when some vertex of the mesh is beyond the far plane, their outcodes are looked at
+one triangle after the other (`walk_one_by_one()`), as are those that are left over at the end:
 
 - If all three vertices are outside the same frustum plane, the triangle can't be visible and is skipped.
 - If any vertex is behind the near plane or outside the guard band, `clip_triangle()` clips it in clip space with
@@ -282,11 +387,16 @@ are drawn. The far plane is at 100 and the model fits in a unit sphere, so this 
 
 ### Facing and culling
 
-`shade_and_fill()` computes the triangle's area from the snapped corners in double (`triangle_area_exact()`). On the
-1/16 grid that is exact, so the facing is never wrong, even for slivers. Triangles without area are dropped, and so are
-those whose side is hidden (`is_hidden()`). Otherwise `facing` is +1 or −1 and multiplies the normals, which gives
-two-sided lighting: an open model seen from inside is lit on the side you see. It is a multiplication and not a branch
-because the facing is random from one triangle to the next and a branch would mispredict.
+The area of a triangle says which side is seen. `visible_bounds()` computes it from the snapped corners in double
+(`triangle_area_exact()`). On the 1/16 grid that is exact, so the facing is never wrong, even for slivers. For 8 triangles at
+once there is only room for floats (`triangle_areas()`), and the product of two of them doesn't always fit into a float. But what
+is missing does, and a fused multiply-add gives it exactly. With that added to the difference of the two products the sign is
+right however close they are. An area that is off in its last bits says so, and is computed in double when its triangle gets
+drawn.
+
+Triangles without area are dropped, and so are those whose side is hidden (`is_hidden()`). In `shade_and_fill()` `facing` is then
++1 or −1 and multiplies the normals, which gives two-sided lighting: an open model seen from inside is lit on the side you see.
+It is a multiplication and not a branch because the facing is random from one triangle to the next and a branch would mispredict.
 
 Which sides are hidden is decided once per call (`hide_sides()`). With `CULLING_AUTO` these are the sides one-sided
 materials don't have, and the back faces of closed pieces without cutouts, as long as no vertex is in front of the near
@@ -297,9 +407,9 @@ pixels at outlines do change: where a front and a back face meet, snapping moves
 with them, so the back could win. Those single pixels in the wrong color are gone. With `CULLING_ON` every back face
 is dropped, whatever is known about it.
 
-`triangle_pixel_bounds()` then finds the pixels whose centers can be inside the triangle, clamped to the screen or the
-tile. Tiny triangles often cover no pixel center at all and end here. With MSAA it looks for pixels with any sample
-inside, which reach up to 6/16 pixel further.
+`triangle_pixel_bounds()`, or `pixel_bounds8()` for 8 triangles, then finds the pixels whose centers can be inside the triangle,
+clamped to the screen or the tile. Tiny triangles often cover no pixel center at all and end here. With MSAA it looks for pixels
+with any sample inside, which reach up to 6/16 pixel further.
 
 ### Rasterizing
 
@@ -318,8 +428,22 @@ vertex: no gaps, no pixel drawn twice. That is what "watertight" means in the RE
 checks it on jittered grids and fans around shared vertices.
 
 **Depth first.** Rows are walked in blocks of 8 × 8 pixels. For each row of 8 the coverage mask comes from the three
-edge values; then z is interpolated (NDC z is linear in screen space) and compared with the depth buffer, using masked
-loads and stores so pixels outside the triangle are never touched. Only pixels that pass the depth test are shaded.
+edge values; then z is interpolated (NDC z is linear in screen space) and compared with the depth buffer. Only pixels
+that pass the depth test are shaded.
+
+**Whole blocks.** About half of the box around a big triangle is empty, and most of the rest is far away from its edges. So
+for triangles from 48 px, or 16 px with MSAA, `classify_block()` first looks at the four corners of a block of 8 × 8 pixels.
+An edge function is linear, so that says on which side of an edge the whole block is, and in double it is exact. A block on
+the outer side of an edge is skipped at once. One on the inner side of all three doesn't need the test for every row, which
+saves something where edge values are computed in double or for every sample. Frames of boxes, walls and floors take 5 to 19 %
+less time that way, together with the tiles such triangles are [left out of](#threads).
+
+**Writing 8 pixels.** Few triangles cover all 8 pixels of a row, the others must stay as they are. AVX2 has stores with
+a mask for that, but AMD's CPUs take 12 cycles for one (Zen 3 and Zen 4), Intel's a single one. So `store_lanes()` in
+`src/rasterizer/simd/stores.hpp` loads the 8 pixels, exchanges those that passed and writes all of them. That only works
+when no other thread uses the pixels next to the triangle, so `fill_triangle_shaded()` gets told which ones belong to
+this thread: the tile, or the whole picture. Where the last block of a row would reach out of it, all blocks of the
+triangle start further left. Only tiles less than 8 pixels wide, at the right edge of a picture, still need the masks.
 
 **Cutouts.** A shader that declares `CUTOUT` can leave out pixels after the depth test: for a triangle whose texture
 is a cutout, `fill_triangle_shaded()` runs its own copy of the pixel loop (`fill_triangle_core()` with `Cut`), which
@@ -361,16 +485,18 @@ center (see the comment on `EXACT_FLOAT_EXTENT`).
 
 **Cheaper edge values.** Up to `OFFSET_EDGES_EXTENT` (160 px) every edge value fits a float exactly, so
 `center_offset_edges_t` evaluates the edges once at the pixel center and adds the exact change to each sample; bigger
-triangles evaluate each sample on its own (`per_sample_edges_t`). And for triangles from 16 px, `classify_block()` first
-tests the corners of the rectangle around all samples of an 8 × 8 block, exactly in double: a block entirely outside
-is skipped, a block entirely inside needs no per-sample edge values at all. Depth is interpolated at the pixel center
-plus a constant per sample, so a sample's depth doesn't depend on which of these ways was taken.
+triangles evaluate each sample on its own (`per_sample_edges_t`). And `classify_block()` takes the corners of the rectangle
+around all samples of an 8 × 8 block, so one that is entirely inside needs no per-sample edge values at all. Depth is
+interpolated at the pixel center plus a constant per sample, so a sample's depth doesn't depend on which of these ways was
+taken. The center can be outside of a triangle, and when that is as thin as a hair the depth there is a huge number of which
+rounding leaves little; so a sample is never taken to be nearer than the nearest corner.
 
 **Shaded once per pixel.** Like MSAA on a GPU, the shader runs once for the 8 pixels and its color is stored in every
 sample that passed the depth test. It runs at the pixel center when the triangle covers it, so the inside of a triangle
-looks exactly like without MSAA, otherwise at the first sample that passed. A GPU would extrapolate to the center
+looks exactly like without MSAA, otherwise at the first sample it covers. A GPU would extrapolate to the center
 there; for a thin triangle seen at a steep angle, perspective division makes such extrapolated values run off far
-outside the triangle's range.
+outside the triangle's range. Whether that sample is hidden behind something doesn't matter: the color a triangle gives
+a pixel is the same whatever has been drawn before.
 
 **Smooth edges of holes.** The holes of a cutout aren't edges of triangles, so coverage per sample says nothing about
 them. Testing the texture's alpha once per pixel would keep or drop all 4 samples together and leave the holes with
@@ -414,7 +540,10 @@ pixel loop without virtual calls.
 - **Textured**: the texture times the surface color (`Kd`, or the vertex color), lit per triangle or per pixel.
   `texture_sample_trilinear()` takes the mip level from the derivatives: log2 of how many texels one pixel step covers,
   along the screen axis where that is more. It samples the two levels around it bilinearly and blends them. Nearest
-  and bilinear filtering are there for comparison.
+  and bilinear filtering are there for comparison. The 8 pixels are next to each other, so nearly always they need the same
+  two levels, and none of their texels lies past an edge. Then the size of a level is one number instead of eight, nothing has
+  to wrap around, and the texels of the lower row are just one row further on than those of the upper one
+  (`blend_in_level()`). All other places go to `blend_around()`, which is right everywhere and gives the same bits.
 - **Anisotropic filtering**: a pixel covers an ellipse of the texture, long and thin where the surface is seen at a
   grazing angle. Trilinear picks its level for the long axis and so blurs along the short one too.
   `texture_anisotropy()` measures both axes from the same derivatives and gives the long one N = long / short
@@ -437,6 +566,11 @@ pixel loop without virtual calls.
   without the normal map. Seen from behind, the normal, the tangent and the handedness all flip with the facing.
 - **Normals**: the view-space normal as a color, without normal maps. For a mesh with cutouts
   `normals_cutout_policy_t` carries the texture coordinates as well, to cut the same holes.
+- **Unlit surfaces** (`surface_t::unlit`) look like their base color, with every kind of shading but the normals: pictures
+  that have their light already, as those of scans, labels, painted shadows. They run through the same pixel loops as the
+  others, only their light is another one: 1 from everywhere, and no lamps (`plain_light()`). Which one it is gets decided
+  once per triangle, and only in meshes that have such surfaces (`frame_t::unlit`). In flat shading a mesh without textures
+  has one color per triangle, so an unlit one has that too.
 
 `pack_rgb()` clamps the result to [0, 1] and turns NaN into 0 before converting it to bytes, since converting NaN to
 an integer is undefined behavior.
@@ -479,7 +613,8 @@ a bit more than half the time.
   down in the corners. Finding the texel of a direction takes some additions and one division, no trigonometry and no choice
   between the six sides of a cube. A border of one texel around each version has the texels from across its edges, so
   bilinear filtering works there as everywhere. Texels take 4 bytes: 9 bits per channel and an exponent for all three
-  (RGB9E5), enough for the sun and for shadows.
+  (RGB9E5), enough for the sun and for shadows. Without a map for its roughness a material needs the same versions for all
+  pixels, and only one when its roughness is exactly that of a version, as with 0 and 1.
 - **Where it comes from**: `environment_studio()` computes three lamps and a room from formulas,
   `environment_from_panorama()` takes a picture of everything around, from a file (`hdr_load()`) or computed (`sky_build()`,
   see [the sky](#the-sky)). The sharp version takes at least 2 × 2 samples per texel, more for big panoramas, so that a sun
@@ -496,6 +631,11 @@ a bit more than half the time.
 - **Tone mapping**: light has no upper end, a screen has. After the exposure `tone_map()` leaves colors up to about 0.8 as
   they are, so a base color looks like it was chosen, and squeezes everything brighter into what is left, with less and
   less color. It is the PBR neutral tone mapper of the Khronos group.
+- **Unlit surfaces** leave all of that out, also the exposure and the tone mapping: the texture times the color, in linear
+  light as glTF wants it, and straight to the screen. A texel that isn't filtered comes out as the same byte. They are never
+  brighter than the screen, so white ones don't glow, and `-metallic` and `-roughness` don't change them. A mesh that has
+  some is drawn with `pbr_shade_some_unlit()`, which asks each time and calls `pbr_shade()` for the others. All other meshes
+  go to `pbr_shade()` directly (`pbr_frame_t::shade`).
 
 A white surface in white surroundings has to vanish, whatever its roughness and whether it is a metal or not; the tests check
 that along with a second version of the shader in double precision, written from the formulas.
@@ -540,25 +680,60 @@ A shadow map is the depth of the scene as one directional light sees it. `shadow
 casts shadows (the viewer uses the unit sphere the model is fitted into) and stores the matrix from world space to
 texels. `renderer_t::render_shadow_map()` draws meshes into it with the same vertex stage, clipping, binning, threads
 and rasterizer as a frame, but with a shader that has no color (`depth_only_shader_t`): the fill loop stops after
-the depth test and store. It skips the back faces of closed pieces, unless the near plane of the map cuts through the
+the depth test and store. Where several surfaces lie behind each other the nearest come first, see
+[Every pixel once](#every-pixel-once). It skips the back faces of closed pieces, unless the near plane of the map cuts through the
 mesh. That changes no shadow: a ray from the light enters a closed surface through a front face before it can reach a
 back face, so the nearest depth always belongs to a front face. Pieces with cutouts are drawn with both sides, since the
 light can come in through a hole, and with `depth_cutout_policy_t`, which cuts the holes into the map (always
 trilinear). One-sided materials cast shadows with both sides: what isn't drawn from behind is still in the way of the
-light.
+light. A depth map only knows light and shadow, nothing in between, so what is see-through casts a full shadow where it hides at
+least half of what is behind it, and none elsewhere: its texture has a cutoff for that too.
 
 When `render_settings_t::shadows` is set, the vertex stage gives every vertex 3 more varyings, its texel x, y and
 depth in the map. They are affine in world space, so with perspective-correct interpolation they are exact at every
-pixel. `shadow8_t` then compares each pixel's depth with the 4 texels around it, counts the ones outside the map as
-lit and blends the 4 results bilinearly (percentage-closer filtering): a shadow edge becomes a soft step one texel
-wide instead of a stair of texels.
+pixel. How much of the light gets to that place is what `shadow8_t` finds out (`src/render/shadow_filter.*`).
 
-The map stores flat steps where the surface is tilted, so a surface would shadow itself in stripes (shadow acne).
-Two things prevent that: before the vertex is projected into the map it moves 1.5 texels along its normal, toward the
-side that faces the light, and the comparison allows one texel of depth. The offset along the normal grows with the
-texel size and keeps surfaces clean that the light only grazes, where a depth bias alone would have to be so large
-that shadows come loose from the objects that cast them (peter panning). The tests render planes at many angles and a
-sphere at several map sizes and check that no lit pixel gets darker.
+The sun is a disc, half a degree wide. Near the edge of a shadow one part of it looks past the thing that casts the
+shadow and the rest is hidden, and the farther away that thing is the wider this edge gets: the shadow of a pole is sharp at
+its foot and soft at its top. Seen from a pixel the disc (`shadow_map_t::disc`) is the end of a narrow cone. In the map the
+cone covers a circle of texels, a small one for things nearby and a big one for those far away. Every texel in it hides the
+light or doesn't, and the share of those that don't is the share of the light that arrives (percentage-closer filtering).
+Finding the right circle takes two steps:
+
+1. How far away is what hides the light? Every texel in the way gets a circle as big as the cone is at its depth. Those
+   whose circle reaches the pixel are counted, the smaller the circle the more, for an average distance.
+2. The cone at that distance has one circle for all of them, and in there the open and the blocked texels are counted. Where
+   the surface itself comes nearer to the light within the circle, only what is in front of that is in the way.
+
+No circle gets smaller than 1.5 texels, or edges would show the texels as stairs, and texels at its rim count in part, so that
+nothing jumps when a pixel moves. Things so close that their circle would be smaller are kept apart from the others: their
+share is counted in a circle of exactly that size, the wide circle leaves them out, since nobody knows what is behind them, and
+the two results are multiplied. So the foot of a wall stays sharp in the soft shadow of a roof high above it. Without a disc only
+that smallest circle is left, and all edges are equally sharp.
+
+Compared with the average of 64 sharp shadows from all over the disc, the light at the edges of the shadow that a knot throws onto
+the ground is off by 0.02 on average, where 1 is all of the light. A single circle for everything that is far away is too simple
+where things at very different distances hide the light together: for a torus full of holes it is 0.02 to 0.06.
+
+A circle can have a radius of 192 texels, that is more than 100,000 of them. So there are six copies of the map, each with a
+quarter of the texels of the one before, and a circle is looked up in the first one in which its radius is at most 7. A
+texel of a copy is one of the map and not an average, because halfway between a near and a far thing there is nothing that could
+hide any light. Which one it is changes from cell to cell, and together they take every row and every column of the map equally
+often, so that a thin wire doesn't fall between them.
+
+**Most pixels aren't near any edge**, and `shadow_search_t` tells them so. It knows for every cell of 8 × 8 texels what is around
+it: the nearest and the farthest depth in all circles that a pixel there could have, and two parallel planes with everything
+between them that the smallest circle can see. A surface that is tilted against the light is deep, but close to such a plane.
+One look at that is enough for about 9 of 10 pixels: nothing is in the way, or everything. `shadow_at_edges()` gets the others.
+Most of them only need a look at smaller or bigger cells or at the 4 × 4 texels around them, for all 8 at once, and in the picture
+of a knot on a floor 1 of 150 pixels takes the two steps above. All of this is made anew when the map gets another drawing
+(`shadow_map_t::drawing`), for 1024 × 1024 texels in about 0.3 ms with 4 threads.
+
+The map stores flat steps where the surface is tilted, so a surface would shadow itself in stripes (shadow acne). Two things
+prevent that: the place that is looked up lies 2 texels off the surface, along its normal and on the side that is seen, and the
+comparison allows one texel of depth. The texels of the smallest circle are less than 2 texels away, so a flat surface is never in
+its own way, however little the light grazes it. A depth bias alone would have to be so large there that shadows come loose from
+the objects that cast them (peter panning). Surfaces that are turned away from the light are dark without a look at the map.
 
 The shadow only blocks the light the map was made for: the shaders keep that light apart from the others and
 multiply its diffuse and specular terms by how lit the pixel is. In pbr shading only that light is dimmed, what comes
@@ -573,32 +748,48 @@ places don't see all of it: not the inside of a fold, not the ground below the m
 surface, which sends some light of its own color. Both stay the same however the camera moves, so `soft_shadows_t` has
 them for the whole scene, and they are only computed again when a mesh or the light moves. `soft_shadows_aim()` prepares
 that, `renderer_t::render_soft_shadows()` does it, all at once or a part per frame: while the sun of the viewer moves, the
-pictures keep coming, with the soft shadows of a moment ago.
+pictures keep coming, with the soft shadows of a moment ago. A model that moves gets [quick ones](#quick-soft-shadows) for every
+frame, and fine ones when it stops.
 
-Five stages (`soft_stage_t`) come one after the other. The first two are in `src/render/soft_shadows.cpp`, those for the
-bounced light in `src/render/soft_bounces.cpp`:
+Five stages (`soft_stage_t`) come one after the other. The first two are in `src/render/soft_shadows.cpp`, with the
+directions in `soft_directions.cpp` and the ground in `soft_ground.cpp`, those for the bounced light in `soft_bounces.cpp`:
 
 1. **Places** (`soft_find_places()`). What is stored are the points of a grid, 64 along the longest side of the scene. Only
    those count that a surface looks up, 25,000 for a knot, and each stands for the middle of the places that do, with the
    average of their normals. When surfaces that face different ways look up the same point, a floor and what hangs above it or
    the sides of a corner, up to three groups of them get a place each: in the middle between them there is a light that
-   none of them has.
-2. **Directions** (`soft_add_directions()`). 256 of them, close together where the environment is bright and further apart
-   where it is dark, each for about the same amount of light. For each the scene is drawn into a depth map of 256 × 256
-   texels, as for a shadow map, and every place looks up what is between it and the light. A direction stands for a small
-   cone, not for a ray: 13 looks into the depth map find out how far away the things in the way are, which says how wide
-   the cone is there, and 12 more how much of it they cover. That makes 256 directions look like thousands. Depth maps this
-   coarse could make a surface seem to be in its own way, so only what lies above its plane counts for the light from its
-   front. Most triangles are smaller than a texel here, `draw_opaque()` tests 8 of them at a time.
+   none of them has. Sides of triangles that never get drawn don't look up anything (`hide_sides()`): the backs of glTF's
+   one-sided materials and those of closed parts. Other backs come last (`prefer_fronts()`): most models are solid things
+   whose triangles only aren't joined everywhere, and in a thin board the inside of the bottom looks up the same points as
+   the top. The threads take parts of the triangles and add their pieces up by cells of the grid (`find_users()`), then they
+   put together what the parts found, one layer of points each and always in the order of the parts.
+2. **Directions** (`soft_add_directions()`). 128 of them, close together where the environment is bright and further apart
+   where it is dark. `soft_pick_directions()` cuts the sphere in two where that brings its light closest to the middles of
+   both parts, then the part where another cut helps the most, and so on. A direction is the middle of the light in its part
+   and stands for all of it, so together they give a surface what the environment does. The sphere consists of rows of cells
+   around a slanted axis: around an upright one a whole row of directions would get past the edge of a table at the same time.
+   For each direction the scene is drawn into a depth map of 256 × 256 texels, as for a shadow map, and every place looks up
+   what is between it and the light. That stands for a cone, not for a ray: 7 looks into the depth map find out how far away
+   the things in the way are, which says how wide the cone is there, and 6 more how much of it they cover. So 128 directions
+   look like thousands. Depth maps this coarse could make a surface seem to be in its own way, so only what lies above its
+   plane counts for the light from its front. Most triangles are smaller than a texel here, `draw_opaque()` tests 8 of them at
+   a time.
 3. **Sides** (`soft_find_sides()`): what the surfaces in every cell of the grid look like, separately for the six sides they
-   can face: a piece of a plane with the average of their colors, the light they give off, and the light of the lamps.
-4. **Hits** (`soft_find_hits()`): 64 rays from every place, from cell to cell until they meet a side that faces them. Each
-   is followed once, the bounces only need to know where it ended. The places of a cube of 3 × 3 × 3 have different rays.
+   can face: a piece of a plane with the average of their colors, the light they give off, and the light of the lamps. The
+   triangles are cut exactly at the borders of the cells (`walk_cells()`). The plane ends where the surfaces do, and where
+   they only cover a part of it, that share of the rays meets it (`covered_by()`). So a tube that is thinner than a cell
+   gives as much light as a thin tube, not as much as the cells it runs through. Unlit surfaces count as dull ones in their
+   base color: they give back what light they get, or everything next to them would be too dark. But they give off none,
+   though they are as bright in a dark room as in the sun, or a white label would light up the room.
+4. **Hits** (`soft_find_hits()`): 64 rays from every place, from cell to cell until they meet a side. Each is followed once,
+   the bounces only need to know where it ended. The places of a cube of 3 × 3 × 3 have different rays. A point of the grid
+   that sees the back of a surface mostly lies in something, so backs count a tenth of what fronts do. For a place that is
+   looked up from behind a surface, as in a lampshade or a pipe, it is the other way around (`counts_for()`).
 5. **Bounces** (`soft_bounce()`): every side gives back its color times the light it gets, the places add up what their rays
    bring, and that light goes into the next round. By default there are 4 rounds. Each of them brings about the same share of
    what the one before it brought, so the last one gets multiplied by what an endless row of them would add up to.
-   It also takes the average with its neighbors, which have other rays. That removes the noise that is left of 64 rays, less so
-   where something bright is close.
+   It also takes the average with its neighbors, which have other rays, but not with those inside of a wall. That removes the
+   noise that is left of 64 rays, less so where something bright is close.
 
 What is stored of a place isn't one number, since a wall next to it takes light from the surfaces that face it and none from
 those that face away. It is the share of the light that gets there for any normal n as `a + b · n`, 4 numbers, fitted to the
@@ -612,19 +803,68 @@ that is bright for surfaces facing up doesn't light up the wall next to it.
 - **Looking it up**: `pbr_shade()` knows where in the world a pixel lies, and looks a step of the grid in front of the
   surface, so that points behind it don't count. The other ways of shading have no light from all around, and no use for it.
 - **The ground** has two squares of values instead, a fine one around the scene and a wide one with the far ends of the
-  shadow, which fade into each other and into the open ground. `render_background()` takes them away from the ground of a
-  panorama. A floor that is a mesh finds them too: triangles that lie on the ground and face up are a part of it, whichever
-  mesh they are in. Light that comes from below comes from the ground, so there is less of it above its shadow. That is
-  why the directions from above come first.
+  shadow, which fade into each other and into the open ground. They don't look around in the depth maps, each value is one look
+  into a picture of the whole shadow. In it every texel of the depth map throws a shadow as wide as the cone is where it meets
+  the ground (`throw_shadow()`): it goes into one of 7 pictures, each with half as many cells along both axes as the one before,
+  or partly into the next one, and then each of them gets added to the finer one before it, blended between its cells. So a
+  wide shadow takes no longer than a sharp one, and it has no noise. `render_background()` takes the values away from the ground
+  of a panorama. A floor that is a mesh finds them too: triangles that lie on the ground and face up are a part of it, whichever
+  mesh they are in. It can lie a bit lower than that, as the program's own does: corners are rounded to 1/16 pixel, so two
+  surfaces at the same height would show through each other. Light that comes from below comes from the ground, so there is
+  less of it above its shadow. That is why the directions from above come first.
+- **Light on the ground** comes from the same sides. 128 × 128 places on it send out rays, and only to the part of what is
+  above them that the box around the scene covers: 128 each below the grid, 64 around it. They lie a step of the grid apart
+  below the scene and further and further apart beyond that, the last ones infinitely far away, so there is no border to be
+  seen.
+  Each place takes the average with the 8 around it, which have other rays, and then with those 2 steps away. That takes the
+  noise out of the light of thin tubes and small lamps, which only few of the rays hit. In the first one the middle counts
+  twice along both axes: then a row of places counts 1 2 2 2 2 2 1 in both together, instead of 1 1 2 1 2 1 1, which would
+  leave stripes one place wide. Two things must not get lost in the averages.
+  Right next to a lamp the light is another one a step further, so the first average only takes places that are closer than
+  what gives the light. And things that stand on the ground have a shadow at their foot, so the second one only takes places
+  that are closer than half of the distance to everything they see. Far away the light falls off with the 4th power of the
+  distance, and the average of places far apart would be too bright, so it is the average of the light without that falloff.
+  A place under a box that stands on the ground only sees the backs of its walls, and counts next to nothing there, so the
+  ground is as bright right next to a wall as a step away from it.
+  These rays start between the points of the grid and go anywhere, so the cells on their way aren't known beforehand. But
+  they all go up, in one of four directions. For each of these every cell knows how far it is free, as the biggest cube
+  without a surface that begins there (`soft_free_ways()`), and 8 rays at a time jump from cube to cube (`look_up()`).
+- **Light from the ground**: it gives back what it gets from the sides too, from the place a ray meets: as large a part of
+  it as the light from the lower half of the environment is of all the light on level ground. The ground of a panorama gets
+  as much brighter as it gets more light.
 - **The same bits**: threads add up whole numbers, and lists of what they found are put together in the order of the
   triangles. So the result doesn't depend on how many threads there are and how the work is split over frames.
 
 It is not exact. Compared with a path tracer, which follows hundreds of random light paths from every pixel, the light from
-around is up to 1.5 % off on average for models that stand in the open, and what surfaces give each other 2 to 6 % in rooms
-with colored walls. Folds much smaller than the cells of the grid get no soft shadow, that is what occlusion maps are for.
-Where walls without any thickness meet, a little light gets around their edges, because the light is tested some way off the
-surface. Deep in a building, where less than a hundredth of the light gets to, that can be half as much again. A floor on
-the ground only gets the light from around, nothing from the surfaces above it.
+around is up to 1.5 % off on average for models that stand in the open, what surfaces give each other about 2 % in rooms with
+colored walls and 6 % with a small lamp right below the ceiling, and what they give the ground up to 5 %. The light of a tube
+that is only half as wide as a cell can be a fifth too bright there. Folds much smaller than the cells of the grid get no soft
+shadow, that is what occlusion maps are for. Where walls without any thickness meet, a little light gets around their edges,
+because the light is tested some way off the surface. Deep in a building, where less than a hundredth of the light gets to,
+that can be half as much again. A floor on the ground gives back light in the color of the ground, not in its own.
+
+#### Quick soft shadows
+
+What a model needs for every frame of its animation may only take some milliseconds. With `SOFT_SHADOWS_QUICK` the grid has 40
+points along the longest side of the scene instead of 64, the depth maps have 128 × 128 texels, the squares of the ground a quarter
+of the values, and 32 directions are enough. The parts of the meshes that the threads take in the first stage are smaller, so that
+none of them has to wait for another one.
+
+Following the bounced light would take longer than everything else, so there is a guess instead (`soft_guess_bounces()`). It
+doesn't ask which surface is in the way at a place, only how much of the view surfaces fill there, which the second stage finds out
+on its way. About 1024 pieces, spread evenly over all surfaces, stand for the whole model: their colors, the lamps among them and
+the light they get. A surface sees all others as much as they see it, so the average of the light the pieces give back, weighted by
+their area and by how much of their view others fill, is what a surface in the way gives on average. The share of it that goes on to
+the next bounce is an average of the same kind. Then the light at a place is that average times what is in the way there. The ground
+gets the light of the pieces that face down, where they are in its way.
+
+In a closed room whose walls all look the same this is exact. Elsewhere it is about as bright as it should be in folds and below
+things, but the light has the same color everywhere. All in all the light on the surfaces of animated models is 7 % off then instead
+of 5 %, and that on the ground 2 % instead of 0.8 % (the root of the mean square, compared with rays).
+
+The window and the benchmark compute them for every new pose (`update_soft_shadows()` in `src/application.hpp`). A model that has
+stopped keeps the quick ones until the fine ones are done, over several frames. When they take longer than 33 ms for 5 frames in a
+row, the window leaves them out as long as the model moves: an animation that stutters would be worse.
 
 ### The background
 
@@ -643,10 +883,11 @@ subtracts the 4 % every surface mirrors: the sky isn't a surface.
 - **The ground** (`ground_t`): below the horizon a pixel shows the level ground. Where the view hits it is known, so the
   shadow map can tell whether that place lies in a shadow. How much darker it is there follows from the lights: the part of
   the light on level ground that comes from the one with the shadow is missing (`light_on_level()`), and of the light from
-  around the part that [soft shadows](#soft-shadows-and-bounced-light) take. The panorama itself is infinitely far away at
-  first, its ground slides along under the model when the camera moves. With `ground_t::eye`, how high above the ground it was
-  taken, a pixel shows what the panorama has in the direction of the place it hits, seen from there, and the ground stays
-  under the model. What stands upright in the picture gets laid flat on that ground, which can only be seen close by.
+  around the part that [soft shadows](#soft-shadows-and-bounced-light) take. The light of the surfaces around it comes on top
+  of that in the same way, so there is a pool of light under a lamp. The panorama itself is infinitely far away at first, its
+  ground slides along under the model when the camera moves. With `ground_t::eye`, how high above the ground it was taken, a
+  pixel shows what the panorama has in the direction of the place it hits, seen from there, and the ground stays under the
+  model. What stands upright in the picture gets laid flat on that ground, which can only be seen close by.
 - **A sun in a photo** is a few pixels in the panorama. As a part of the light from all around it lights the model but
   can't cast a shadow, so `panorama_take_sun()` (`src/render/panorama.cpp`) looks for it: it adds up the light of the
   panorama in 18,000 parts about 1.5° wide, takes the strongest, and finds the middle of the light in the circle of 3°
@@ -657,14 +898,91 @@ subtracts the 4 % every surface mirrors: the sky isn't a surface.
   with the octahedral maps of the environments. The sun would become a disc still a thousand times as bright as white
   then, with an edge like a staircase, so lights get dimmed to 64 times the average beforehand.
 
+### Glass and smoke
+
+What is behind glass has to be there before the glass can be drawn on top of it. So the program draws a frame in this order:
+everything solid (`PARTS_SOLID`), the background, everything see-through (`PARTS_BLENDED`), and the glow. Other programs
+have the same choice in `render_settings_t::parts`.
+
+That leaves the see-through things among themselves. Mixing isn't like the depth test, the order matters: smoke in front of
+a flame looks different from smoke behind it. The usual way is to sort the triangles, which costs time in every frame and
+still goes wrong where they pass through each other. Here every pixel sorts what it has:
+
+1. **Collecting.** The triangles of a tile come in mesh order. Their pixels get the same colors as if they were solid, but
+   nothing gets drawn: `tile_layers_t` (`src/render/layers.hpp`) keeps for every pixel each surface as a layer, with its
+   color, its alpha and how far away it is, with MSAA for every sample. What is behind something solid isn't even looked at,
+   the depth test of the rasterizer is still there. There is only one such buffer per thread, for the tile it is working on,
+   so it stays small: room for 8 layers at first, more when a pixel needs them, up to 255. Beyond that the farthest ones are
+   left out.
+2. **Solid places.** Leaves whose texture only fades at the edges are solid nearly everywhere. Where the alpha is above
+   0.999 a pixel writes its depth like solid triangles do, and what comes later and is behind it needs no color and no
+   layer. The picture is the same without.
+3. **Mixing.** When all triangles of the tile are done, `mix_layers()` sorts the layers of 8 pixels at a time from the
+   farthest to the nearest, by exchanging neighbours: there are only a few, and mostly they are in order already. Then each
+   one covers what is behind it by its alpha. Of two that are exactly as far away the later one in the mesh is on top.
+
+So triangles can come in any order, also when they cut through each other or are inside of each other, and the picture is
+the same with any number of threads.
+
+**Mixing light.** Glass in front of a lamp has to let its light through before the tone mapping: when half of a light 10
+times as bright as white gets through, that is still white, not gray. With physically based shading the layers keep how
+bright they are in their alpha byte, like pixels do for the [glow](#the-glow), and so do the pixels behind them.
+`mix_layers()` turns all colors back into light (`tone_map_back()`), mixes that, and applies the tone mapping once more at
+the end. The other shading modes mix the colors of the screen, as they do everything. Some pixels need care:
+
+- Without the glow the pixels behind don't say how bright they are. Then they count as no brighter than white.
+- At the edge of a lamp a pixel is the average of the lamp and what is next to it. It says how much light that is, but it is
+  darker than something so bright looks. From that comes what share of the pixel the lamp has, and both parts get the glass
+  in front of them on their own.
+- Pure red, or a white background, isn't what the tone mapping makes of any light. What is left over is added again at the
+  end, as much of it as gets through. So a layer that can hardly be seen hardly changes a pixel, whatever color it has.
+- A pixel that has nothing see-through in front of it is never touched, and where the nearest layer turns out to be solid
+  its color comes out exactly as it went in.
+- An unlit layer has a color but no light: white that hides 99 % of what is behind it has to be nearly white, and the tone
+  mapping would leave 240 of 255. Its alpha byte is 0, which no other layer of the mesh has then, and what can be seen of it
+  is added after the tone mapping, like what is left over of the pixels behind.
+
+**With MSAA** each sample has its own layers, since at an edge some of them are covered and others aren't. Away from the
+edges they are all alike, and then the pixel is mixed once for all 4.
+
+**What it isn't**: real glass bends the light, colors it by how thick it is, and mirrors as strongly as if it was solid. An
+alpha fades all of a surface evenly, its highlights too. That is what glTF says about `BLEND`, and what most models are made
+for.
+
+### The glow
+
+Tone mapping makes light of any brightness fit into a pixel, but then a lamp looks like white paper in the sun. In a camera or
+an eye the light of a lamp also gets scattered a bit, and that glow around it is how one sees how bright it is.
+`renderer_t::render_glow()` adds it at the end of a frame, to what pbr shading and the background have drawn
+(`src/render/glow.cpp`).
+
+- **How bright a pixel is** has to survive until then. The alpha of a pixel is free, so it is 255 as long as the screen can show
+  the light, and every step below that means 2^(1/64) times as much light in the brightest channel (`keep_brightness()`). The
+  last one is 16 times as bright as white. More doesn't count, or small highlights would flicker when they move. With MSAA a
+  pixel gets the average of the light of its samples, not of these bytes, which are logarithms.
+- **Which light glows**: all that is above white, in the color the pixel had before the tone mapping (`tone_map_back()`). A
+  pixel at the edge of a lamp is a mix of the lamp and what is behind it, so it is darker than a lamp that bright would look.
+  By how much says what share of the pixel the lamp has, and with that which color it is.
+- **Its shape** is a sum of bell curves, from 0.3 to 12 % of the height of the picture wide, each twice as wide as the one before
+  and with two thirds of its light. Wide ones would take forever pixel by pixel. So the light is gathered in a picture with a
+  quarter of the width and height, which is halved again and again. On the way back up every size gives its share to the next
+  larger one. Each step is a small smooth filter, and many of those after each other are close to a bell curve: there
+  are no squares to be seen, and the glow of a lamp hardly changes when it moves by a pixel.
+- **Adding it** happens before the tone mapping, as if the light had been there all along: the colors go back to light, get the
+  glow, and through the tone mapping again. So a red lamp has a red glow, and only the brightest part of it becomes white.
+  Pixels no light gets to aren't touched, and when nothing is too bright, which looking at all pixels tells in 0.2 ms,
+  nothing else happens.
+- **Threads** share the picture in strips of 32 rows. Some of the light of a strip belongs to a row of texels of the next one.
+  It waits in a row of its own until both are done, so all sums come in the same order with any number of threads.
+
 ### Threads
 
 `thread_pool_t` keeps its workers alive between frames. The calling thread works as thread 0, and after a job the
 workers spin for about 50 to 100 µs before they sleep, because a frame starts several jobs right after each other and
-waking a sleeping thread costs tens of microseconds. `parallel_for()` hands out items through an atomic counter, so
-items may take very different time; a single item runs right away on the calling thread, which saves waking the
-others and waiting for them. When a job throws, the first exception is thrown again on the calling thread once all
-others are done.
+waking a sleeping thread costs tens of microseconds. `parallel_for()` gives every thread an equal share of the items to
+begin with, and one that is done goes on with those of the others, so items may take very different time. A single item runs
+right away on the calling thread, which saves waking the others and waiting for them. When a job throws, the first
+exception is thrown again on the calling thread once all others are done.
 
 With `-threads 0` there is one thread per physical core the process may use (`count_cpus()`): only the CPUs in its
 affinity mask count (`taskset`, `docker --cpuset-cpus`), the two threads of a core once, and no more than the CPU time
@@ -672,19 +990,21 @@ its control groups allow (`docker --cpus`, `CPUQuota=` of systemd). That last on
 for 2 CPUs and a thread on each of 4, the time is used up after half of every tenth of a second, and then all threads
 stand still for the other half. A limit of 2.5 counts as 2 for the same reason.
 
-With one thread and without MSAA, `direct_sink_t` draws every triangle as soon as the walk reaches it. With more
-threads, or with MSAA:
+With one thread and without MSAA, `direct_sink_t` draws every triangle as soon as the walk reaches it, unless
+[many of them lie behind each other](#one-thread-with-or-without-tiles). With more threads, or with MSAA:
 
 1. **Vertex stage** in blocks of 4096 vertices on all threads.
 2. **Binning**: the triangles are split into consecutive ranges, at least 1024 triangles and at most 4 per thread.
    Each range is walked by one thread, which rejects, clips, leaves out hidden sides and computes bounds as above and then appends the
-   triangle's index to the list of every tile its bounds touch (`bin_sink_t`). Clipped triangles are stored with
-   their corners and varyings. Tiles are 64 × 64 pixels, or 32 × 32 when the screen would get fewer than 256 tiles.
-3. **Sorting**: the tiles that got triangles (all tiles when the call clears) are ordered by how many they got,
-   heaviest first, so no thread starts a big tile when the others are about to run out of work. Each range remembers
-   which tiles it used, so a small mesh costs nothing for the empty tiles.
-4. **Drawing**: each thread takes the next tile, clears it (each thread clears its own memory, which is faster than
-   clearing the whole buffer first) and draws its triangles range by range, which is mesh order. With MSAA it then
+   triangle's index to the list of every tile it reaches (`bin_sink_t`). For small triangles that is a single one, and its number
+   comes from the bounds of 8 triangles at once. Others get into those their bounds touch, without the ones in the corners of a
+   big box, which `classify_block()` finds on the outer side of an edge. Clipped triangles are stored with their corners and
+   varyings. Tiles are 64 × 64 pixels, or 32 × 32 when several threads would get fewer than 256 of them.
+3. **Sharing**: every thread gets a part of the tiles, see [below](#tiles-stay-with-their-thread). Each range remembers
+   which tiles it used, so a small mesh costs nothing for the empty ones.
+4. **Drawing**: each thread goes through its tiles, clears each one when the call clears, and draws its triangles range by
+   range, which is mesh order, and again looks for the pixels of 8 of them at once, now those in the tile. Tiles side by side that
+   only have to be cleared are cleared in one go. With MSAA it then
    resolves the tile. When all tiles together got at most 64 triangles (`INLINE_TILE_ENTRIES`), the calling thread
    draws them alone.
 
@@ -692,8 +1012,96 @@ So a small mesh in a call of its own, like one object of a scene, doesn't wake t
 stage and its binning are a single item each, and its tiles get drawn by the caller. That keeps the cost of a
 `render_mesh()` call for a small mesh about as low as with one thread.
 
-Every pixel sees the same triangles in the same order as with one thread, and pixels don't depend on the tile
-bounds, so the image is bit-for-bit the same with any number of threads. The tests check that for color and depth.
+Every pixel ends up as if it had seen the same triangles in the same order as with one thread, and pixels don't depend on the
+tile bounds, so the image is bit-for-bit the same with any number of threads. The tests check that for color and depth.
+The compiler mustn't spoil it either: from `a * b + c * d` it can make two different fused multiply-adds, and it does so
+separately in every copy of a loop, such as those for one thread and for several. So the library is built with
+`-ffp-contract=off` and only has the ones that are written down. That costs no time that could be measured.
+
+### Tiles stay with their thread
+
+What a core writes stays in its cache. When another core writes there next, the memory has to come from that cache first, 16
+pixels at a time, and waiting for them takes longer than clearing them. In a picture of a simple model there is little more
+to do than that. So it matters who draws a tile: `tile_shares_t` gives every thread tiles that follow each other row by row,
+and in the next frame the same ones for the most part.
+
+How many it gets depends on how long every tile took in the frame before (`took()`, in cycles of the CPU's clock, all calls
+since the last clear together). When a call clears, which is how a frame begins, the shares are made anew so that all of them
+take equally long. A model that moves a bit from frame to frame moves them a bit too. They needn't be exact, because a thread
+that is done goes on with tiles of the others (`parallel_shares()`). Calls without a clear leave the shares as they are; their
+tiles go to the threads that have them, the heaviest first, as there may be only a few. For the first frame, and for programs
+that clear on their own, the number of triangles has to do instead of the time.
+
+Before, every tile went to the next free thread, heaviest first. That was just as fair, but three of four tiles had been drawn
+by another thread in the frame before, and with 4 threads frames of simple models took up to twice as long.
+
+### Every pixel once
+
+The depth test keeps a triangle from getting colors where something nearer has been drawn before, but not where something
+nearer comes later. In the middle of a building most pixels are covered several times, and when the triangles come in any
+order a pixel changes its color about twice. The colors are most of the work, with physically based shading above all, but
+textures alone take longer than everything else too. So `draw_tile_visible_first()` draws a tile in two steps:
+
+1. **Which triangle can be seen where** (`find_visible()` in `src/render/visible_first.cpp`). It is the pixel loop from
+   above with a shader that writes the number of its triangle instead of a color (`tile_owners_t`), for every sample with
+   MSAA, and the holes of cutouts are left out here. The triangles come roughly from near to far: `depth_order_t` sorts them
+   into 64 ranges by their nearest corners. Then most of those behind others needn't be drawn at all, because `tile_depth_t`
+   knows how far away the farthest pixel of every 8 × 8 pixels is, and what is behind that everywhere it could be is left
+   out before anything about it is computed. When the tile is full and all that is left lies behind it, it is done.
+2. **The colors**, once for every pixel. The triangles that were drawn somewhere come once more, in mesh order, which keeps
+   those with the same material together, and each one gets the pixels with its number (`owned_shader_t`).
+
+The picture is the same to the bit as when the triangles are drawn in mesh order, which takes some care:
+
+- Where two triangles are exactly as far away the first one in the mesh has to win, in whatever order they come
+  (`wins_tie()`), and what was there before the mesh wins against both.
+- Rounding can make a pixel a tiny bit nearer than the nearest corner of its triangle, up to `DEPTH_ERROR`. A triangle only
+  counts as hidden when it is behind by more than that.
+- With MSAA the color of a triangle in a pixel can't depend on which of its samples are hidden, see
+  [there](#anti-aliasing-msaa).
+
+Looking at triangles twice costs something too. A tile that is covered by a single layer takes 1 to 5 % longer that way when its
+triangles are big and up to 40 % longer when they are smaller than a pixel. So every tile decides for itself: while the
+triangles are sorted into the tiles their areas get added up (`tile_list_t::area`; a triangle that reaches several tiles
+covers those that lie inside of it completely, and as large a share of the others as of its bounding box), and when that is
+more than 1.2 times the area of the tile and a quarter of a pixel for every triangle, it is drawn in two steps. The numbers
+are from the times of single tiles in 22 scenes. They are for physically based shading and textures. Colors that are cheaper
+have to be saved more often before that pays: without textures it takes 1.6 times the area of the tile, and 2.2 times when
+every triangle has only one color and there are no shadows (`VISIBLE_FIRST` of the policies). Most of all it saves inside of
+a building where everything has textures: such a frame of Sponza takes 4 instead of 11 ms with 4 threads.
+
+A [shadow map](#shadows) needs no second step, and the nearest depth is the same in whatever order the triangles come. So its
+tiles follow the same rule, but there the triangles just get drawn from near to far (`draw_depth_near_to_far()`), and of most of
+those that are hidden not a single pixel gets looked at. That saves the most with cutouts, whose textures have to be read at
+every pixel to know whether there is a hole: the shadow map of a building with plants and curtains takes 40 % less time with
+4 threads.
+
+### One thread, with or without tiles
+
+Several threads need tiles to share the work. One thread doesn't, and where every pixel is covered once they only cost time: a
+knot of many small triangles takes 10 to 20 % longer with them, and its shadow map 30 %. But without tiles there is no telling
+what can be seen before all triangles have been drawn, and inside of Sponza a frame takes 2.5 times as long that way. So one thread
+guesses which way is quicker before it draws a mesh, for the picture and for every shadow map (`tiles_pay_off()`).
+
+For that a mesh has up to 256 of its triangles as samples, each with the number of triangles it stands for (`mesh_sample()`, part
+of `mesh_build()`). Half of them are chosen by area and half by number: only by number they would miss the few large walls and
+floors of a building, only by area the thousands of small triangles, which take most of the time in the tiles. A triangle with
+more than a sample's share is a sample that only stands for itself. The others take turns in the order of the mesh, at irregular
+distances. A model made by a program repeats itself every so many triangles, and every 16th might always lie at the same place of
+its rings.
+
+For a frame the samples go the same way as all triangles, with vertices that have been transformed already, and get added to
+places of 64 × 64 pixels or more (`guess_sink_t`). One that stands for others doesn't know where they are, only that they are
+nearby, so it spreads over a square of 4 times their area. Then the rule from above says for every place how many pixels wouldn't
+be shaded in tiles, and that is compared with what the tiles cost: as long as 0.1 pixels for every pixel of a tile, and as long as
+1.2 pixels for every triangle, or as 8 in a shadow map, whose pixels are nothing but a depth. These numbers come from the times of
+147 pictures and shadow maps of 15 models. The rule gets 98 % of what there is to win in them, and where it takes tiles for nothing
+they are at most 4 % slower. The guess takes 2 to 35 µs, and up to 100 µs for Sponza, at most 1.5 % of the time that drawing takes.
+
+Inside of Sponza a frame with smooth shading takes 40 instead of 117 ms at 1920 × 1080, and one with physically based shading and
+shadows 53 instead of 129 ms at 1280 × 720. For single models it is 9 to 23 % less where parts of them lie behind others, and
+nothing where they don't. Meshes put together without `mesh_build()` have no samples and are drawn right away, until somebody calls
+`mesh_sample()` for them.
 
 ## Showing the result
 
@@ -751,6 +1159,6 @@ was checked with Python's zlib and Pillow too.
 ## The older flat-color path
 
 `src/rasterizer/openrast_rasterizer.hpp` and `simd/triangle_avx2.hpp` are the first rasterizer of the project: lines,
-and triangles in one color, with or without a depth buffer. Without `-model` the program draws its four demo triangles
+and triangles in one color, with or without a depth buffer. Without a model the program draws its four demo triangles
 with it. The renderer above doesn't use it. `Framebuffer<W, H>` in `Framebuffer.hpp` is a framebuffer whose size is
 fixed at compile time; the renderer uses the runtime-sized `FB2` instead.

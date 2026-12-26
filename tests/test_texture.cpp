@@ -390,6 +390,120 @@ void test_samplers() {
 }
 
 /**
+ * @return whether all channels of all lanes have the same bits, but for the lanes in skip
+ */
+template <typename Texel>
+bool same_bits(const Texel &a, const Texel &b, const int skip = -1) {
+    constexpr size_t COUNT = sizeof(Texel) / sizeof(uint32_t);
+    uint32_t x[COUNT], y[COUNT];
+    std::memcpy(x, &a, sizeof(Texel));
+    std::memcpy(y, &b, sizeof(Texel));
+    for (size_t i = 0; i < COUNT; ++i) {
+        if (static_cast<int>(i % 8) != skip && x[i] != y[i]) return false;
+    }
+    return true;
+}
+
+/**
+ * @brief how often a sampler gave other bits than another way to the same texels
+ */
+struct shortcut_t {
+    int bilinear = 0, trilinear = 0, white = 0;
+};
+
+/**
+ * @brief both ways for 8 places in one mip level
+ * @param lods all in that level
+ * @param other_level a lod in another one
+ * @param moved the lane that gets it
+ */
+template <typename Texel, bool Repeats>
+void compare_shortcuts(const texture_t &t, const __m256 u, const __m256 v, const int level, const float *lods, const float other_level, const int moved, shortcut_t *wrong) {
+    wrong->bilinear += !same_bits(texture_sample_bilinear<Texel, Repeats>(t, u, v, level), texture_sample_bilinear<Texel, Repeats>(t, u, v, _mm256_set1_epi32(level)));
+    if (t.levels == 1) return;
+    // a lane that needs another level sends all of them the long way
+    alignas(32) float mixed[8];
+    std::copy(lods, lods + 8, mixed);
+    mixed[moved] = other_level;
+    wrong->trilinear += !same_bits(texture_sample_trilinear<Texel, Repeats>(t, u, v, _mm256_load_ps(lods)), texture_sample_trilinear<Texel, Repeats>(t, u, v, _mm256_load_ps(mixed)), moved);
+}
+
+/**
+ * @brief pixels next to each other look into the same mip level and mostly not past its edges, which the samplers do with less
+ *        work. that gives the same bits as the way that is right for all pixels: for textures of all shapes, in the middle,
+ *        across the edges and for coordinates that aren't even in the texture
+ */
+void test_sampler_shortcuts() {
+    std::mt19937 rng(31);
+    std::uniform_real_distribution<float> share(0.0f, 1.0f), wide(-0.5f, 1.5f);
+    const uint32_t sizes[][2] = {{1, 1}, {1, 7}, {9, 1}, {2, 2}, {3, 2}, {2, 5}, {5, 16}, {37, 23}, {64, 64}, {256, 1}, {200, 3}};
+    const float strange[] = {0.0f, 1.0f, -0.0f, NAN, INFINITY, -INFINITY, 1e30f, -1e30f, 4e7f, -3.0f, 1.0000001f, -1e-9f};
+    shortcut_t wrong;
+    int middle = 0, edge = 0;
+    for (const auto &size : sizes) {
+        texture_t t = texture_build(random_image(size[0], size[1], 5 + size[0]));
+        for (int round = 0; round < 1500; ++round) {
+            // the big ones more often, in the small ones hardly any place is far from an edge
+            const uint32_t levels = static_cast<uint32_t>(t.levels);
+            const int level = static_cast<int>(std::min({rng() % levels, rng() % levels, rng() % levels}));
+            const float w = static_cast<float>(t.level_width[level]), h = static_cast<float>(t.level_height[level]);
+            alignas(32) float us[8], vs[8], lods[8];
+            // a row of pixels less than a quarter of a texel or up to 1.5 texels apart, any places, or strange numbers
+            const int kind = round % 8;
+            const float reach = kind < 3 ? 0.15f : 1.0f;
+            const float u0 = share(rng), v0 = share(rng), step_u = reach * wide(rng) / w, step_v = reach * wide(rng) / h;
+            const bool all_blend = round % 3 != 0;
+            for (int i = 0; i < 8; ++i) {
+                us[i] = kind < 5 ? u0 + step_u * static_cast<float>(i) : share(rng);
+                vs[i] = kind < 5 ? v0 + step_v * static_cast<float>(i) : share(rng);
+                if (kind == 7 && rng() % 4 == 0) us[i] = strange[rng() % 12];
+                if (kind == 7 && rng() % 4 == 0) vs[i] = strange[rng() % 12];
+                // the next bigger number would be the next level
+                lods[i] = static_cast<float>(level) + (all_blend ? std::min(share(rng), 0.9999f) : 0.0f);
+            }
+            // too far away for an int in all lanes
+            if (kind == 7 && round / 8 % 4 == 1) std::fill(us, us + 8, 1e30f);
+            if (kind == 7 && round / 8 % 4 == 2) std::fill(vs, vs + 8, 1e30f);
+            if (level == 0 && round % 5 == 0) lods[rng() % 8] = round % 2 ? -3.0f : NAN;
+            __m256 u = _mm256_load_ps(us), v = _mm256_load_ps(vs);
+            if (kind != 7) {
+                u = texture_wrap(u);
+                v = texture_wrap(v);
+                bool inside = true;
+                for (int i = 0; i < 8; ++i) {
+                    const float x = lane(u, i) * w - 0.5f, y = lane(v, i) * h - 0.5f;
+                    inside &= x >= 0.0f && x < w - 1.0f && y >= 0.0f && y < h - 1.0f;
+                }
+                ++(inside ? middle : edge);
+            }
+
+            const int other = (level + 1 + static_cast<int>(rng() % static_cast<uint32_t>(std::max(t.levels - 1, 1)))) % t.levels;
+            const float other_level = static_cast<float>(other) + 0.5f * share(rng);
+            const int moved = static_cast<int>(rng() % 8);
+            compare_shortcuts<texel8_t, true>(t, u, v, level, lods, other_level, moved, &wrong);
+            compare_shortcuts<alpha8_t, true>(t, u, v, level, lods, other_level, moved, &wrong);
+            compare_shortcuts<alpha_slope8_t, true>(t, u, v, level, lods, other_level, moved, &wrong);
+            t.sampler.wrap_u = static_cast<texture_wrap_t>(rng() % WRAP_COUNT);
+            t.sampler.wrap_v = static_cast<texture_wrap_t>(rng() % WRAP_COUNT);
+            compare_shortcuts<texel8_t, false>(t, u, v, level, lods, other_level, moved, &wrong);
+            compare_shortcuts<alpha8_t, false>(t, u, v, level, lods, other_level, moved, &wrong);
+            compare_shortcuts<alpha_slope8_t, false>(t, u, v, level, lods, other_level, moved, &wrong);
+
+            if (t.levels == 1) {
+                // one texel is all there is, whatever the filter
+                const __m256 d[2] = {_mm256_set1_ps(0.1f), _mm256_set1_ps(0.3f)};
+                const texel8_t expected = texture_sample_nearest(t, u, v);
+                for (int filter = 0; filter < FILTER_COUNT; ++filter) wrong.white += !same_bits(texture_sample(t, static_cast<texture_filter_t>(filter), u, v, d, d), expected);
+            }
+        }
+    }
+    CHECK(wrong.bilinear == 0, "one level: bilinear has other bits %d times", wrong.bilinear);
+    CHECK(wrong.trilinear == 0, "one level: trilinear has other bits %d times", wrong.trilinear);
+    CHECK(wrong.white == 0, "one texel: %d lookups give something else", wrong.white);
+    CHECK(middle > 1500 && edge > 1500, "one level: %d times in the middle, %d times across an edge", middle, edge);
+}
+
+/**
  * @brief trilinear filtering of one channel in double, the lod clamped like the sampler does it
  */
 double reference_trilinear(const texture_t &t, double lod, const double u, const double v, const int c) {
@@ -1258,6 +1372,211 @@ void test_keep_coverage() {
 }
 
 /**
+ * @brief a color channel, averaged over what can be seen in a part of a level: every texel weighted by its alpha and by how much
+ *        of it is inside. past the edges the texture goes on as its sampler says
+ * @return without the last rounding, -1 where nothing can be seen
+ */
+double visible_average(const texture_t &t, const int level, const double x0, const double x1, const double y0, const double y1, const int c) {
+    const int w = t.level_width[level], h = t.level_height[level];
+    const auto inside = [](const int i, const int n, const texture_wrap_t wrap) {
+        return wrap == WRAP_REPEAT ? (i % n + n) % n : std::min(std::max(i, 0), n - 1); // mirrored, the texel at the edge comes twice
+    };
+    double sum = 0.0, visible = 0.0;
+    for (int j = static_cast<int>(std::floor(y0)); j < y1; ++j) {
+        for (int i = static_cast<int>(std::floor(x0)); i < x1; ++i) {
+            const uint32_t texel = t.texels[static_cast<size_t>(t.level_offset[level] + inside(j, h, t.sampler.wrap_v) * w + inside(i, w, t.sampler.wrap_u))];
+            const double weight = (std::min(x1, i + 1.0) - std::max(x0, static_cast<double>(i))) *
+                                  (std::min(y1, j + 1.0) - std::max(y0, static_cast<double>(j))) * channel(texel, 3);
+            sum += weight * channel(texel, c);
+            visible += weight;
+        }
+    }
+    return visible > 0.0 ? sum / visible : -1.0;
+}
+
+/**
+ * @brief texture_keep_colors() does what it says, texel by texel: what can be seen of a smaller level is the average of what can be
+ *        seen of the bigger one, what can't has the color of what is next to it in the smaller one, and the rest stays as it is
+ */
+void test_keep_colors() {
+    // every kind of alpha side by side, a few soft boxes with nothing around them, solid but for a few specks, and thin all over
+    enum kind_t { MIXED, BOXES, SPECKS, THIN };
+    const uint32_t sizes[][2] = {{1, 1}, {2, 1}, {1, 7}, {5, 3}, {16, 16}, {37, 23}, {48, 1}, {29, 64}, {128, 96}};
+    for (const auto &size : sizes) {
+        for (const kind_t kind : {MIXED, BOXES, SPECKS, THIN}) {
+            image_t image = random_image(size[0], size[1], size[0] + size[1]);
+            for (uint32_t i = 0; i < size[0] * size[1]; ++i) {
+                const float x = static_cast<float>(i % size[0] % 48), y = static_cast<float>(i / size[0] % 64);
+                const float box = std::min(13.0f - std::fabs(x - 15.5f), 9.0f - std::fabs(y - 12.5f));
+                const uint32_t any = image.pixels[i] >> 24, mixed[4] = {0, 0, 255, any};
+                const uint32_t alphas[4] = {mixed[image.pixels[i] >> 6 & 3], static_cast<uint32_t>(std::min(std::max(box, 0.0f), 1.0f) * 255.0f),
+                                            image.pixels[i] % 40 == 0 ? any : 255, 128 + any / 2};
+                image.pixels[i] = (image.pixels[i] & 0x00FFFFFFu) | alphas[kind] << 24;
+            }
+            const texture_t plain = texture_build(image);
+
+            for (int wrap = 0; wrap < WRAP_COUNT * WRAP_COUNT; ++wrap) {
+                texture_t t = plain;
+                t.sampler.wrap_u = static_cast<texture_wrap_t>(wrap % WRAP_COUNT);
+                t.sampler.wrap_v = static_cast<texture_wrap_t>(wrap / WRAP_COUNT);
+                if (wrap % 2) t.see_through = true;
+                else t.alpha_cutoff = 0.5f;
+                texture_keep_colors(&t);
+
+                int alphas_changed = 0, visible_changed = 0, wrong_averages = 0, wrong_neighbours = 0, averages = 0, neighbours = 0, lonely = 0;
+                for (int level = 0; level < t.levels; ++level) {
+                    const int w = t.level_width[level], h = t.level_height[level];
+                    for (int i = 0; i < w * h; ++i) {
+                        const int x = i % w, y = i / w;
+                        const uint32_t got = t.texels[static_cast<size_t>(t.level_offset[level] + i)], before = plain.texels[static_cast<size_t>(t.level_offset[level] + i)];
+                        alphas_changed += got >> 24 != before >> 24;
+                        if (got >> 24 == 0) {
+                            if (level + 1 == t.levels) continue;
+                            // smoothly filtered at its center, which is an average over the area of a texel. of an odd size the
+                            // last row and column have no texel of their own
+                            const int nw = t.level_width[level + 1], nh = t.level_height[level + 1];
+                            const double u = std::min((x - 0.5) / 2.0, nw - 0.75), v = std::min((y - 0.5) / 2.0, nh - 0.75);
+                            const uint32_t nearest = t.texels[static_cast<size_t>(t.level_offset[level + 1] + std::min(y / 2, nh - 1) * nw + std::min(x / 2, nw - 1))];
+                            for (int c = 0; c < 3; ++c) {
+                                const double expected = visible_average(t, level + 1, u, u + 1.0, v, v + 1.0, c);
+                                wrong_neighbours += channel(got, c) != (expected < 0.0 ? channel(nearest, c) : static_cast<uint32_t>(expected + 0.5));
+                                (expected < 0.0 ? lonely : neighbours) += 1;
+                            }
+                        } else if (level == 0) {
+                            visible_changed += got != before;
+                        } else {
+                            const double per_x = static_cast<double>(t.level_width[level - 1]) / w, per_y = static_cast<double>(t.level_height[level - 1]) / h;
+                            const bool whole = std::floor(per_x) == per_x && std::floor(per_y) == per_y; // texels, no parts of them
+                            for (int c = 0; c < 3; ++c) {
+                                const double expected = visible_average(t, level - 1, x * per_x, (x + 1) * per_x, y * per_y, (y + 1) * per_y, c);
+                                wrong_averages += whole ? channel(got, c) != static_cast<uint32_t>(expected + 0.5) : !(std::fabs(expected - channel(got, c)) <= 0.501);
+                                ++averages;
+                            }
+                        }
+                    }
+                }
+                CHECK(alphas_changed == 0 && visible_changed == 0 && wrong_averages == 0 && wrong_neighbours == 0,
+                      "keep colors: %ux%u, kind %d, wrap %d: %d alphas and %d visible texels changed, %d of %d averages and %d of %d neighbours wrong",
+                      size[0], size[1], kind, wrap, alphas_changed, visible_changed, wrong_averages, averages, wrong_neighbours, neighbours + lonely);
+                CHECK(size[0] < 128 || (averages > 1000 && (neighbours > 1000) == (kind == MIXED || kind == BOXES) && (lonely > 1000) == (kind == BOXES)),
+                      "keep colors: kind %d, %d averages, %d neighbours, %d without any", kind, averages, neighbours, lonely);
+            }
+        }
+    }
+
+    // nothing can be seen at all: everything gets the average of the image
+    for (const uint32_t n : {5u, 64u}) {
+        image_t image = random_image(n, n, 12);
+        for (uint32_t &p : image.pixels) p &= 0x00FFFFFFu;
+        texture_t t = texture_build(image);
+        const uint32_t average = t.texels.back();
+        t.see_through = true;
+        texture_keep_colors(&t);
+        CHECK(std::count(t.texels.begin(), t.texels.end(), average) == static_cast<long>(t.texels.size()), "keep colors: %u x %u invisible texels", n, n);
+    }
+
+    // nobody looks at the alpha, or it is solid: not a bit changes
+    const texture_t holes = texture_build(random_image(37, 23, 5));
+    for (const float cutoff : {0.0f, -1.0f, std::nanf("")}) {
+        texture_t t = holes;
+        t.alpha_cutoff = cutoff;
+        texture_keep_colors(&t);
+        CHECK(t.texels == holes.texels, "keep colors: changed a texture with a cutoff of %g", static_cast<double>(cutoff));
+    }
+    image_t image = random_image(37, 23, 6);
+    for (uint32_t &p : image.pixels) p |= 0xFF000000u;
+    const texture_t solid = texture_build(image);
+    texture_t t = solid;
+    t.alpha_cutoff = 0.5f;
+    texture_keep_colors(&t);
+    CHECK(t.texels == solid.texels, "keep colors: changed a solid texture");
+}
+
+/**
+ * @brief the color of what can't be seen makes no difference: pictures with something see-through are the same bytes whatever it is,
+ *        and when all that can be seen has one color, also the same as if everything had it. near and far, with every shading and
+ *        filter, for cutouts and for what fades, and for what glows in the colors of the same image
+ */
+void test_invisible_colors() {
+    constexpr uint32_t N = 64, S = 96;
+    // dots with soft edges
+    const auto dots = [](const int visible, const int invisible) {
+        image_t image = random_image(N, N, 3);
+        const image_t other = random_image(N, N, 4);
+        for (uint32_t i = 0; i < N * N; ++i) {
+            const float x = static_cast<float>(i % N % 16) - 7.5f, y = static_cast<float>(i / N % 16) - 7.5f;
+            const uint32_t alpha = static_cast<uint32_t>(std::min(std::max(6.0f - std::sqrt(x * x + y * y), 0.0f), 2.0f) * 127.5f);
+            const uint32_t seen = visible == 0 ? 0xC86432u : image.pixels[i] & 0x7F7F7Fu;
+            const uint32_t unseen[4] = {seen, 0x000000u, 0xFFFFFFu, other.pixels[i] & 0xFFFFFFu};
+            image.pixels[i] = alpha << 24 | (alpha ? seen : unseen[invisible]);
+        }
+        return image;
+    };
+    // a cutout on the left, smoke on the right, both leaned back, and a wall behind them
+    obj_model model{};
+    CHECK(load_obj_text("v -2 -1 1\nv 0 -1 1\nv 0 0.6 -3\nv -2 0.6 -3\nv 2 -1 1\nv 2 0.6 -3\nv -4 -3 -4\nv 4 -3 -4\nv 4 3 -4\nv -4 3 -4\n"
+                        "vt 0 0\nvt 3 0\nvt 3 9\nvt 0 9\nusemtl cutout\nf 1/1 2/2 3/3 4/4\nusemtl smoke\nf 2/1 5/2 6/3 3/4\nusemtl wall\nf 7/1 8/2 9/3 10/4\n",
+                        &model),
+          "invisible colors: parse failed");
+    material_library_t library;
+    library.materials.resize(3);
+    library.materials[0].image = 0;
+    library.materials[0].alpha_cutoff = 0.5f;
+    library.materials[1].image = 0;
+    library.materials[1].blended = true;
+    library.materials[2].diffuse = {0.2f, 0.3f, 0.5f};
+    for (int m = 0; m < 2; ++m) {
+        library.materials[m].surface.emissive = {0.5f, 0.5f, 0.5f};
+        library.materials[m].surface.emissive_map = 0;
+    }
+
+    buffers_t a(S, S), b(S, S);
+    const mat4f_t identity = mat4f_identity();
+    const color_t background = 0xFF202020u;
+    camera_t camera;
+    camera.yaw = 0.0f;
+    camera.pitch = 0.1f;
+    renderer_t renderer(2);
+    for (const int visible : {0, 1}) {
+        std::vector<mesh_t> meshes(4);
+        for (int invisible = 0; invisible < 4; ++invisible) {
+            library.images = {dots(visible, invisible)};
+            CHECK(mesh_build(&model, &library, CREASE, &meshes[invisible]), "invisible colors: build failed");
+        }
+        // the same without texture_keep_colors()
+        mesh_t plain = meshes[1];
+        for (texture_t &texture : plain.textures) {
+            if (texture.width == N) texture.texels = texture_build(dots(visible, 1)).texels;
+        }
+        for (const shade_mode_t shade : {SHADE_FLAT, SHADE_SMOOTH, SHADE_NORMALS, SHADE_PBR}) {
+            for (int filter = 0; filter < FILTER_COUNT; ++filter) {
+                for (const uint8_t msaa : {uint8_t{1}, uint8_t{4}}) {
+                    render_settings_t settings;
+                    settings.shade = shade;
+                    settings.filter = static_cast<texture_filter_t>(filter);
+                    settings.msaa = msaa;
+                    const auto differ = [&](const mesh_t &mesh) {
+                        renderer.render_mesh(b.fb, b.db, &mesh, &identity, &camera, &settings, &background);
+                        int out = 0;
+                        for (uint32_t i = 0; i < S * S; ++i) out += a.fb->buffer[i] != b.fb->buffer[i];
+                        return out;
+                    };
+                    // everything in one color is the truth. in many colors nobody knows it here, but it has to be the same one
+                    renderer.render_mesh(a.fb, a.db, &meshes[visible], &identity, &camera, &settings, &background);
+                    for (int invisible = visible + 1; invisible < 4; ++invisible) {
+                        const int wrong = differ(meshes[invisible]);
+                        CHECK(wrong == 0, "invisible colors: %s, %s, msaa %d, visible ones %d, invisible ones %d: %d pixels differ", shade_mode_name(shade),
+                              texture_filter_name(settings.filter), msaa, visible, invisible, wrong);
+                    }
+                    if (shade != SHADE_NORMALS && filter != FILTER_NEAREST) CHECK(differ(plain) > 200, "invisible colors: the test proves nothing");
+                }
+            }
+        }
+    }
+    obj_free(&model);
+}
+
+/**
  * @brief the texture of the cutout tests: red, and on its left half (u < 0.5) see-through and green, so that drawing
  *        a pixel there would show
  */
@@ -1394,7 +1713,9 @@ void test_cutout_msaa_edges(const int per_x, const int per_y) {
     const std::string back = "usemtl back\nf 5/1/1 6/2/1 7/3/1 8/4/1\n";
     const mesh_t scene = cutout_mesh(squares + front + back, 0.5f);
     const mesh_t back_only = cutout_mesh(squares + "usemtl front\n" + back, 0.5f);
-    const mesh_t solid = cutout_mesh(squares + front + back, 0.0f);
+    // with the texels of the cutout, those of an image without a cutoff have other colors where nobody sees them
+    mesh_t solid = scene;
+    for (texture_t &texture : solid.textures) texture.alpha_cutoff = 0.0f;
 
     constexpr int S = 64;
     buffers_t a(S, S), b(S, S), c(S, S);
@@ -1567,9 +1888,13 @@ void test_cutout_textures() {
         CHECK(mesh.textures[1].alpha_cutoff == 0.0f && mesh.textures[2].alpha_cutoff == 0.0f && mesh.textures[3].alpha_cutoff == 0.5f &&
                   mesh.textures[4].alpha_cutoff == 0.25f && mesh.textures[5].alpha_cutoff == 0.0f,
               "cutout textures: the cutoffs");
-        CHECK(std::equal(mesh.textures[1].texels.begin(), mesh.textures[1].texels.begin() + 16, mesh.textures[3].texels.begin()) &&
-                  mesh.textures[4].width == 4,
-              "cutout textures: the copies");
+        for (const uint32_t i : {1u, 3u, 4u}) {
+            texture_t t = texture_build(library.images[0]);
+            t.alpha_cutoff = mesh.textures[i].alpha_cutoff;
+            texture_keep_colors(&t);
+            texture_keep_coverage(&t);
+            CHECK(mesh.textures[i].texels == t.texels && (t.texels == mesh.textures[1].texels) == (i == 1), "cutout textures: the texels of texture %u", i);
+        }
     }
 
     // the first triangle with an image sets the cutoff of its texture, a copy only for the others
@@ -1578,6 +1903,64 @@ void test_cutout_textures() {
     const std::vector<uint32_t> second = {1, 3, 1, 4, 3, 3};
     CHECK(mesh.textures.size() == 5 && mesh.triangle_textures == second && mesh.textures[1].alpha_cutoff == 0.5f && mesh.textures[3].alpha_cutoff == 0.0f,
           "cutout textures: %zu textures the second time", mesh.textures.size());
+    obj_free(&model);
+}
+
+/**
+ * @brief only who looks at the alpha of an image gets other colors where it can't be seen. a map of what glows, or of the surface,
+ *        does when it is the image of the color too: the same texels of it can be seen. everyone else gets the image bit for bit,
+ *        whoever comes first
+ */
+void test_colors_for_whom() {
+    obj_model model{};
+    std::string text = "v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\n";
+    const char *names[] = {"leaf", "lamp", "wall", "bumpy", "smoke"}; // what is see-through comes last in the mesh
+    for (const char *name : names) text += std::string("usemtl ") + name + "\nf 1/1 2/2 3/3\n";
+    CHECK(load_obj_text(text.c_str(), &model), "colors for whom: parse failed");
+    material_library_t library;
+    library.images = {random_image(37, 23, 1), random_image(4, 4, 2)};
+    for (uint32_t i = 0; i < 37 * 23; i += 2) library.images[0].pixels[i] &= 0x00FFFFFFu;
+    library.materials.resize(5);
+    for (material_t &m : library.materials) m.surface.emissive_map = m.surface.surface_map = 0;
+    library.materials[0].image = 0;
+    library.materials[0].alpha_cutoff = 0.5f;
+    library.materials[1].image = 1; // solid, but it glows in the colors of the leaf
+    library.materials[2].image = 0;
+    library.materials[3].image = 1;
+    library.materials[4].image = 0;
+    library.materials[4].blended = true;
+    library.materials[4].alpha = 0.25f; // too thin for a shadow, so its texture has no cutoff
+    library.materials[4].emissive_sampler.wrap_u = WRAP_CLAMP;
+
+    for (const bool bumpy : {false, true}) {
+        // normal maps get their textures first
+        library.materials[3].normal_image = bumpy ? 0 : -1;
+        mesh_t mesh;
+        CHECK(mesh_build(&model, &library, CREASE, &mesh) && mesh.triangle_textures.size() == 5 && mesh.triangle_surfaces.size() == 5, "colors for whom: build failed");
+        if (mesh.triangle_textures.size() != 5 || mesh.triangle_surfaces.size() != 5) break;
+        const auto is = [&](const int texture, const float cutoff, const bool see_through, const texture_wrap_t wrap) {
+            texture_t t = texture_build(library.images[0]);
+            const texture_t plain = t;
+            t.alpha_cutoff = cutoff;
+            t.see_through = see_through;
+            t.sampler.wrap_u = wrap;
+            texture_keep_colors(&t);
+            if (!see_through) texture_keep_coverage(&t);
+            const texture_t &got = mesh.textures[static_cast<size_t>(texture)];
+            CHECK((t.texels != plain.texels) == (cutoff > 0.0f || see_through), "colors for whom: the test proves nothing");
+            return got.texels == t.texels && got.alpha_cutoff == cutoff && got.see_through == see_through && got.sampler == t.sampler;
+        };
+        const auto color = [&](const size_t triangle) { return static_cast<int>(mesh.triangle_textures[triangle]); };
+        const auto surface = [&](const size_t triangle) { return mesh.surfaces[mesh.triangle_surfaces[triangle]]; };
+        // leaf, as the color of wall, smoke, and what glows of smoke. image 1, white, and a flat normal map
+        CHECK(mesh.textures.size() == (bumpy ? 7u : 6u), "colors for whom: %zu textures", mesh.textures.size());
+        CHECK(is(color(0), 0.5f, false, WRAP_REPEAT) && surface(0).emissive_map == color(0) && surface(0).surface_map == color(0), "colors for whom: leaf");
+        CHECK(is(color(2), 0.0f, false, WRAP_REPEAT) && surface(2).emissive_map == color(2) && surface(2).surface_map == color(2), "colors for whom: wall");
+        CHECK(color(1) == 2 && surface(1).emissive_map == color(2) && surface(1).surface_map == color(2), "colors for whom: lamp");
+        CHECK(is(color(4), 0.0f, true, WRAP_REPEAT) && surface(4).surface_map == color(4) && is(surface(4).emissive_map, 0.0f, true, WRAP_CLAMP), "colors for whom: smoke");
+        if (bumpy) CHECK(mesh.triangle_normal_maps.size() == 5 && static_cast<int>(mesh.triangle_normal_maps[3]) == color(2) && color(2) == 1, "colors for whom: bumpy");
+        else CHECK(color(0) == 1, "colors for whom: the first one didn't get the texture of the image");
+    }
     obj_free(&model);
 }
 
@@ -1734,6 +2117,7 @@ void run_texture_tests() {
     test_mip_levels();
     test_wrap();
     test_samplers();
+    test_sampler_shortcuts();
     test_anisotropic();
     test_level_lookup();
     test_mtl_parse();
@@ -1746,10 +2130,13 @@ void run_texture_tests() {
     test_vertex_color_scale();
     test_alpha_samplers();
     test_keep_coverage();
+    test_keep_colors();
+    test_invisible_colors();
     test_cutout_render();
     test_cutout_msaa_edges(20, 3);
     test_cutout_msaa_edges(-3, 20);
     test_cutout_shadows();
     test_cutout_textures();
+    test_colors_for_whom();
     test_alpha_maps();
 }

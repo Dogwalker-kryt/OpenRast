@@ -493,55 +493,75 @@ void test_shadow_under_square() {
 }
 
 /**
- * @brief shadow8_t::lit() on a map made by hand: which texel a point falls on, the blend, the bias, the border
+ * @brief shadow8_t::lit_unprepared() on a map made by hand: which texels the circle around a place covers and how much of them, the
+ *        bias, the border
  */
 void test_shadow_lookup() {
     constexpr int SIZE = 8;
     std::vector<float> depth(SIZE * SIZE, INFINITY);
-    depth[4 * SIZE + 3] = -0.5f; // texel (3, 4), its center is at (3.5, 4.5)
+    depth[4 * SIZE + 3] = -0.5f; // texel (3, 4), its middle is at (3.5, 4.5)
     shadow8_t shadow;
     shadow.depth = depth.data();
-    shadow.size = _mm256_set1_epi32(SIZE);
-    shadow.bias = _mm256_set1_ps(0.01f);
+    shadow.size = SIZE;
+    shadow.bias = 0.01f;
+    shadow.right = {1.0f, 0.0f, 0.0f};
+    shadow.up = {0.0f, 1.0f, 0.0f};
+    shadow.towards = {0.0f, 0.0f, 1.0f};
+    const auto look_up = [&shadow](const float u, const float v, const float z, float *out) {
+        _mm256_store_ps(out, shadow.lit_unprepared(_mm256_set1_ps(u), _mm256_set1_ps(v), _mm256_set1_ps(z), {0.0f, 0.0f, 1.0f}));
+    };
 
+    // a circle with a radius of 1.5 covers 5 / 4 - d^2 / 3 of a texel whose middle is d away, but not less than nothing and not
+    // more than all of it. around the middle of a texel that is 1 + 4 * 11 / 12 + 4 * 7 / 12 = 7 texels, and just as many halfway
+    // between two. around the corner of 4 texels it is 4 + 8 * 5 / 12 = 22 / 3
     struct probe_t {
         float u, v, z, expected;
     };
     const probe_t probes[] = {
-        {3.5f, 4.5f, 0.0f, 0.0f},     // on the center of the texel in the way
-        {4.5f, 4.5f, 0.0f, 1.0f},     // the center of its neighbour
-        {4.0f, 4.5f, 0.0f, 0.5f},     // halfway between the two
-        {4.0f, 5.0f, 0.0f, 0.75f},    // the corner of 4 texels, one in the way
-        {3.25f, 4.5f, 0.0f, 0.25f},   // between (2, 4) and (3, 4): 0.75 of (3, 4), which is in the way
-        {3.0f, 4.5f, 0.0f, 0.5f},
-        {3.5f, 4.5f, -0.495f, 1.0f},  // in front of the stored depth by less than the bias
-        {3.5f, 4.5f, -0.48f, 0.0f},   // behind it by more
-        {-3.0f, 4.5f, 0.0f, 1.0f},    // outside the map
+        {3.5f, 4.5f, 0.0f, 1.0f - 1.0f / 7.0f},     // on the middle of the texel in the way
+        {4.5f, 4.5f, 0.0f, 1.0f - 11.0f / 84.0f},   // on its neighbours to the right
+        {3.5f, 3.5f, 0.0f, 1.0f - 11.0f / 84.0f},   // above it
+        {2.5f, 5.5f, 0.0f, 1.0f - 7.0f / 84.0f},    // and at one of its corners
+        {5.5f, 4.5f, 0.0f, 1.0f},                   // the one after the next is too far away
+        {4.0f, 4.5f, 0.0f, 1.0f - 1.0f / 7.0f},     // halfway to the neighbour
+        {5.0f, 4.5f, 0.0f, 1.0f - 1.0f / 14.0f},    // and one further
+        {4.0f, 5.0f, 0.0f, 1.0f - 3.0f / 22.0f},    // the corner of 4 texels, one in the way
+        {5.0f, 5.0f, 0.0f, 1.0f - 5.0f / 88.0f},    // the corner next to that
+        {3.5f, 4.5f, -0.495f, 1.0f},                // behind the stored depth by less than the bias
+        {3.5f, 4.5f, -0.48f, 1.0f - 1.0f / 7.0f},   // by more
+        {-3.0f, 4.5f, 0.0f, 1.0f},                  // outside of the map
         {1e20f, 4.5f, 0.0f, 1.0f},
         {3.5f, -1e20f, 0.0f, 1.0f},
-        {NAN, 4.5f, 0.0f, 0.0f},      // nan is in shadow
+        {NAN, 4.5f, 0.0f, 0.0f},                    // nan is in shadow
+        {3.5f, NAN, 0.0f, 0.0f},
+        {3.5f, 4.5f, NAN, 0.0f},
     };
     int wrong = 0;
     for (const probe_t &p : probes) {
         alignas(32) float out[8];
-        _mm256_store_ps(out, shadow.lit(_mm256_set1_ps(p.u), _mm256_set1_ps(p.v), _mm256_set1_ps(p.z)));
-        if (std::fabs(out[0] - p.expected) > 1e-6f || std::fabs(out[7] - p.expected) > 1e-6f) {
+        look_up(p.u, p.v, p.z, out);
+        if (!(std::fabs(out[0] - p.expected) <= 1e-6f && std::fabs(out[7] - p.expected) <= 1e-6f)) {
             if (wrong++ < 3) printf("    lookup at (%g, %g) depth %g gave %g, expected %g\n", p.u, p.v, p.z, out[0], p.expected);
         }
     }
     CHECK(wrong == 0, "shadow lookup: %d of %zu lookups wrong", wrong, sizeof(probes) / sizeof(probes[0]));
 
-    // a texel at the edge of the map, its outside neighbours count as lit
+    // a texel at the edge of the map, what is outside counts as lit
     std::fill(depth.begin(), depth.end(), INFINITY);
     depth[SIZE - 1] = -0.5f; // texel (7, 0)
     alignas(32) float out[8];
-    _mm256_store_ps(out, shadow.lit(_mm256_set1_ps(8.0f), _mm256_set1_ps(0.0f), _mm256_set1_ps(0.0f)));
-    CHECK(std::fabs(out[0] - 0.75f) < 1e-6f, "shadow lookup: the corner of the map gave %g, expected 0.75", out[0]);
+    look_up(8.0f, 0.0f, 0.0f, out);
+    CHECK(std::fabs(out[0] - (1.0f - 3.0f / 22.0f)) < 1e-6f, "shadow lookup: the corner of the map gave %g, expected 19 / 22", out[0]);
 
     // left of texel (0, 4) is outside, not the end of the row above
     depth[3 * SIZE + SIZE - 1] = -0.5f; // texel (7, 3)
-    _mm256_store_ps(out, shadow.lit(_mm256_set1_ps(-0.5f), _mm256_set1_ps(4.5f), _mm256_set1_ps(0.0f)));
+    look_up(-0.5f, 4.5f, 0.0f, out);
     CHECK(out[0] == 1.0f, "shadow lookup: left of the map gave %g, expected 1, it wrapped around to the row above", out[0]);
+
+    // everything is in the way, up to the last texel
+    std::fill(depth.begin(), depth.end(), -0.5f);
+    look_up(5.5f, 5.5f, 0.0f, out);
+    CHECK(out[0] == 0.0f, "shadow lookup: %g of the light gets through a closed thing", out[0]);
 }
 
 /**

@@ -6,10 +6,12 @@
 
 #include "mesh.hpp"
 #include "../gltf/gltf.hpp"
+#include "animation_detail.hpp"
 #include "image_jobs.hpp"
 #include <strings.h>
 #include <algorithm>
 #include <array>
+#include <cfloat>
 #include <cmath>
 #include <cstring>
 #include <map>
@@ -22,6 +24,11 @@ namespace openrast {
 namespace {
 
 constexpr uint32_t NONE = UINT32_MAX;
+
+// see mesh_sample(): one of so many triangles, but at least and at most this many of them
+constexpr size_t TRIANGLES_PER_SAMPLE = 4;
+constexpr size_t MIN_SAMPLES = 64;
+constexpr size_t MAX_SAMPLES = 256;
 
 struct corner_t {
     uint32_t v;
@@ -398,16 +405,95 @@ std::vector<uint8_t> find_closed_pieces(const obj_model *model, const triangles_
     return closed;
 }
 
+/**
+ * @brief the lowest and the highest alpha of an image, 255 for both when it is solid all over
+ */
+struct alpha_range_t {
+    uint8_t least = 255, most = 255;
+};
+
+alpha_range_t alpha_range(const image_t &image) {
+    if (image.pixels.empty()) return {};
+    uint32_t least = ~0u, most = 0;
+    for (const uint32_t p : image.pixels) {
+        least = std::min(least, p);
+        most = std::max(most, p);
+    }
+    return {static_cast<uint8_t>(least >> 24), static_cast<uint8_t>(most >> 24)};
+}
+
+// something see-through casts a shadow where it hides at least that much
+constexpr float CASTS_SHADOW = 0.5f;
+
+/**
+ * @return the alpha from which on a material is solid, 0 = everywhere
+ */
+float cutoff_of(const material_t &m) {
+    return !m.blended && m.alpha_cutoff > 0.0f ? m.alpha_cutoff : 0.0f; // nan is 0
+}
+
+/**
+ * @brief how much a vertex of a blended material hides of what is behind it, without the texture
+ */
+float vertex_alpha(const material_t &m, const color_t color) {
+    return m.alpha > 0.0f ? std::min(m.alpha, 1.0f) * static_cast<float>(color >> 24) / 255.0f : 0.0f; // nan is 0
+}
+
+/**
+ * @brief what can be seen through in a model
+ */
+struct see_through_t {
+    std::vector<uint8_t> materials;    // whether each of them can. none = nothing can
+    std::vector<alpha_range_t> images; // those of these materials, the others count as solid
+
+    bool operator()(const uint32_t material) const { return material < materials.size() && materials[material] != 0; }
+};
+
+/**
+ * @brief finds the blended materials with something that isn't solid: their alpha, that of their image or that of a vertex. some
+ *        exporters call all of their materials blended
+ */
+see_through_t find_see_through(const obj_model *model, const material_library_t *library) {
+    see_through_t found;
+    if (!library || std::none_of(library->materials.begin(), library->materials.end(), [](const material_t &m) { return m.blended; })) return found;
+
+    found.images.resize(library->images.size());
+    std::vector<bool> looked(library->images.size(), false);
+    const auto image_is_solid = [&](const int image) {
+        if (image < 0 || static_cast<size_t>(image) >= library->images.size()) return true;
+        const size_t i = static_cast<size_t>(image);
+        if (!looked[i]) found.images[i] = alpha_range(library->images[i]);
+        looked[i] = true;
+        return found.images[i].least == 255;
+    };
+    for (const material_t &m : library->materials) found.materials.push_back(m.blended && (!image_is_solid(m.image) || !(m.alpha >= 1.0f)));
+
+    for (size_t f = 0; f < model->face_count; ++f) {
+        const obj_face &face = model->faces[f];
+        if (face.material >= library->materials.size() || found(face.material) || !library->materials[face.material].blended) continue;
+        for (size_t k = 0; k < face.count; ++k) {
+            if ((model->vertices[face.indexes[k].v].color >> 24) != 0xFF) found.materials[face.material] = 1;
+        }
+    }
+    if (std::find(found.materials.begin(), found.materials.end(), 1) == found.materials.end()) found.materials.clear();
+    return found;
+}
+
 } // namespace
 
-bool mesh_build(const obj_model *model, const material_library_t *library, const float crease_angle, mesh_t *mesh) try {
+bool mesh_build(const obj_model *model, const material_library_t *library, const float crease_angle, mesh_t *mesh, animation_t *animation) try {
     *mesh = mesh_t{};
     const size_t position_count = model->vertex_count;
+
+    const see_through_t see_through = find_see_through(model, library);
 
     // fan triangulate, 3 corners per triangle
     size_t triangle_count = 0;
     for (size_t f = 0; f < model->face_count; ++f) {
-        if (model->faces[f].count >= 3) triangle_count += model->faces[f].count - 2;
+        if (model->faces[f].count < 3) continue;
+        const size_t count = model->faces[f].count - 2;
+        triangle_count += count;
+        if (see_through(model->faces[f].material)) mesh->blended_triangles += count;
     }
     triangles_t triangles;
     std::vector<corner_t> &corners = triangles.corners;
@@ -418,19 +504,24 @@ bool mesh_build(const obj_model *model, const material_library_t *library, const
         const size_t material_count = library ? library->materials.size() : 0;
         corner_t *out = corners.data();
         uint32_t *out_material = triangle_materials.data();
-        for (size_t f = 0; f < model->face_count; ++f) {
-            const obj_face *face = &model->faces[f];
-            const uint32_t material = face->material < material_count ? face->material : NONE;
-            const obj_list_idx *a = &face->indexes[0];
-            for (size_t k = 1; k + 1 < face->count; ++k) {
-                const obj_list_idx *b = &face->indexes[k];
-                const obj_list_idx *c = &face->indexes[k + 1];
-                *out++ = {a->v, a->vn, a->vt};
-                *out++ = {b->v, b->vn, b->vt};
-                *out++ = {c->v, c->vn, c->vt};
-                *out_material++ = material;
+        const auto add_faces = [&](const bool blended) {
+            for (size_t f = 0; f < model->face_count; ++f) {
+                const obj_face *face = &model->faces[f];
+                const uint32_t material = face->material < material_count ? face->material : NONE;
+                if (see_through(material) != blended) continue;
+                const obj_list_idx *a = &face->indexes[0];
+                for (size_t k = 1; k + 1 < face->count; ++k) {
+                    const obj_list_idx *b = &face->indexes[k];
+                    const obj_list_idx *c = &face->indexes[k + 1];
+                    *out++ = {a->v, a->vn, a->vt};
+                    *out++ = {b->v, b->vn, b->vt};
+                    *out++ = {c->v, c->vn, c->vt};
+                    *out_material++ = material;
+                }
             }
-        }
+        };
+        add_faces(false);
+        if (mesh->blended_triangles > 0) add_faces(true);
     }
 
     // the images of a material, -1 for none, also for numbers the library has no image for
@@ -548,7 +639,11 @@ bool mesh_build(const obj_model *model, const material_library_t *library, const
 
     // which sides of the triangles can be seen
     {
-        const std::vector<uint8_t> closed_pieces = find_closed_pieces(model, triangles);
+        std::vector<uint8_t> closed_pieces = find_closed_pieces(model, triangles);
+        const size_t solid_count = triangle_count - mesh->blended_triangles;
+        for (size_t t = solid_count; t < triangle_count; ++t) {
+            if (triangles.pieces[t] != NONE) closed_pieces[triangles.pieces[t]] = 0;
+        }
         mesh->closed = !closed_pieces.empty() && std::all_of(closed_pieces.begin(), closed_pieces.end(), [](const uint8_t c) { return c != 0; });
 
         // through the holes of a cutout material the inside shows
@@ -560,17 +655,25 @@ bool mesh_build(const obj_model *model, const material_library_t *library, const
         for (size_t t = 0; t < triangle_count; ++t) {
             const uint32_t material = triangle_materials[t], piece = triangles.pieces[t];
             any_one_sided |= one_sided(material);
-            if (piece != NONE && image_of(material) >= 0 && library->materials[material].alpha_cutoff > 0.0f) no_holes[piece] = 0;
+            if (piece != NONE && image_of(material) >= 0 && cutoff_of(library->materials[material]) > 0.0f) no_holes[piece] = 0;
         }
 
         const bool any = std::find(no_holes.begin(), no_holes.end(), 1) != no_holes.end();
         const bool all = std::find(no_holes.begin(), no_holes.end(), 0) == no_holes.end();
-        if (any_one_sided || (any && !all)) {
+        if (any_one_sided || (any && !all) || solid_count < triangle_count) {
             mesh->triangle_sides.resize(triangle_count);
             for (size_t t = 0; t < triangle_count; ++t) {
                 uint8_t sides = 0;
                 if (one_sided(triangle_materials[t])) sides |= triangles.turned[t] ? SIDE_NO_FRONT : SIDE_NO_BACK;
                 if (triangles.pieces[t] != NONE && no_holes[triangles.pieces[t]]) sides |= SIDE_BACK_HIDDEN;
+                if (t >= solid_count) {
+                    const material_t &m = library->materials[triangle_materials[t]];
+                    float alpha = 0.0f; // that of the corners, all together
+                    for (size_t k = 0; k < 3; ++k) alpha += vertex_alpha(m, model->vertices[corners[t * 3 + k].v].color);
+                    const int image = image_of(triangle_materials[t]);
+                    const float most = image >= 0 ? static_cast<float>(see_through.images[static_cast<size_t>(image)].most) / 255.0f : 1.0f;
+                    if (alpha * most < 3.0f * CASTS_SHADOW) sides |= SIDE_NO_SHADOW;
+                }
                 mesh->triangle_sides[t] = sides;
             }
         }
@@ -601,6 +704,7 @@ bool mesh_build(const obj_model *model, const material_library_t *library, const
     // merge corners with the same position, normal, uv, material and handedness, every position keeps a chain of its render vertices
     std::vector<uint32_t> chain_head(position_count, NONE);
     std::vector<uint32_t> chain_next;
+    std::vector<uint32_t> sources; // the positions of the model they have, only for animations
     std::vector<uint32_t> vertex_materials;
     std::vector<float> vertex_handedness;
 
@@ -630,9 +734,11 @@ bool mesh_build(const obj_model *model, const material_library_t *library, const
             found = static_cast<uint32_t>(mesh->positions.size());
             const vec3f_t diffuse = m ? m->diffuse : vec3f_t{1.0f, 1.0f, 1.0f};
             mesh->positions.push_back(model_position(model, c.v));
+            if (animation && !animation->empty()) sources.push_back(c.v);
             mesh->normals.push_back(n);
             mesh->colors.push_back(multiply(color_to_rgb(model->vertices[c.v].color), diffuse));
             if (textured) mesh->uvs.push_back(uv);
+            if (mesh->blended_triangles > 0) mesh->alphas.push_back(see_through(material) ? vertex_alpha(*m, model->vertices[c.v].color) : 1.0f);
             vertex_materials.push_back(material);
             if (normal_mapped) vertex_handedness.push_back(hand);
             chain_next.push_back(chain_head[c.v]);
@@ -659,23 +765,33 @@ bool mesh_build(const obj_model *model, const material_library_t *library, const
         mesh->textures[0] = texture_white();
         parallel_for(images.size(), threads, [&](const size_t i) { mesh->textures[i + 1] = texture_build(images[i]); });
 
-        // textures[image + 1] is the image's, the way the first material that uses it wants it: with its sampler, and with its
-        // alpha cutoff when it is the color. who wants it in another way gets a copy
+        // textures[image + 1] is the image's, the way the first material that uses it wants it: with its sampler, and with what its
+        // alpha means when it is the color. who wants it in another way gets a copy
+        struct use_t {
+            texture_sampler_t sampler;
+            float alpha_cutoff = 0.0f;
+            bool see_through = false;
+        };
+        const auto put = [](const use_t &use, texture_t *texture) {
+            texture->alpha_cutoff = use.alpha_cutoff;
+            texture->see_through = use.see_through;
+            texture->sampler = use.sampler;
+        };
         std::vector<bool> settled(images.size(), false);
-        std::map<std::tuple<int, float, texture_wrap_t, texture_wrap_t, bool>, uint32_t> copies;
-        const auto texture_for = [&](const int image, const texture_sampler_t &sampler, const float alpha_cutoff) {
+        std::map<std::tuple<int, float, bool, texture_wrap_t, texture_wrap_t, bool>, uint32_t> copies;
+        const auto texture_for = [&](const int image, const use_t &use) {
             const uint32_t own = static_cast<uint32_t>(image + 1);
             if (!settled[static_cast<size_t>(image)]) {
                 settled[static_cast<size_t>(image)] = true;
-                mesh->textures[own].alpha_cutoff = alpha_cutoff;
-                mesh->textures[own].sampler = sampler;
+                put(use, &mesh->textures[own]);
             }
-            if (mesh->textures[own].alpha_cutoff == alpha_cutoff && mesh->textures[own].sampler == sampler) return own;
-            const auto copy = copies.try_emplace({image, alpha_cutoff, sampler.wrap_u, sampler.wrap_v, sampler.blocky}, static_cast<uint32_t>(mesh->textures.size()));
+            const texture_t &there = mesh->textures[own];
+            if (there.alpha_cutoff == use.alpha_cutoff && there.see_through == use.see_through && there.sampler == use.sampler) return own;
+            const auto copy = copies.try_emplace({image, use.alpha_cutoff, use.see_through, use.sampler.wrap_u, use.sampler.wrap_v, use.sampler.blocky},
+                                                 static_cast<uint32_t>(mesh->textures.size()));
             if (copy.second) {
-                texture_t other = mesh->textures[own];
-                other.alpha_cutoff = alpha_cutoff;
-                other.sampler = sampler;
+                texture_t other = there;
+                put(use, &other);
                 mesh->textures.push_back(std::move(other));
             }
             return copy.first->second;
@@ -690,19 +806,36 @@ bool mesh_build(const obj_model *model, const material_library_t *library, const
             used.push_back(m);
         }
         for (const uint32_t m : used) {
-            if (normal_map_of(m) >= 0) maps[m].normals = texture_for(normal_map_of(m), library->materials[m].normal_sampler, 0.0f);
+            if (normal_map_of(m) >= 0) maps[m].normals = texture_for(normal_map_of(m), {library->materials[m].normal_sampler, 0.0f, false});
         }
         for (const uint32_t m : used) {
-            const float cutoff = library->materials[m].alpha_cutoff;
-            if (image_of(m) >= 0) maps[m].color = texture_for(image_of(m), library->materials[m].image_sampler, cutoff > 0.0f ? cutoff : 0.0f); // nan too
+            const material_t &material = library->materials[m];
+            const int image = image_of(m);
+            if (image < 0) continue;
+            use_t use;
+            use.sampler = material.image_sampler;
+            if (see_through(m)) {
+                use.see_through = see_through.images[static_cast<size_t>(image)].least < 255;
+                // with less than that all its triangles have SIDE_NO_SHADOW
+                if (use.see_through && material.alpha >= CASTS_SHADOW) use.alpha_cutoff = CASTS_SHADOW / std::min(material.alpha, 1.0f);
+            } else {
+                use.alpha_cutoff = cutoff_of(material);
+            }
+            maps[m].color = texture_for(image, use);
         }
         for (const uint32_t m : used) {
             const material_t &material = library->materials[m];
             const auto surface_texture = [&](const int image, const texture_sampler_t &sampler) {
                 if (known_image(image) < 0) return -1;
-                // it doesn't look at the alpha, so it can share the texture with a cutout
-                const float cutoff = settled[static_cast<size_t>(image)] ? mesh->textures[static_cast<size_t>(image) + 1].alpha_cutoff : 0.0f;
-                return static_cast<int>(texture_for(image, sampler, cutoff));
+                use_t use;
+                use.sampler = sampler;
+                // nobody looks at its alpha. but when it is the image of the color as well, the same texels of it can be seen
+                if (image == image_of(m)) {
+                    const texture_t &color = mesh->textures[maps[m].color];
+                    use.alpha_cutoff = color.alpha_cutoff;
+                    use.see_through = color.see_through;
+                }
+                return static_cast<int>(texture_for(image, use));
             };
             maps[m].surface = surface_texture(material.surface.surface_map, material.surface_sampler);
             maps[m].emissive = surface_texture(material.surface.emissive_map, material.emissive_sampler);
@@ -710,7 +843,12 @@ bool mesh_build(const obj_model *model, const material_library_t *library, const
 
         mesh->triangle_textures.resize(triangle_count);
         for (size_t t = 0; t < triangle_count; ++t) mesh->triangle_textures[t] = triangle_materials[t] == NONE ? 0 : maps[triangle_materials[t]].color;
-        parallel_for(mesh->textures.size(), threads, [&](const size_t i) { texture_keep_coverage(&mesh->textures[i]); });
+        parallel_for(mesh->textures.size(), threads, [&](const size_t i) {
+            texture_t &texture = mesh->textures[i];
+            texture_keep_colors(&texture);
+            // what fades has no holes that could close
+            if (!texture.see_through) texture_keep_coverage(&texture);
+        });
     }
 
     if (normal_mapped) {
@@ -737,7 +875,7 @@ bool mesh_build(const obj_model *model, const material_library_t *library, const
 
     // how the triangles reflect light: each of the materials' surfaces once
     {
-        std::map<std::array<uint32_t, sizeof(surface_t) / sizeof(uint32_t)>, uint32_t> known;
+        std::map<std::array<uint32_t, sizeof(surface_t) / sizeof(uint32_t)>, uint32_t> known; // by the bits of their numbers
         const auto index_of = [&](const uint32_t material) {
             surface_t surface;
             if (material != NONE) {
@@ -748,9 +886,11 @@ bool mesh_build(const obj_model *model, const material_library_t *library, const
                 surface = library->default_surface;
                 surface.surface_map = surface.emissive_map = -1; // these triangles have no texture coordinates
             }
+            // the bytes behind the last member can be anything
             std::array<uint32_t, sizeof(surface_t) / sizeof(uint32_t)> bits;
-            static_assert(sizeof(bits) == sizeof(surface_t), "all of the surface has to be compared");
-            std::memcpy(bits.data(), &surface, sizeof(surface));
+            static_assert(sizeof(bits) == offsetof(surface_t, unlit) + sizeof(uint32_t), "all of the surface has to be compared");
+            std::memcpy(bits.data(), &surface, offsetof(surface_t, unlit));
+            bits.back() = surface.unlit;
             const auto entry = known.try_emplace(bits, static_cast<uint32_t>(mesh->surfaces.size()));
             if (entry.second) mesh->surfaces.push_back(surface);
             return entry.first->second;
@@ -786,11 +926,58 @@ bool mesh_build(const obj_model *model, const material_library_t *library, const
         }
     }
 
+    mesh_sample(mesh);
+    if (animation && !animation->empty()) animation_bind(animation, mesh, sources);
     return true;
 
 } catch (const std::bad_alloc &) {
     *mesh = mesh_t{};
+    if (animation) *animation = animation_t{};
     return false;
+}
+
+void mesh_sample(mesh_t *mesh) {
+    mesh->samples.clear();
+    const size_t count = mesh->solid_triangles();
+    const size_t wanted = std::clamp(count / TRIANGLES_PER_SAMPLE, MIN_SAMPLES, MAX_SAMPLES);
+    if (count <= wanted) {
+        for (size_t t = 0; t < count; ++t) mesh->samples.push_back({static_cast<uint32_t>(t), 1.0f});
+        return;
+    }
+
+    // twice the area, 0 for broken triangles
+    const auto area_of = [&](const size_t t) {
+        const vec3f_t &a = mesh->positions[mesh->indexes[t * 3]], &b = mesh->positions[mesh->indexes[t * 3 + 1]], &c = mesh->positions[mesh->indexes[t * 3 + 2]];
+        const double ux = static_cast<double>(b.x) - a.x, uy = static_cast<double>(b.y) - a.y, uz = static_cast<double>(b.z) - a.z;
+        const double vx = static_cast<double>(c.x) - a.x, vy = static_cast<double>(c.y) - a.y, vz = static_cast<double>(c.z) - a.z;
+        const double x = uy * vz - uz * vy, y = uz * vx - ux * vz, z = ux * vy - uy * vx;
+        const double area = std::sqrt(x * x + y * y + z * z);
+        return area < DBL_MAX ? area : 0.0;
+    };
+    double total = 0.0;
+    for (size_t t = 0; t < count; ++t) total += area_of(t);
+
+    // half of them go by the area and half by the number, so there are enough big triangles and also enough small ones. a triangle
+    // with more than one sample's share speaks for itself alone. the others share one for every step, and which of them gets it
+    // changes from step to step: every 16th triangle of a ball would always be at the same place of its rings
+    const double step = 2.0 / static_cast<double>(wanted);
+    double sum = 0.0, place = 0.5, next = 0.5 * step;
+    for (size_t t = 0; t < count; ++t) {
+        const double share = (total > 0.0 ? area_of(t) / total : 0.0) + 1.0 / static_cast<double>(count);
+        if (share >= step) {
+            mesh->samples.push_back({static_cast<uint32_t>(t), 1.0f});
+            continue;
+        }
+        sum += share;
+        double taken = 0.0;
+        for (; sum >= next; ++taken) {
+            const double before = place;
+            place += 0.6180339887498949; // the golden ratio spreads them best
+            place -= std::floor(place);
+            next += (1.0 + place - before) * step;
+        }
+        if (taken > 0.0) mesh->samples.push_back({static_cast<uint32_t>(t), static_cast<float>(taken * step / share)});
+    }
 }
 
 bool mesh_load_obj(const char *path, mesh_t *mesh, std::vector<std::string> *warnings, std::string *error) {
@@ -822,7 +1009,8 @@ bool is_gltf_path(const char *path) {
     return ends_with(".gltf") || ends_with(".glb");
 }
 
-bool mesh_load(const char *path, mesh_t *mesh, std::vector<std::string> *warnings, std::string *error) {
+bool mesh_load(const char *path, mesh_t *mesh, std::vector<std::string> *warnings, std::string *error, animation_t *animation) {
+    if (animation) *animation = animation_t{};
     if (!is_gltf_path(path)) return mesh_load_obj(path, mesh, warnings, error);
 
     std::string unused_error;
@@ -831,11 +1019,11 @@ bool mesh_load(const char *path, mesh_t *mesh, std::vector<std::string> *warning
 
     obj_model model{};
     material_library_t library;
-    if (!gltf_load(path, &model, &library, warnings ? warnings : &unused_warnings, &reason)) {
+    if (!gltf_load(path, &model, &library, warnings ? warnings : &unused_warnings, &reason, animation)) {
         obj_free(&model);
         return false;
     }
-    const bool built = mesh_build(&model, &library, MESH_DEFAULT_CREASE_ANGLE, mesh);
+    const bool built = mesh_build(&model, &library, MESH_DEFAULT_CREASE_ANGLE, mesh, animation);
     obj_free(&model);
     if (!built) reason = "out of memory while loading the model";
     return built;

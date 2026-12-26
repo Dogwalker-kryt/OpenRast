@@ -34,6 +34,7 @@ thread_pool_t::thread_pool_t(const unsigned thread_count) {
         // no more threads, a limit of the user or the container for example: those that run do all the work
     }
     thread_count_ = static_cast<unsigned>(workers_.size()) + 1;
+    shares_ = std::make_unique<share_t[]>(thread_count_);
 }
 
 thread_pool_t::~thread_pool_t() {

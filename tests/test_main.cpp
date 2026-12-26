@@ -108,6 +108,98 @@ static void fill_flat(sample_planes_t &planes, const float *x, const float *y, s
 }
 
 /**
+ * @brief a tile whose pixels are the only memory around: every row has a page of its own, behind or in front of one nobody may
+ *        touch, and the tile lies at the end of its pages or at their start
+ */
+struct guarded_tile_t {
+    static constexpr size_t PAGE_PIXELS = 1024; // 4 bytes each
+    static constexpr int32_t HEIGHT = 11;
+
+    int samples;
+    char *memory;
+
+    explicit guarded_tile_t(const int s) : samples(s) {
+        void *all = mmap(nullptr, bytes(), PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        CHECK(all != MAP_FAILED, "guarded tile: no memory");
+        memory = static_cast<char *>(all);
+        for (size_t row = 0; row < rows(); ++row) CHECK(mprotect(row_at(row), PAGE_PIXELS * 4, PROT_READ | PROT_WRITE) == 0, "guarded tile: no memory");
+    }
+    ~guarded_tile_t() { munmap(memory, bytes()); }
+    guarded_tile_t(const guarded_tile_t &) = delete;
+    guarded_tile_t &operator=(const guarded_tile_t &) = delete;
+
+    // all rows of all color planes, then those of the depth planes
+    size_t rows() const { return static_cast<size_t>(samples) * HEIGHT * 2; }
+    size_t bytes() const { return (rows() * 2 + 1) * PAGE_PIXELS * 4; }
+    char *row_at(const size_t row) const { return memory + (row * 2 + 1) * PAGE_PIXELS * 4; }
+    openrast::simd::sample_target_t target() const {
+        return {reinterpret_cast<uint32_t *>(row_at(0)), reinterpret_cast<float *>(row_at(rows() / 2)), PAGE_PIXELS * 2, PAGE_PIXELS * 2 * HEIGHT};
+    }
+};
+
+/**
+ * @brief triangles in tiles of every width, drawn with stores that write 8 pixels at once and with those that only touch what the
+ *        triangle covers: both have to give the same, and nothing outside of the tile may be touched, it belongs to other threads
+ */
+template <int S, typename Shader>
+static void test_tiles_of_every_width(const char *name, const uint32_t seed) {
+    constexpr int32_t H = guarded_tile_t::HEIGHT, PAGE = guarded_tile_t::PAGE_PIXELS;
+    const guarded_tile_t careful(S), whole(S);
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> depth(-1.0f, 1.0f);
+    int drawn = 0, different = 0;
+    for (int32_t width = 1; width <= 40; ++width) {
+        for (const bool at_the_end : {false, true}) {
+            const int32_t left = at_the_end ? PAGE - width : 0;
+            const pixel_rect_t tile = {left, 0, left + width - 1, H - 1};
+            // every pixel has something of its own before, so it shows when one of them changes
+            for (size_t row = 0; row < careful.rows(); ++row) {
+                for (int32_t x = 0; x < PAGE; ++x) {
+                    const uint32_t color = rng();
+                    const float z = depth(rng);
+                    std::memcpy(careful.row_at(row) + x * 4, row < careful.rows() / 2 ? static_cast<const void *>(&color) : &z, 4);
+                }
+                std::memcpy(whole.row_at(row), careful.row_at(row), PAGE * 4);
+            }
+            for (int i = 0; i < 40; ++i) {
+                // most of them stick out of the tile, every second one is small
+                const float size = i % 2 == 0 ? 6.0f : 60.0f;
+                std::uniform_real_distribution<float> around(-size, size), over(-2.0f, 2.0f + static_cast<float>(width)), down(0.0f, H);
+                const float middle_x = static_cast<float>(left) + over(rng), middle_y = down(rng);
+                raster_triangle_t<0> tri{};
+                for (int k = 0; k < 3; ++k) {
+                    tri.x[k] = openrast::simd::snap_to_subpixel(middle_x + around(rng));
+                    tri.y[k] = openrast::simd::snap_to_subpixel(middle_y + around(rng));
+                    tri.z[k] = depth(rng);
+                    tri.inv_w[k] = 1.0f;
+                }
+                const double area = openrast::simd::triangle_area_exact(tri.x[0], tri.y[0], tri.x[1], tri.y[1], tri.x[2], tri.y[2]);
+                pixel_rect_t bounds;
+                if (area == 0.0 || !openrast::simd::triangle_pixel_bounds(tri.x[0], tri.y[0], tri.x[1], tri.y[1], tri.x[2], tri.y[2], tile, &bounds,
+                                                                          S > 1 ? openrast::simd::MSAA_REACH : 0.0f)) {
+                    continue;
+                }
+                const Shader shader{_mm256_set1_epi32(static_cast<int>(rng()))};
+                openrast::simd::fill_triangle_shaded<S>(careful.target(), tri, static_cast<float>(area), bounds, shader);
+                openrast::simd::fill_triangle_shaded<S>(whole.target(), tri, static_cast<float>(area), bounds, tile, shader);
+                ++drawn;
+            }
+            for (size_t row = 0; row < careful.rows(); ++row) different += std::memcmp(careful.row_at(row), whole.row_at(row), PAGE * 4) != 0;
+        }
+    }
+    CHECK(drawn > 1500, "%s in tiles of every width: only %d triangles", name, drawn);
+    CHECK(different == 0, "%s in tiles of every width: %d rows of pixels are different", name, different);
+}
+
+/**
+ * @brief a shader for depth maps
+ */
+struct depth_probe_t {
+    static constexpr bool DEPTH_ONLY = true;
+    __m256i unused;
+};
+
+/**
  * @brief rasterizes a jittered grid of triangles that covers more than the whole framebuffer,
  *        one triangle at a time, and checks that every pixel (or msaa sample) got hit by exactly one triangle
  * @param snap rounds every vertex to a multiple of snap pixels (0 = no rounding), with 0.5 lots of
@@ -221,6 +313,62 @@ static void test_watertight_fan(const char *name, const float cx, const float cy
     }
 
     CHECK(bad == 0, "%s, %d samples: %d samples not hit exactly once", name, samples, bad);
+}
+
+/**
+ * @brief blocks of all sizes in and around triangles of all sizes: what classify_block() says about them against every sample
+ *        there, one by one
+ */
+static void test_blocks(const char *name, const int samples, const uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> unit(0.0f, 1.0f);
+    const float reach = samples > 1 ? openrast::simd::MSAA_REACH : 0.0f;
+    int found[3] = {0, 0, 0}, wrong[3] = {0, 0, 0}, none = 0;
+    for (int round = 0; round < 20000; ++round) {
+        // up to 4096 pixels, every second one with corners in the middle of pixels
+        const float size = std::exp2(1.0f + 11.0f * unit(rng));
+        const float from_x = std::round(3000.0f * unit(rng)) - 1000.0f, from_y = std::round(3000.0f * unit(rng)) - 1000.0f;
+        float x[3], y[3];
+        for (int k = 0; k < 3; ++k) {
+            const float step = round % 2 == 0 ? 1.0f : 16.0f;
+            x[k] = openrast::simd::snap_to_subpixel(from_x + std::round(size * unit(rng) * step) / step + 0.5f);
+            y[k] = openrast::simd::snap_to_subpixel(from_y + std::round(size * unit(rng) * step) / step + 0.5f);
+        }
+        const double area = openrast::simd::triangle_area_exact(x[0], y[0], x[1], y[1], x[2], y[2]);
+        if (area == 0.0) continue;
+        const int second = area < 0.0 ? 2 : 1, third = 3 - second;
+        openrast::simd::edge_setup_t edges;
+        openrast::simd::setup_edges(_mm_setr_ps(x[0], x[second], x[third], x[0]), _mm_setr_ps(y[0], y[second], y[third], y[0]), edges);
+        const exact_triangle_t exact(x, y);
+
+        const int32_t block_x = static_cast<int32_t>(from_x + size * unit(rng)) - 4, block_y = static_cast<int32_t>(from_y + size * unit(rng)) - 4;
+        const int32_t longest = round % 8 == 0 ? 64 : 8;
+        const pixel_rect_t block = {block_x, block_y, block_x + static_cast<int32_t>(rng() % longest), block_y + static_cast<int32_t>(rng() % longest)};
+        int count = 0, inside = 0;
+        for (int32_t py = block.min_y; py <= block.max_y; ++py) {
+            for (int32_t px = block.min_x; px <= block.max_x; ++px) {
+                for (int s = 0; s < samples; ++s) {
+                    const int64_t to_x = samples > 1 ? std::lround(openrast::simd::MSAA_SAMPLE_X[s] * 16.0f) : 0;
+                    const int64_t to_y = samples > 1 ? std::lround(openrast::simd::MSAA_SAMPLE_Y[s] * 16.0f) : 0;
+                    inside += exact.inside(px * 16 + 8 + to_x, py * 16 + 8 + to_y);
+                    ++count;
+                }
+            }
+        }
+        const openrast::simd::block_cover_t cover = openrast::simd::classify_block(edges, block, reach);
+        ++found[cover];
+        none += inside == 0;
+        wrong[0] += cover == openrast::simd::BLOCK_OUTSIDE && inside != 0;
+        wrong[1] += cover == openrast::simd::BLOCK_INSIDE && inside != count;
+        // with one sample per pixel the corners it looks at are samples themselves
+        wrong[2] += samples == 1 && inside == count && cover != openrast::simd::BLOCK_INSIDE;
+    }
+    CHECK(wrong[0] == 0 && wrong[1] == 0 && wrong[2] == 0, "%s: %d blocks aren't all outside, %d aren't all inside, %d are but it doesn't know", name,
+          wrong[0], wrong[1], wrong[2]);
+    CHECK(found[openrast::simd::BLOCK_INSIDE] > 500 && found[openrast::simd::BLOCK_PARTIAL] > 2000, "%s: only %d blocks inside, %d at edges", name,
+          found[openrast::simd::BLOCK_INSIDE], found[openrast::simd::BLOCK_PARTIAL]);
+    // most of those that nothing of the triangle is in lie all on the outer side of one edge
+    CHECK(found[openrast::simd::BLOCK_OUTSIDE] > none * 9 / 10, "%s: found %d of %d blocks outside", name, found[openrast::simd::BLOCK_OUTSIDE], none);
 }
 
 /**
@@ -608,16 +756,17 @@ static mesh_t build_textured_soup(const std::string &text, const bool normal_map
 }
 
 /**
- * @brief every thread count has to give the bit for bit same color and depth as one thread: renders mesh with every
- *        settings in a few sizes and views, single threaded and with several thread counts
- * @return how many threaded renders differ from the single threaded one
+ * @brief every thread count has to give the bit for bit same color and depth as one thread that draws the triangles one after the other:
+ *        renders mesh with every settings in a few sizes and views, and with several thread counts. one of them is a single thread that
+ *        may sort the triangles into tiles too
+ * @return how many renders differ from those with the triangles one after the other
  */
 static int compare_threads(const mesh_t &mesh, const char *name, const std::vector<render_settings_t> &settings_list, int *cases) {
     const mat4f_t model = mat4f_identity();
     const color_t background = 0xFF203040;
     // 1100 x 1000 is big enough for 64 px tiles, the others get 32 px ones
     const uint32_t sizes[][2] = {{333, 217}, {64, 64}, {1, 1}, {130, 7}, {1100, 1000}};
-    const unsigned thread_counts[] = {3, 8, 0};
+    const unsigned thread_counts[] = {1, 3, 8, 0};
 
     struct view_t {
         float distance, yaw, pitch;
@@ -625,6 +774,8 @@ static int compare_threads(const mesh_t &mesh, const char *name, const std::vect
     // outside, close up, and inside the soup with the floor behind the camera
     const view_t views[] = {{4.0f, 0.4f, 0.3f}, {1.6f, 2.0f, -0.2f}, {0.0f, 1.0f, 0.15f}};
 
+    mesh_t without_samples = mesh;
+    without_samples.samples.clear();
     renderer_t single(1);
     std::vector<std::unique_ptr<renderer_t>> threaded;
     for (const unsigned n : thread_counts) threaded.push_back(std::make_unique<renderer_t>(n));
@@ -642,7 +793,7 @@ static int compare_threads(const mesh_t &mesh, const char *name, const std::vect
             camera.pitch = view.pitch;
 
             for (const render_settings_t &settings : settings_list) {
-                single.render_mesh(expected.fb, expected.db, &mesh, &model, &camera, &settings, &background);
+                single.render_mesh(expected.fb, expected.db, &without_samples, &model, &camera, &settings, &background);
 
                 for (const auto &renderer : threaded) {
                     // garbage first, the clear has to reach every pixel
@@ -869,6 +1020,110 @@ static void test_msaa_shading_point() {
     CHECK(same > 10000 && center_changed == 0, "msaa shading: %d samples of covered pixel centers differ from one sample per pixel (%d match)", center_changed, same);
     CHECK(edge_samples > 1000 && outside_range == 0, "msaa shading: %d of %d samples of uncovered pixel centers got a value from outside the triangle",
           outside_range, edge_samples);
+}
+
+/**
+ * @brief what a triangle looks like in a pixel doesn't depend on what is in front of it there: when some of its samples are
+ *        hidden, the others still get the color that all of them would have
+ */
+static void test_msaa_hidden_samples() {
+    constexpr uint32_t W = 300;
+    constexpr uint32_t H = 300;
+    std::mt19937 rng(44);
+    std::uniform_real_distribution<float> small_coord(1.0f, 63.0f);
+    std::uniform_real_distribution<float> big_coord(1.0f, 299.0f);
+    std::uniform_real_distribution<float> thin(-1.5f, 1.5f);
+    std::uniform_real_distribution<float> value(-50.0f, 50.0f);
+
+    sample_planes_t alone(openrast::simd::MSAA_SAMPLES, W, H);
+    sample_planes_t behind(openrast::simd::MSAA_SAMPLES, W, H);
+    int drawn = 0, partly = 0, changed = 0, wrong_depth = 0;
+    for (int t = 0; t < 300; ++t) {
+        raster_triangle_t<1> tri{};
+        std::uniform_real_distribution<float> &coord = t % 3 == 0 ? big_coord : small_coord;
+        for (int k = 0; k < 3; ++k) {
+            const bool near_first = t % 2 == 0 && k == 2;
+            tri.x[k] = openrast::simd::snap_to_subpixel(near_first ? tri.x[1] + thin(rng) : coord(rng));
+            tri.y[k] = openrast::simd::snap_to_subpixel(near_first ? tri.y[1] + thin(rng) : coord(rng));
+            tri.z[k] = 0.5f;
+            tri.inv_w[k] = 1.0f;
+            tri.var[k][0] = value(rng);
+        }
+        std::fill(alone.color.begin(), alone.color.end(), 0u);
+        std::fill(alone.depth.begin(), alone.depth.end(), INFINITY);
+        std::fill(behind.color.begin(), behind.color.end(), 0u);
+        for (float &z : behind.depth) z = rng() % 2 ? 0.25f : 0.75f;
+        pixel_rect_t bounds;
+        if (!fill_samples(alone, tri, passthrough_shader_t{}, &bounds)) continue;
+        fill_samples(behind, tri, passthrough_shader_t{}, &bounds);
+
+        for (int32_t y = bounds.min_y; y <= bounds.max_y; ++y) {
+            for (int32_t x = bounds.min_x; x <= bounds.max_x; ++x) {
+                int hidden = 0, seen = 0;
+                for (int s = 0; s < alone.samples; ++s) {
+                    const size_t i = alone.index(s, x, y);
+                    if (alone.depth[i] == INFINITY) continue;
+                    if (behind.depth[i] == 0.25f) {
+                        ++hidden;
+                        continue;
+                    }
+                    ++seen;
+                    changed += behind.color[i] != alone.color[i];
+                    wrong_depth += behind.depth[i] != 0.5f;
+                }
+                drawn += seen;
+                partly += hidden > 0 && seen > 0;
+            }
+        }
+    }
+    CHECK(changed == 0 && wrong_depth == 0 && drawn > 10000 && partly > 5000, "msaa hidden samples: %d of %d samples change their color, %d have the wrong depth, %d pixels partly hidden",
+          changed, drawn, wrong_depth, partly);
+}
+
+/**
+ * @brief no pixel is nearer than the nearest corner of its triangle by more than DEPTH_ERROR, and no msaa sample at all: what is
+ *        behind something with its nearest corner doesn't have to be drawn. the worst are extremely thin triangles, their third
+ *        corner is almost on the opposite side
+ */
+static void test_nearest_depth() {
+    constexpr uint32_t W = 300;
+    constexpr uint32_t H = 300;
+    std::mt19937 rng(45);
+    std::uniform_real_distribution<float> small_coord(1.0f, 20.0f), big_coord(1.0f, 299.0f), along(0.0f, 1.0f), off(-0.12f, 0.12f), depth(-1.0f, 1.0f);
+    for (const int samples : {1, openrast::simd::MSAA_SAMPLES}) {
+        sample_planes_t planes(samples, W, H);
+        double worst = 0.0;
+        int covered = 0, thin = 0;
+        for (int t = 0; t < 40000; ++t) {
+            raster_triangle_t<0> tri{};
+            std::uniform_real_distribution<float> &coord = t % 16 == 0 ? big_coord : small_coord;
+            const float a = along(rng);
+            for (int k = 0; k < 3; ++k) {
+                const bool on_side = t % 8 != 0 && k == 2;
+                tri.x[k] = openrast::simd::snap_to_subpixel(on_side ? tri.x[0] + a * (tri.x[1] - tri.x[0]) + off(rng) : coord(rng));
+                tri.y[k] = openrast::simd::snap_to_subpixel(on_side ? tri.y[0] + a * (tri.y[1] - tri.y[0]) + off(rng) : coord(rng));
+                tri.z[k] = depth(rng);
+                tri.inv_w[k] = 1.0f;
+            }
+            pixel_rect_t bounds;
+            if (!fill_samples(planes, tri, depth_probe_t{}, &bounds)) continue;
+            const float nearest = std::min(std::min(tri.z[0], tri.z[1]), tri.z[2]);
+            for (int s = 0; s < samples; ++s) {
+                for (int32_t y = bounds.min_y; y <= bounds.max_y; ++y) {
+                    for (int32_t x = bounds.min_x; x <= bounds.max_x; ++x) {
+                        float &z = planes.depth[planes.index(s, x, y)];
+                        if (z == INFINITY) continue;
+                        worst = std::max(worst, static_cast<double>(nearest) - static_cast<double>(z));
+                        ++covered;
+                        thin += t % 8 != 0;
+                        z = INFINITY;
+                    }
+                }
+            }
+        }
+        CHECK(worst <= (samples == 1 ? static_cast<double>(openrast::simd::DEPTH_ERROR) : 0.0) && covered > 100000 && thin > 5000,
+              "nearest depth, %d per pixel: up to %g nearer than the nearest corner, %d covered, %d of them by thin triangles", samples, worst, covered, thin);
+    }
 }
 
 /**
@@ -1189,6 +1444,7 @@ void run_raster_tests() {
         test_watertight_grid("big grid, random", 1400, 900, 0.0f, 300 + seed);
         test_watertight_grid("big grid, half pixel corners", 1400, 900, 0.5f, 400 + seed);
         test_watertight_grid("huge grid, random", 2000, 1500, 0.0f, 500 + seed);
+        test_watertight_grid("huge grid, half pixel corners", 2000, 1500, 0.5f, 550 + seed);
     }
     test_watertight_fan("small fan around a pixel center", 20.5f, 19.5f, 30.0f);
     test_watertight_fan("small fan around a pixel corner", 20.0f, 19.0f, 30.0f);
@@ -1207,7 +1463,14 @@ void run_raster_tests() {
     test_watertight_fan("small fan around a sample", 20.5f - 0.125f, 19.5f - 0.375f, 30.0f, 4);
     test_watertight_fan("huge fan around a pixel center", 20.5f, 19.5f, 1000.0f, 4);
     test_watertight_fan("huge fan around a sample", 20.5f + 0.375f, 19.5f - 0.125f, 1000.0f, 4);
+    test_blocks("blocks", 1, 1101);
+    test_blocks("blocks with msaa", 4, 1102);
+    test_tiles_of_every_width<1, flat_shader_t>("triangles", 1001);
+    test_tiles_of_every_width<1, depth_probe_t>("depth maps", 1002);
+    test_tiles_of_every_width<openrast::simd::MSAA_SAMPLES, flat_shader_t>("triangles with msaa", 1003);
     test_msaa_shading_point();
+    test_msaa_hidden_samples();
+    test_nearest_depth();
     test_cutout_samples();
     test_msaa_resolve();
     test_msaa_several_calls();
@@ -1234,11 +1497,17 @@ void test_every_setting() {
     library.materials[0].normal_image = 1;
     library.materials[0].alpha_cutoff = 0.4f;
     library.materials[0].surface = {1.0f, 0.4f, {0.2f, 0.1f, 0.0f}, 0, 0};
-    mesh_t with_materials, without, nothing;
+    mesh_t with_materials, without, see_through, unlit, nothing;
     CHECK(mesh_build(&model, &library, MESH_DEFAULT_CREASE_ANGLE, &with_materials) && mesh_build(&model, nullptr, 0.0f, &without), "every setting: build failed");
+    library.materials[0].blended = library.materials[1].blended = true;
+    library.materials[1].alpha = 0.6f;
+    CHECK(mesh_build(&model, &library, MESH_DEFAULT_CREASE_ANGLE, &see_through) && see_through.blended_triangles == 4, "every setting: build failed");
+    library.materials[0].blended = false;
+    library.materials[0].surface.unlit = library.materials[1].surface.unlit = true;
+    CHECK(mesh_build(&model, &library, MESH_DEFAULT_CREASE_ANGLE, &unlit) && unlit.blended_triangles == 2, "every setting: build failed");
     obj_free(&model);
     for (int flags = 0; flags < 256; ++flags) {
-        for (const mesh_t *mesh : {&with_materials, &without, &nothing}) fuzz_render(*mesh, static_cast<uint8_t>(flags));
+        for (const mesh_t *mesh : {&with_materials, &without, &see_through, &unlit, &nothing}) fuzz_render(*mesh, static_cast<uint8_t>(flags));
     }
 }
 
@@ -1278,6 +1547,12 @@ constexpr test_group_t GROUPS[] = {
     {"soft_shadows", run_soft_shadow_tests},
     {"raster", run_raster_tests},
     {"render", run_render_tests},
+    {"visible_first", run_visible_first_tests},
+    {"eights", run_eights_tests},
+    {"blended", run_blended_tests},
+    {"shadow_filter", run_shadow_filter_tests},
+    {"unlit", run_unlit_tests},
+    {"tile_shares", run_tile_share_tests},
     {"image", run_image_tests},
     {"texture", run_texture_tests},
     {"samplers", run_sampler_tests},
@@ -1285,6 +1560,7 @@ constexpr test_group_t GROUPS[] = {
     {"environment", run_environment_tests},
     {"pbr", run_pbr_tests},
     {"background", run_background_tests},
+    {"glow", run_glow_tests},
     {"culling", run_culling_tests},
     {"sky", run_sky_tests},
     {"materials", run_material_tests},
@@ -1292,6 +1568,8 @@ constexpr test_group_t GROUPS[] = {
     {"normal_map", run_normal_map_tests},
     {"obj", run_obj_tests},
     {"gltf", run_gltf_tests},
+    {"animation", run_animation_tests},
+    {"application", run_application_tests},
 };
 constexpr size_t GROUP_COUNT = std::size(GROUPS);
 

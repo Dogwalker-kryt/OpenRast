@@ -1,8 +1,9 @@
 /**
  * @file
  * @brief what the model fuzzers do with a mesh they could build: render it into a small framebuffer with 2 threads,
- *        the flag byte of the input picks the shading, culling, filter, camera, lights, shadows and the background. the
- *        tests run it with every flag byte. only a few of them have soft shadows, those take longer than all the rest
+ *        the flag byte of the input picks the shading, culling, filter, camera, lights, shadows, the background and the
+ *        glow. with a background what is see-through comes after it, in a call of its own. the tests run it with every flag
+ *        byte. only a few of them have soft shadows, those take longer than all the rest
  */
 #pragma once
 
@@ -32,6 +33,7 @@ inline void fuzz_render(const openrast::mesh_t &mesh, const uint8_t flags) {
     settings.lighting = lighting_preset(static_cast<lighting_preset_t>((flags / 3) % LIGHTING_PRESET_COUNT));
     settings.lighting.lights[0].disc = 0.1f;
     settings.environment_turn = static_cast<float>(flags) * 0.4f;
+    settings.glow = static_cast<float>(flags % 5) * 0.4f;
 
     // shadows from one of the lights if there are any, into a small map of any size, not only powers of two
     static shadow_map_t shadow_map;
@@ -58,11 +60,13 @@ inline void fuzz_render(const openrast::mesh_t &mesh, const uint8_t flags) {
             return triangle;
         }();
         const placed_mesh_t placed[] = {{&mesh, matrix}, {&far_away, mat4f_identity()}};
-        soft_shadows_aim(&soft, placed, 2, on_ground ? GROUND : -INFINITY, settings, SOFT_SHADOWS_MIN_DIRECTIONS, (flags >> 4) & 3);
+        soft_shadows_aim(&soft, placed, 2, on_ground ? GROUND : -INFINITY, settings, SOFT_SHADOWS_MIN_DIRECTIONS, (flags >> 4) & 3,
+                         (flags & 4) ? SOFT_SHADOWS_QUICK : SOFT_SHADOWS_FINE);
         while (!renderer.render_soft_shadows(&soft, 1 + flags % 7)) {}
         settings.soft_shadows = &soft;
     }
     const color_t clear = 0xFF000000u;
+    if (background) settings.parts = PARTS_SOLID;
     renderer.render_mesh(fb, db, &mesh, &matrix, &camera, &settings, &clear);
 
     // noise of any brightness behind it, with and without a ground
@@ -79,5 +83,8 @@ inline void fuzz_render(const openrast::mesh_t &mesh, const uint8_t flags) {
         ground.eye = (flags & 8) ? 1.5f : 0.0f;
         if (flags & 16) ground.shadow = {0.9f, 0.6f, 0.3f};
         renderer.render_background(fb, db, &noise, &camera, &settings, on_ground ? &ground : nullptr);
+        settings.parts = PARTS_BLENDED;
+        renderer.render_mesh(fb, db, &mesh, &matrix, &camera, &settings, nullptr);
     }
+    renderer.render_glow(fb, &settings);
 }

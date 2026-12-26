@@ -8,10 +8,16 @@
  */
 
 #include "renderer.hpp"
+#include "glow.hpp"
+#include "layers.hpp"
 #include "pbr.hpp"
 #include "shading.hpp"
 #include "../rasterizer/simd/triangle_shaded_avx2.hpp"
+#include "../rasterizer/simd/triangles8.hpp"
+#include "../rasterizer/simd/vectors8.hpp"
 #include "thread_pool.hpp"
+#include "tile_shares.hpp"
+#include "visible_first.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -28,9 +34,10 @@ using openrast::simd::raster_triangle_t;
  * @brief per vertex buffers, kept between frames so rendering doesn't allocate every frame
  */
 struct render_scratch_t {
-    std::vector<vec4f_t> screen;    // x and y in pixels, NDC depth, 1 / w. only set when in front of the near plane
+    std::vector<vec4f_t> screen;    // x and y in pixels, NDC depth, 1 / w. x is infinite where triangles have to be clipped
     std::vector<vec3f_t> normals;   // view space (that of the environment for SHADE_PBR), only set when the shade mode needs them
     std::vector<uint16_t> outcodes; // clip planes the vertex is outside of
+    uint16_t all_outcodes = 0;      // those of all vertices together
     std::vector<vec3f_t> shadow;    // shadow map texel x, y and NDC depth, only set with shadows
     std::vector<vec3f_t> tangents;  // in the space of the normals, only set with normal maps
 };
@@ -62,20 +69,19 @@ constexpr float GUARD_BAND = 4.0f;
 // a triangle clipped by all 5 planes has at most 3 + 5 corners
 constexpr int MAX_CLIPPED_VERTEXES = 9;
 
-__always_inline uint16_t compute_outcode(const vec4f_t c) {
-    const float guard = GUARD_BAND * c.w;
-    uint16_t code = 0;
-    if (c.x < -c.w) code |= OUT_LEFT;
-    if (c.x > c.w) code |= OUT_RIGHT;
-    if (c.y < -c.w) code |= OUT_BOTTOM;
-    if (c.y > c.w) code |= OUT_TOP;
-    if (c.z < -c.w) code |= OUT_NEAR;
-    if (c.z > c.w) code |= OUT_FAR;
-    if (c.x < -guard) code |= OUT_GUARD_LEFT;
-    if (c.x > guard) code |= OUT_GUARD_RIGHT;
-    if (c.y < -guard) code |= OUT_GUARD_BOTTOM;
-    if (c.y > guard) code |= OUT_GUARD_TOP;
-    return code;
+/**
+ * @return the outcode_bits of 8 places in clip space
+ */
+__always_inline __m256i compute_outcodes(const openrast::simd::vec3x8_t &c, const __m256 w) {
+    const __m256 sign = _mm256_set1_ps(-0.0f), guard = _mm256_mul_ps(_mm256_set1_ps(GUARD_BAND), w);
+    const auto outside = [sign](const __m256 v, const __m256 limit, const outcode_bits below, const outcode_bits above) {
+        const __m256i under = _mm256_castps_si256(_mm256_cmp_ps(v, _mm256_xor_ps(limit, sign), _CMP_LT_OQ));
+        const __m256i over = _mm256_castps_si256(_mm256_cmp_ps(v, limit, _CMP_GT_OQ));
+        return _mm256_or_si256(_mm256_and_si256(under, _mm256_set1_epi32(below)), _mm256_and_si256(over, _mm256_set1_epi32(above)));
+    };
+    const __m256i screen = _mm256_or_si256(outside(c.x, w, OUT_LEFT, OUT_RIGHT), outside(c.y, w, OUT_BOTTOM, OUT_TOP));
+    const __m256i far_away = _mm256_or_si256(outside(c.x, guard, OUT_GUARD_LEFT, OUT_GUARD_RIGHT), outside(c.y, guard, OUT_GUARD_BOTTOM, OUT_GUARD_TOP));
+    return _mm256_or_si256(_mm256_or_si256(screen, far_away), outside(c.z, w, OUT_NEAR, OUT_FAR));
 }
 
 /**
@@ -103,12 +109,6 @@ __always_inline vec3f_t mat3f_mul_vec3f(const mat3f_t &mat, const vec3f_t v) {
     };
 }
 
-// shadow lookups start this many texels off the surface, along its normal towards the light. that keeps a
-// surface from shadowing itself where it is tilted against the light (shadow acne)
-constexpr float SHADOW_NORMAL_OFFSET = 1.5f;
-// and a surface has to be this many texels behind the stored depth to be in shadow
-constexpr float SHADOW_DEPTH_BIAS = 1.0f;
-
 /**
  * @return whether something can be looked up in map
  */
@@ -116,8 +116,36 @@ inline bool shadow_map_ready(const shadow_map_t *map) {
     return map && map->light >= 0 && !map->empty && map->size > 0 && map->depth.size() == static_cast<size_t>(map->size) * map->size;
 }
 
-inline shadow8_t shadow_lookup(const shadow_map_t &map) {
-    return {map.depth.data(), _mm256_set1_epi32(static_cast<int>(map.size)), _mm256_set1_ps(SHADOW_DEPTH_BIAS * map.texel / map.radius)};
+/**
+ * @param to_normals turns world space into that of the normals that lit() gets
+ * @param search gets ready for the map, on all threads of pool. null looks at the map for every place, with equally sharp edges
+ *        whatever the size of the light: for a few lookups in many maps
+ */
+inline shadow8_t shadow_lookup(const shadow_map_t &map, const mat4f_t &to_normals, shadow_search_t *search, thread_pool_t *pool) {
+    shadow8_t out;
+    out.depth = map.depth.data();
+    out.size = static_cast<int32_t>(map.size);
+    out.texel = map.texel / map.radius;
+    out.bias = SHADOW_DEPTH_BIAS * out.texel;
+    const auto turned = [&to_normals](const float x, const float y, const float z) -> vec3f_t {
+        const vec4f_t v = mat4f_mul_vec4f(&to_normals, {x, y, z, 0.0f});
+        return vec3f_normalize({v.x, v.y, v.z});
+    };
+    const auto &m = map.world_to_texel.m;
+    out.right = turned(m[0][0], m[0][1], m[0][2]);
+    out.up = turned(-m[1][0], -m[1][1], -m[1][2]); // texels go down
+    out.towards = turned(map.direction.x, map.direction.y, map.direction.z);
+    if (search) {
+        if (map.disc > 0.0f && std::isfinite(map.disc)) {
+            out.spread = map.disc / out.texel;
+            out.wide = SHADOW_LEAST_RADIUS / out.spread;
+        }
+        // enough for something as near to the light as possible around places as far away as possible, both on the map
+        const float most = std::clamp(2.0f * out.spread, SHADOW_LEAST_RADIUS, SHADOW_MOST_RADIUS);
+        search->build(map.depth.data(), map.size, most, map.drawing, pool);
+        out.set_search(search);
+    }
+    return out;
 }
 
 /**
@@ -146,7 +174,10 @@ struct frame_t {
     int samples;                            // per pixel, 1 or openrast::simd::MSAA_SAMPLES
     float sample_reach;                     // 0, or openrast::simd::MSAA_REACH with msaa
     const mesh_t *mesh;
+    bool cutouts;            // mesh->has_cutouts()
+    const light8_t *unlit;   // the light of unlit surfaces (surface_t::unlit), null when the mesh has none, see is_unlit()
     const uint32_t *indexes; // those of the mesh, or as many others
+    size_t first, last;      // the triangles that get drawn are [first, last)
     const render_scratch_t *scratch;
     mat4f_t mvp;
     mat3f_t normal_matrix; // model space -> view space (that of the environment for SHADE_PBR), without the scale
@@ -163,11 +194,19 @@ struct frame_t {
 
     // shadows: transform_vertices() fills scratch->shadow and the policies with Shadow read it
     bool shadows;
-    mat4f_t model_to_shadow;   // model space -> shadow map texel x, y and NDC depth
-    mat3f_t normal_to_shadow;  // model space normal -> the normal offset in shadow map coordinates
-    vec3f_t light_in_model;    // towards the shadowed light in model space, says which side of a surface faces it
+    mat4f_t model_to_shadow; // model space -> shadow map texel x, y and NDC depth
     shadow8_t shadow;
 };
+
+/**
+ * @return whether a triangle has an unlit surface, for flat and smooth shading
+ */
+__always_inline bool is_unlit(const frame_t &frame, const size_t triangle) {
+    if (__builtin_expect(!frame.unlit, 1)) return false;
+    const mesh_t &mesh = *frame.mesh;
+    const size_t surface = mesh.triangle_surfaces.empty() ? 0 : mesh.triangle_surfaces[triangle];
+    return surface < mesh.surfaces.size() && mesh.surfaces[surface].unlit;
+}
 
 /**
  * @return whether a model matrix makes the mirror image of a mesh. its front faces go around the other way then
@@ -185,7 +224,7 @@ inline bool is_mirrored(const mat4f_t &model_matrix) {
 inline void find_sides(frame_t &frame) {
     const mesh_t &mesh = *frame.mesh;
     frame.sides = mesh.triangle_sides.empty() ? nullptr : mesh.triangle_sides.data();
-    frame.common_sides = mesh.closed && !mesh.has_cutouts() ? SIDE_BACK_HIDDEN : 0;
+    frame.common_sides = mesh.closed && !frame.cutouts ? SIDE_BACK_HIDDEN : 0;
 }
 
 /**
@@ -228,54 +267,148 @@ __always_inline vec4f_t project_to_screen(const vec4f_t c, const float half_widt
 }
 
 /**
+ * @brief a matrix with every number in all 8 lanes. it does the same as mat4f_mul_vec4f() and mat3f_mul_vec3f(), step by step, so the
+ *        results are the same to the last bit
+ */
+struct matrix8_t {
+    __m256 m[3][3];
+
+    template <typename Matrix>
+    explicit matrix8_t(const Matrix &from) {
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 3; ++c) m[r][c] = _mm256_set1_ps(from.m[r][c]);
+        }
+    }
+
+    __always_inline openrast::simd::vec3x8_t direction(const openrast::simd::vec3x8_t &v) const { return {row(m[0], v), row(m[1], v), row(m[2], v)}; }
+
+    static __always_inline __m256 row(const __m256 (&r)[3], const openrast::simd::vec3x8_t &v) {
+        return _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(r[0], v.x), _mm256_mul_ps(r[1], v.y)), _mm256_mul_ps(r[2], v.z));
+    }
+};
+
+__always_inline __m256 snap8(const __m256 v) {
+    const __m256 steps = _mm256_mul_ps(v, _mm256_set1_ps(openrast::simd::SUBPIXEL_STEPS));
+    return _mm256_mul_ps(_mm256_round_ps(steps, _MM_FROUND_CUR_DIRECTION | _MM_FROUND_NO_EXC), _mm256_set1_ps(1.0f / openrast::simd::SUBPIXEL_STEPS));
+}
+
+/**
+ * @brief where 8 vertices are looked up in the shadow map
+ */
+struct shadow_place8_t {
+    matrix8_t turn;
+    __m256 move[3], right[3], up[3], towards[3], offset, down;
+
+    explicit shadow_place8_t(const frame_t &frame)
+        : turn(frame.model_to_shadow), offset(_mm256_set1_ps(SHADOW_NORMAL_OFFSET)), down(_mm256_set1_ps(SHADOW_NORMAL_OFFSET * frame.shadow.texel)) {
+        for (int r = 0; r < 3; ++r) move[r] = _mm256_set1_ps(frame.model_to_shadow.m[r][3]);
+        const auto all = [](const vec3f_t &v, __m256 (&out)[3]) {
+            out[0] = _mm256_set1_ps(v.x);
+            out[1] = _mm256_set1_ps(v.y);
+            out[2] = _mm256_set1_ps(v.z);
+        };
+        all(frame.shadow.right, right);
+        all(frame.shadow.up, up);
+        all(frame.shadow.towards, towards);
+    }
+
+    __always_inline openrast::simd::vec3x8_t operator()(const openrast::simd::vec3x8_t &position) const {
+        const openrast::simd::vec3x8_t d = turn.direction(position);
+        return {_mm256_add_ps(d.x, move[0]), _mm256_add_ps(d.y, move[1]), _mm256_add_ps(d.z, move[2])};
+    }
+
+    /**
+     * @brief shadow8_t::lift_off() for all of them
+     */
+    __always_inline openrast::simd::vec3x8_t lifted(const openrast::simd::vec3x8_t &position, const openrast::simd::vec3x8_t &n) const {
+        const openrast::simd::vec3x8_t p = (*this)(position);
+        const auto along = [&n](const __m256 (&axis)[3]) {
+            return _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(n.x, axis[0]), _mm256_mul_ps(n.y, axis[1])), _mm256_mul_ps(n.z, axis[2]));
+        };
+        return {_mm256_add_ps(p.x, _mm256_mul_ps(offset, along(right))), _mm256_sub_ps(p.y, _mm256_mul_ps(offset, along(up))),
+                _mm256_sub_ps(p.z, _mm256_mul_ps(down, along(towards)))};
+    }
+};
+
+/**
+ * @brief 8 vectors from v on, or all that are left: the last one is in the other lanes too then
+ */
+template <typename Vector>
+__always_inline openrast::simd::vec3x8_t load_next_vectors(const Vector *v, const size_t left) {
+    if (__builtin_expect(left >= 8, 1)) return openrast::simd::load_vectors8(v);
+    Vector some[8];
+    for (size_t i = 0; i < 8; ++i) some[i] = v[std::min(i, left - 1)];
+    return openrast::simd::load_vectors8(some);
+}
+
+/**
+ * @brief stores as many vectors as load_next_vectors() has loaded
+ * @param v what store_vectors8() takes in front of the place to store to
+ */
+template <typename Vector, typename... Lanes>
+__always_inline void store_next_vectors(Vector *out, const size_t left, const Lanes &...v) {
+    if (__builtin_expect(left >= 8, 1)) {
+        openrast::simd::store_vectors8(v..., out);
+        return;
+    }
+    Vector some[8];
+    openrast::simd::store_vectors8(v..., some);
+    std::copy_n(some, left, out);
+}
+
+/**
  * @return the outcodes of all these vertices together
  */
 inline uint16_t transform_vertices(const frame_t &frame, const bool need_normals, render_scratch_t *scratch, const size_t first, const size_t last) {
-    // local copies, the stores below could alias frame as far as the compiler knows and it would reload them every vertex
-    const mat4f_t mvp = frame.mvp;
-    const mat3f_t normal_matrix = frame.normal_matrix;
-    const float half_width = frame.half_width;
-    const float half_height = frame.half_height;
-    const vec3f_t *positions = frame.mesh->positions.data();
-    const vec3f_t *normals = frame.mesh->normals.data();
-    vec4f_t *screen = scratch->screen.data();
-    vec3f_t *view_normals = scratch->normals.data();
-    uint16_t *outcodes = scratch->outcodes.data();
-    uint32_t all_codes = 0;
+    using openrast::simd::vec3x8_t;
+    const matrix8_t to_clip(frame.mvp), turn(frame.normal_matrix);
+    const __m256 move[4] = {_mm256_set1_ps(frame.mvp.m[0][3]), _mm256_set1_ps(frame.mvp.m[1][3]), _mm256_set1_ps(frame.mvp.m[2][3]), _mm256_set1_ps(frame.mvp.m[3][3])};
+    const __m256 to_w[3] = {_mm256_set1_ps(frame.mvp.m[3][0]), _mm256_set1_ps(frame.mvp.m[3][1]), _mm256_set1_ps(frame.mvp.m[3][2])};
+    const __m256 half_width = _mm256_set1_ps(frame.half_width), half_height = _mm256_set1_ps(frame.half_height);
+    const __m256 one = _mm256_set1_ps(1.0f), infinity = _mm256_set1_ps(INFINITY), sign = _mm256_set1_ps(-0.0f);
+    const shadow_place8_t to_shadow(frame);
+    __m256i all_codes = _mm256_setzero_si256();
 
-    for (size_t i = first; i < last; ++i) {
-        const vec3f_t p = positions[i];
-        const vec4f_t c = mat4f_mul_vec4f(&mvp, {p.x, p.y, p.z, 1.0f});
-        const uint16_t code = compute_outcode(c);
+    for (size_t i = first; i < last; i += 8) {
+        const size_t left = last - i;
+        const vec3x8_t p = load_next_vectors(&frame.mesh->positions[i], left);
+        const vec3x8_t d = to_clip.direction(p);
+        const vec3x8_t c = {_mm256_add_ps(d.x, move[0]), _mm256_add_ps(d.y, move[1]), _mm256_add_ps(d.z, move[2])};
+        const __m256 w = _mm256_add_ps(matrix8_t::row(to_w, p), move[3]);
 
-        outcodes[i] = code;
-        all_codes |= code;
-        if (!(code & OUT_NEAR)) screen[i] = project_to_screen(c, half_width, half_height);
-        if (need_normals) view_normals[i] = mat3f_mul_vec3f(normal_matrix, normals[i]);
-    }
+        const __m256i codes = compute_outcodes(c, w);
+        all_codes = _mm256_or_si256(all_codes, codes);
+        alignas(16) uint16_t code[8];
+        _mm_store_si128(reinterpret_cast<__m128i *>(code), _mm_packus_epi32(_mm256_castsi256_si128(codes), _mm256_extracti128_si256(codes, 1)));
+        std::copy_n(code, std::min<size_t>(left, 8), &scratch->outcodes[i]);
 
-    if (frame.tangents) {
+        // project_to_screen() for all of them
+        const __m256 inv_w = _mm256_div_ps(one, w);
+        __m256 x = snap8(_mm256_mul_ps(_mm256_add_ps(_mm256_mul_ps(c.x, inv_w), one), half_width));
+        const __m256 y = snap8(_mm256_mul_ps(_mm256_sub_ps(one, _mm256_mul_ps(c.y, inv_w)), half_height));
+        const __m256i clips = _mm256_and_si256(codes, _mm256_set1_epi32(CLIP_MASK));
+        if (__builtin_expect(!_mm256_testz_si256(clips, clips), 0)) {
+            // the triangles of these vertices get clipped, so nobody asks for their place. walk_triangles() finds them by it: behind the
+            // near plane is at infinity, and beyond the guard band at minus infinity
+            const __m256i not_near = _mm256_cmpeq_epi32(_mm256_and_si256(codes, _mm256_set1_epi32(OUT_NEAR)), _mm256_setzero_si256());
+            const __m256 mark = _mm256_or_ps(infinity, _mm256_and_ps(_mm256_castsi256_ps(not_near), sign));
+            x = _mm256_blendv_ps(mark, x, _mm256_castsi256_ps(_mm256_cmpeq_epi32(clips, _mm256_setzero_si256())));
+        }
+        store_next_vectors(&scratch->screen[i], left, vec3x8_t{x, y, _mm256_mul_ps(c.z, inv_w)}, inv_w);
+
+        vec3x8_t normal{};
+        if (need_normals) {
+            normal = turn.direction(load_next_vectors(&frame.mesh->normals[i], left));
+            store_next_vectors(&scratch->normals[i], left, normal);
+        }
         // directions along the surface turn like the normals, the model matrix only scales uniformly
-        const vec4f_t *tangents = frame.mesh->tangents.data();
-        vec3f_t *view_tangents = scratch->tangents.data();
-        for (size_t i = first; i < last; ++i) view_tangents[i] = mat3f_mul_vec3f(normal_matrix, {tangents[i].x, tangents[i].y, tangents[i].z});
+        if (frame.tangents) store_next_vectors(&scratch->tangents[i], left, turn.direction(load_next_vectors(&frame.mesh->tangents[i], left)));
+        if (frame.shadows) store_next_vectors(&scratch->shadow[i], left, need_normals ? to_shadow.lifted(p, normal) : to_shadow(p));
     }
 
-    if (!frame.shadows) return static_cast<uint16_t>(all_codes);
-    const mat4f_t to_shadow = frame.model_to_shadow;
-    const mat3f_t offset = frame.normal_to_shadow;
-    const vec3f_t light = frame.light_in_model;
-    vec3f_t *shadow = scratch->shadow.data();
-    for (size_t i = first; i < last; ++i) {
-        const vec3f_t p = positions[i];
-        const vec3f_t n = normals[i];
-        const vec4f_t s = mat4f_mul_vec4f(&to_shadow, {p.x, p.y, p.z, 1.0f});
-        // off the surface on the side that faces the light, also when the camera sees its back
-        const vec3f_t o = mat3f_mul_vec3f(offset, n);
-        const float side = n.x * light.x + n.y * light.y + n.z * light.z >= 0.0f ? 1.0f : -1.0f;
-        shadow[i] = {s.x + o.x * side, s.y + o.y * side, s.z + o.z * side};
-    }
-    return static_cast<uint16_t>(all_codes);
+    alignas(32) uint32_t codes[8];
+    _mm256_store_si256(reinterpret_cast<__m256i *>(codes), all_codes);
+    return static_cast<uint16_t>(codes[0] | codes[1] | codes[2] | codes[3] | codes[4] | codes[5] | codes[6] | codes[7]);
 }
 
 /**
@@ -289,7 +422,10 @@ inline frame_t make_depth_frame(const mesh_t &mesh, const mat4f_t &view_projecti
     frame.samples = 1;
     frame.sample_reach = 0.0f;
     frame.mesh = &mesh;
+    frame.cutouts = mesh.has_cutouts();
     frame.indexes = mesh.indexes.data();
+    frame.first = 0;
+    frame.last = mesh.triangle_count();
     frame.scratch = scratch;
     frame.mvp = mat4f_mul(view_projection, model_matrix);
     frame.half_width = static_cast<float>(size) * 0.5f;
@@ -298,11 +434,13 @@ inline frame_t make_depth_frame(const mesh_t &mesh, const mat4f_t &view_projecti
     // cutout textures too (the light comes in through their holes), and one-sided materials
     frame.mirrored = is_mirrored(model_matrix);
     find_sides(frame);
-    frame.hidden[1] = SIDE_BACK_HIDDEN;
+    frame.hidden[0] = SIDE_NO_SHADOW;
+    frame.hidden[1] = SIDE_NO_SHADOW | SIDE_BACK_HIDDEN;
     return frame;
 }
 
-// a policy says which varyings a shade mode needs and builds its shader
+// a policy says which varyings a shade mode needs and builds its shader. load() gets those of a vertex for the front of its
+// triangle, and turn() makes those of all three corners fit the side that is seen: facing is -1 when that is the back and else 1
 
 /**
  * @brief the shadow map coordinates of a vertex, the last 3 varyings of a policy with shadows
@@ -315,13 +453,75 @@ __always_inline void load_shadow(const frame_t &frame, const uint32_t vertex, fl
 }
 
 /**
+ * @brief shading with normals looks up places above the front of the surface, this takes them to the other side when that is seen
+ * @param var the normals come first, turned to it already
+ * @param first which varying the shadow map coordinates begin with
+ */
+template <size_t N>
+__always_inline void turn_shadows(const frame_t &frame, const float facing, float (&var)[3][N], const int first) {
+    if (__builtin_expect(facing > 0.0f, 1)) return;
+    for (float *corner : {var[0], var[1], var[2]}) {
+        float *place = corner + first;
+        const vec3f_t turned = frame.shadow.lift_off({place[0], place[1], place[2]}, {corner[0], corner[1], corner[2]}, 2.0f * SHADOW_NORMAL_OFFSET);
+        place[0] = turned.x;
+        place[1] = turned.y;
+        place[2] = turned.z;
+    }
+}
+
+/**
+ * @brief the normal of a vertex, the first 3 varyings of a policy with normals
+ */
+__always_inline void load_normal(const frame_t &frame, const uint32_t vertex, float *out) {
+    const vec3f_t n = frame.scratch->normals[vertex];
+    out[0] = n.x;
+    out[1] = n.y;
+    out[2] = n.z;
+}
+
+/**
+ * @brief turns a direction of all three corners to the side that is seen
+ * @param first which varying its x is
+ */
+template <size_t N>
+__always_inline void turn_directions(const float facing, float (&var)[3][N], const int first) {
+    for (float *corner : {var[0], var[1], var[2]}) {
+        for (int i = first; i < first + 3; ++i) corner[i] *= facing;
+    }
+}
+
+/**
+ * @return the normal of a triangle on the side that is seen, in the space of the lights
+ */
+__always_inline vec3f_t seen_normal(const frame_t &frame, const size_t triangle, const float facing) {
+    const vec3f_t n = mat3f_mul_vec3f(frame.normal_matrix, frame.mesh->face_normals[triangle]);
+    return {n.x * facing, n.y * facing, n.z * facing};
+}
+
+/**
+ * @brief flat shading looks up places above the triangle itself, on the side that is seen
+ * @param first which varying the shadow map coordinates begin with
+ */
+template <size_t N>
+__always_inline void lift_shadows(const frame_t &frame, const size_t triangle, const float facing, float (&var)[3][N], const int first) {
+    const vec3f_t lift = frame.shadow.lift_off({0.0f, 0.0f, 0.0f}, seen_normal(frame, triangle, facing));
+    for (float *corner : {var[0], var[1], var[2]}) {
+        corner[first] += lift.x;
+        corner[first + 1] += lift.y;
+        corner[first + 2] += lift.z;
+    }
+}
+
+/**
  * @brief the color a flat lit triangle gets, base times light plus highlight. with shadows split into the part
  *        without the shadowed light (rest) and what that light adds (add)
  */
-__always_inline void flat_light(const frame_t &frame, const size_t triangle, const float facing, const vec3f_t base,
-                                vec3f_t *rest, vec3f_t *add) {
-    const vec3f_t n = mat3f_mul_vec3f(frame.normal_matrix, frame.mesh->face_normals[triangle]);
-    const vec3f_t normal = {n.x * facing, n.y * facing, n.z * facing};
+__always_inline void flat_light(const frame_t &frame, const size_t triangle, const vec3f_t normal, const vec3f_t base, vec3f_t *rest, vec3f_t *add) {
+    if (is_unlit(frame, triangle)) {
+        *rest = base;
+        *add = {0.0f, 0.0f, 0.0f};
+        return;
+    }
     vec3f_t lit, shine, shadow_lit, shadow_shine;
     light_terms_scalar(frame.lights, normal, &lit, &shine, &shadow_lit, &shadow_shine);
     *rest = {base.x * lit.x + shine.x, base.y * lit.y + shine.y, base.z * lit.z + shine.z};
@@ -331,25 +531,29 @@ __always_inline void flat_light(const frame_t &frame, const size_t triangle, con
 template <bool Shadow>
 struct flat_policy_t {
     static constexpr int N = Shadow ? 3 : 0;
+    static constexpr float VISIBLE_FIRST = Shadow ? 1.6f : 2.2f;
+    static constexpr int UV = 0;
+    texture_filter_t texture_filter() const { return FILTER_NEAREST; }
 
-    __always_inline void load(const frame_t &frame, const uint32_t vertex, float, float *out) const {
+    __always_inline void load(const frame_t &frame, const uint32_t vertex, float *out) const {
         if constexpr (Shadow) load_shadow(frame, vertex, out);
     }
-    __always_inline void copy(const float *var, float, float *out) const {
-        for (int i = 0; i < N; ++i) out[i] = var[i];
+    template <size_t M>
+    __always_inline void turn(const frame_t &frame, const size_t triangle, const float facing, float (&var)[3][M]) const {
+        if constexpr (Shadow) lift_shadows(frame, triangle, facing, var, 0);
     }
 
     __always_inline auto shader(const frame_t &frame, const size_t triangle, const float facing) const {
+        const vec3f_t normal = seen_normal(frame, triangle, facing);
         if constexpr (Shadow) {
             vec3f_t rest, add;
-            flat_light(frame, triangle, facing, frame.mesh->face_colors[triangle], &rest, &add);
-            return flat_shadow_shader_t{&frame.shadow, _mm256_set1_ps(rest.x), _mm256_set1_ps(rest.y), _mm256_set1_ps(rest.z),
+            flat_light(frame, triangle, normal, frame.mesh->face_colors[triangle], &rest, &add);
+            return flat_shadow_shader_t{&frame.shadow, {_mm256_set1_ps(normal.x), _mm256_set1_ps(normal.y), _mm256_set1_ps(normal.z)},
+                                        _mm256_set1_ps(rest.x), _mm256_set1_ps(rest.y), _mm256_set1_ps(rest.z),
                                         _mm256_set1_ps(add.x), _mm256_set1_ps(add.y), _mm256_set1_ps(add.z)};
         } else {
-            const vec3f_t n = mat3f_mul_vec3f(frame.normal_matrix, frame.mesh->face_normals[triangle]);
-            const vec3f_t normal = {n.x * facing, n.y * facing, n.z * facing};
-
-            const color_t color = rgb_to_color(shade_scalar(frame.lights, normal, frame.mesh->face_colors[triangle]));
+            const vec3f_t base = frame.mesh->face_colors[triangle];
+            const color_t color = rgb_to_color(is_unlit(frame, triangle) ? base : shade_scalar(frame.lights, normal, base));
             return flat_shader_t{_mm256_set1_epi32(static_cast<int>(color))};
         }
     }
@@ -359,13 +563,14 @@ template <bool VertexColor, bool Shadow>
 struct smooth_policy_t {
     using shader_t = phong_shader_t<VertexColor, Shadow>;
     static constexpr int N = shader_t::VARYINGS;
+    static constexpr float VISIBLE_FIRST = 1.6f;
+    static constexpr int UV = 0;
+    texture_filter_t texture_filter() const { return FILTER_NEAREST; }
     shader_t phong;
+    const shader_t *unlit; // the same with the light of frame_t::unlit
 
-    __always_inline void load(const frame_t &frame, const uint32_t vertex, const float facing, float *out) const {
-        const vec3f_t n = frame.scratch->normals[vertex];
-        out[0] = n.x * facing;
-        out[1] = n.y * facing;
-        out[2] = n.z * facing;
+    __always_inline void load(const frame_t &frame, const uint32_t vertex, float *out) const {
+        load_normal(frame, vertex, out);
         if constexpr (VertexColor) {
             const vec3f_t c = frame.mesh->colors[vertex];
             out[3] = c.x;
@@ -375,15 +580,25 @@ struct smooth_policy_t {
         if constexpr (Shadow) load_shadow(frame, vertex, out + shader_t::SHADOW);
     }
 
-    __always_inline void copy(const float *var, const float facing, float *out) const {
-        out[0] = var[0] * facing;
-        out[1] = var[1] * facing;
-        out[2] = var[2] * facing;
-        for (int i = 3; i < N; ++i) out[i] = var[i];
+    template <size_t M>
+    __always_inline void turn(const frame_t &frame, size_t, const float facing, float (&var)[3][M]) const {
+        turn_directions(facing, var, 0);
+        if constexpr (Shadow) turn_shadows(frame, facing, var, shader_t::SHADOW);
     }
 
-    __always_inline const shader_t &shader(const frame_t &, size_t, float) const { return phong; }
+    __always_inline const shader_t &shader(const frame_t &frame, const size_t triangle, float) const { return is_unlit(frame, triangle) ? *unlit : phong; }
 };
+
+/**
+ * @brief calls draw(policy) with the policy above for the mesh of a frame
+ */
+template <bool VertexColor, bool Shadow, typename Draw>
+void with_smooth_policy(const frame_t &frame, const light8_t &light, const Draw &draw) {
+    using policy_t = smooth_policy_t<VertexColor, Shadow>;
+    const vec3f_t base = frame.mesh->uniform_rgb;
+    const typename policy_t::shader_t unlit(frame.unlit ? *frame.unlit : light, base, &frame.shadow);
+    draw(policy_t{{light, base, &frame.shadow}, &unlit});
+}
 
 /**
  * @brief texture times color, lit once per triangle like flat_policy_t
@@ -392,10 +607,13 @@ template <bool VertexColor, bool Shadow>
 struct textured_flat_policy_t {
     using shader_t = textured_shader_t<false, VertexColor, Shadow>;
     static constexpr int N = shader_t::VARYINGS;
+    static constexpr float VISIBLE_FIRST = 1.2f;
+    static constexpr int UV = 0;
     texture_filter_t filter;
+    texture_filter_t texture_filter() const { return filter; }
     __m256 base_r, base_g, base_b; // uniform color / 255
 
-    __always_inline void load(const frame_t &frame, const uint32_t vertex, const float, float *out) const {
+    __always_inline void load(const frame_t &frame, const uint32_t vertex, float *out) const {
         const vec2f_t uv = frame.mesh->uvs[vertex];
         out[0] = uv.x;
         out[1] = uv.y;
@@ -408,15 +626,19 @@ struct textured_flat_policy_t {
         if constexpr (Shadow) load_shadow(frame, vertex, out + shader_t::SHADOW);
     }
 
-    __always_inline void copy(const float *var, const float, float *out) const {
-        for (int i = 0; i < N; ++i) out[i] = var[i];
+    template <size_t M>
+    __always_inline void turn(const frame_t &frame, const size_t triangle, const float facing, float (&var)[3][M]) const {
+        if constexpr (Shadow) lift_shadows(frame, triangle, facing, var, shader_t::SHADOW);
     }
 
     __always_inline shader_t shader(const frame_t &frame, const size_t triangle, const float facing) const {
-        const vec3f_t n = mat3f_mul_vec3f(frame.normal_matrix, frame.mesh->face_normals[triangle]);
+        const vec3f_t normal = seen_normal(frame, triangle, facing);
         vec3f_t lit, shine, shadow_lit, shadow_shine;
-        light_terms_scalar(frame.lights, {n.x * facing, n.y * facing, n.z * facing}, &lit, &shine,
-                           Shadow ? &shadow_lit : nullptr, Shadow ? &shadow_shine : nullptr);
+        light_terms_scalar(frame.lights, normal, &lit, &shine, Shadow ? &shadow_lit : nullptr, Shadow ? &shadow_shine : nullptr);
+        if (is_unlit(frame, triangle)) {
+            lit = {1.0f, 1.0f, 1.0f};
+            shine = shadow_lit = shadow_shine = {0.0f, 0.0f, 0.0f};
+        }
 
         shader_t s;
         s.texture = &frame.mesh->textures[frame.mesh->triangle_textures[triangle]];
@@ -436,6 +658,9 @@ struct textured_flat_policy_t {
             s.shadow_shine[0] = _mm256_set1_ps(shadow_shine.x);
             s.shadow_shine[1] = _mm256_set1_ps(shadow_shine.y);
             s.shadow_shine[2] = _mm256_set1_ps(shadow_shine.z);
+            s.face[0] = _mm256_set1_ps(normal.x);
+            s.face[1] = _mm256_set1_ps(normal.y);
+            s.face[2] = _mm256_set1_ps(normal.z);
         }
         s.base_r = base_r;
         s.base_g = base_g;
@@ -451,16 +676,13 @@ struct textured_flat_policy_t {
  *        when Textured, rgb when VertexColor and the shadow map coordinates when Shadow. Shader says where they go
  */
 template <typename Shader, bool Textured, bool NormalMap, bool VertexColor, bool Shadow>
-__always_inline void load_lit_varyings(const frame_t &frame, const uint32_t vertex, const float facing, float *out) {
-    const vec3f_t n = frame.scratch->normals[vertex];
-    out[0] = n.x * facing;
-    out[1] = n.y * facing;
-    out[2] = n.z * facing;
+__always_inline void load_lit_varyings(const frame_t &frame, const uint32_t vertex, float *out) {
+    load_normal(frame, vertex, out);
     if constexpr (NormalMap) {
         const vec3f_t t = frame.scratch->tangents[vertex];
-        out[Shader::TANGENT] = t.x * facing;
-        out[Shader::TANGENT + 1] = t.y * facing;
-        out[Shader::TANGENT + 2] = t.z * facing;
+        out[Shader::TANGENT] = t.x;
+        out[Shader::TANGENT + 1] = t.y;
+        out[Shader::TANGENT + 2] = t.z;
     }
     if constexpr (Textured) {
         const vec2f_t uv = frame.mesh->uvs[vertex];
@@ -477,13 +699,13 @@ __always_inline void load_lit_varyings(const frame_t &frame, const uint32_t vert
 }
 
 /**
- * @brief copies those varyings, the normal and with NormalMap the tangent turn with the facing
+ * @brief turns them to the side that is seen
  */
-template <typename Shader, bool NormalMap>
-__always_inline void copy_lit_varyings(const float *var, const float facing, float *out) {
-    constexpr int TURNED = NormalMap ? 6 : 3;
-    for (int i = 0; i < TURNED; ++i) out[i] = var[i] * facing;
-    for (int i = TURNED; i < Shader::VARYINGS; ++i) out[i] = var[i];
+template <typename Shader, bool NormalMap, bool Shadow, size_t M>
+__always_inline void turn_lit_varyings(const frame_t &frame, const float facing, float (&var)[3][M]) {
+    turn_directions(facing, var, 0);
+    if constexpr (NormalMap) turn_directions(facing, var, Shader::TANGENT);
+    if constexpr (Shadow) turn_shadows(frame, facing, var, Shader::SHADOW);
 }
 
 /**
@@ -502,16 +724,20 @@ template <bool VertexColor, bool Shadow, bool NormalMap = false>
 struct textured_smooth_policy_t {
     using shader_t = textured_shader_t<true, VertexColor, Shadow, NormalMap>;
     static constexpr int N = shader_t::VARYINGS;
+    static constexpr float VISIBLE_FIRST = 1.2f;
+    static constexpr int UV = shader_t::UV;
     texture_filter_t filter;
+    texture_filter_t texture_filter() const { return filter; }
     __m256 base_r, base_g, base_b;
     const light8_t *light;
 
-    __always_inline void load(const frame_t &frame, const uint32_t vertex, const float facing, float *out) const {
-        load_lit_varyings<shader_t, true, NormalMap, VertexColor, Shadow>(frame, vertex, facing, out);
+    __always_inline void load(const frame_t &frame, const uint32_t vertex, float *out) const {
+        load_lit_varyings<shader_t, true, NormalMap, VertexColor, Shadow>(frame, vertex, out);
     }
 
-    __always_inline void copy(const float *var, const float facing, float *out) const {
-        copy_lit_varyings<shader_t, NormalMap>(var, facing, out);
+    template <size_t M>
+    __always_inline void turn(const frame_t &frame, size_t, const float facing, float (&var)[3][M]) const {
+        turn_lit_varyings<shader_t, NormalMap, Shadow>(frame, facing, var);
     }
 
     __always_inline shader_t shader(const frame_t &frame, const size_t triangle, [[maybe_unused]] const float facing) const {
@@ -525,8 +751,8 @@ struct textured_smooth_policy_t {
             s.normal_map = &frame.mesh->textures[frame.mesh->triangle_normal_maps[triangle]];
             s.bitangent_sign = _mm256_set1_ps(bitangent_sign(frame, triangle, facing));
         }
-        s.light = light;
-        for (int i = 0; i < 3; ++i) s.lit[i] = s.shine[i] = s.shadow_lit[i] = s.shadow_shine[i] = _mm256_setzero_ps();
+        s.light = is_unlit(frame, triangle) ? frame.unlit : light;
+        for (int i = 0; i < 3; ++i) s.lit[i] = s.shine[i] = s.shadow_lit[i] = s.shadow_shine[i] = s.face[i] = _mm256_setzero_ps();
         s.base_r = base_r;
         s.base_g = base_g;
         s.base_b = base_b;
@@ -543,19 +769,24 @@ template <bool Textured, bool NormalMap, bool VertexColor, bool Shadow>
 struct pbr_policy_t {
     using shader_t = pbr_shader_t<Textured, NormalMap, VertexColor, Shadow>;
     static constexpr int N = shader_t::VARYINGS;
+    static constexpr float VISIBLE_FIRST = 1.2f;
+    static constexpr int UV = Textured ? shader_t::UV : 0;
     using collector_t = pbr_collector_t<typename shader_t::layout_t>;
     const pbr_frame_t *pbr;
     const pbr_surface_t *surfaces; // those of the mesh
     const uint32_t *triangle_surfaces; // null = all triangles have the first one
     collector_t *collector = nullptr;  // see with_collector()
 
-    __always_inline void load(const frame_t &frame, const uint32_t vertex, const float facing, float *out) const {
-        load_lit_varyings<shader_t, Textured, NormalMap, VertexColor, Shadow>(frame, vertex, facing, out);
+    __always_inline void load(const frame_t &frame, const uint32_t vertex, float *out) const {
+        load_lit_varyings<shader_t, Textured, NormalMap, VertexColor, Shadow>(frame, vertex, out);
     }
 
-    __always_inline void copy(const float *var, const float facing, float *out) const {
-        copy_lit_varyings<shader_t, NormalMap>(var, facing, out);
+    template <size_t M>
+    __always_inline void turn(const frame_t &frame, size_t, const float facing, float (&var)[3][M]) const {
+        turn_lit_varyings<shader_t, NormalMap, Shadow>(frame, facing, var);
     }
+
+    texture_filter_t texture_filter() const { return pbr->filter; }
 
     __always_inline shader_t shader(const frame_t &frame, const size_t triangle, [[maybe_unused]] const float facing) const {
         shader_t s;
@@ -582,6 +813,58 @@ struct pbr_policy_t {
         return s;
     }
 };
+
+/**
+ * @brief a policy with static constexpr float VISIBLE_FIRST has colors that take longer than finding out who is seen: where the
+ *        triangles of a tile cover it more than that many times, it gets drawn in two steps, see draw_tile_visible_first(). UV says
+ *        where the texture coordinates are among its varyings and texture_filter() how to read the textures, both only for meshes
+ *        with cutouts
+ */
+template <typename Policy, typename = void>
+struct policy_visible_first {
+    static constexpr bool value = false;
+};
+
+template <typename Policy>
+struct policy_visible_first<Policy, std::void_t<decltype(Policy::VISIBLE_FIRST)>> {
+    static constexpr bool value = true;
+};
+
+/**
+ * @brief a policy with static constexpr float NEAR_TO_FAR draws nothing but the depth, which comes out the same in any order: where
+ *        the triangles of a tile cover it more than that many times, the nearest come first, see draw_depth_near_to_far()
+ */
+template <typename Policy, typename = void>
+struct policy_near_to_far {
+    static constexpr bool value = false;
+};
+
+template <typename Policy>
+struct policy_near_to_far<Policy, std::void_t<decltype(Policy::NEAR_TO_FAR)>> {
+    static constexpr bool value = true;
+};
+
+/**
+ * @brief how many times the triangles of a tile have to cover it before it pays to look which of them are the nearest, 0 = never
+ */
+template <typename Policy>
+constexpr float layers_from() {
+    if constexpr (policy_visible_first<Policy>::value) return Policy::VISIBLE_FIRST;
+    if constexpr (policy_near_to_far<Policy>::value) return Policy::NEAR_TO_FAR;
+    return 0.0f;
+}
+
+/**
+ * @param area how much the triangles of a tile cover together, in pixels
+ * @param pixels of the tile
+ * @param count of the triangles
+ * @return above 0 when it pays to look which of them are the nearest. another order than that of the mesh costs something for every
+ *         pixel, and for every triangle about what a quarter of a pixel does
+ */
+template <typename Policy>
+__always_inline float saved_pixels(const float area, const float pixels, const float count) {
+    return area - layers_from<Policy>() * pixels - 0.25f * count;
+}
 
 template <typename Policy, typename = void>
 struct policy_collects {
@@ -621,9 +904,11 @@ struct depth_only_shader_t {
 
 struct depth_policy_t {
     static constexpr int N = 0;
+    static constexpr float NEAR_TO_FAR = 1.2f;
 
-    __always_inline void load(const frame_t &, uint32_t, float, float *) const {}
-    __always_inline void copy(const float *, float, float *) const {}
+    __always_inline void load(const frame_t &, uint32_t, float *) const {}
+    template <size_t M>
+    __always_inline void turn(const frame_t &, size_t, float, float (&)[3][M]) const {}
     __always_inline depth_only_shader_t shader(const frame_t &, size_t, float) const { return {}; }
 };
 
@@ -652,16 +937,15 @@ struct depth_cutout_shader_t {
 
 struct depth_cutout_policy_t {
     static constexpr int N = depth_cutout_shader_t::VARYINGS;
+    static constexpr float NEAR_TO_FAR = 1.2f;
 
-    __always_inline void load(const frame_t &frame, const uint32_t vertex, float, float *out) const {
+    __always_inline void load(const frame_t &frame, const uint32_t vertex, float *out) const {
         const vec2f_t uv = frame.mesh->uvs[vertex];
         out[0] = uv.x;
         out[1] = uv.y;
     }
-    __always_inline void copy(const float *var, float, float *out) const {
-        out[0] = var[0];
-        out[1] = var[1];
-    }
+    template <size_t M>
+    __always_inline void turn(const frame_t &, size_t, float, float (&)[3][M]) const {}
     __always_inline depth_cutout_shader_t shader(const frame_t &frame, const size_t triangle, float) const {
         const texture_t &texture = frame.mesh->textures[frame.mesh->triangle_textures[triangle]];
         return {&texture, texture.alpha_cutoff > 0.0f, _mm256_set1_ps(texture.alpha_cutoff * 255.0f)};
@@ -672,17 +956,11 @@ struct normals_policy_t {
     static constexpr int N = normal_shader_t::VARYINGS;
     normal_shader_t normal_shader;
 
-    __always_inline void load(const frame_t &frame, const uint32_t vertex, const float facing, float *out) const {
-        const vec3f_t n = frame.scratch->normals[vertex];
-        out[0] = n.x * facing;
-        out[1] = n.y * facing;
-        out[2] = n.z * facing;
-    }
+    __always_inline void load(const frame_t &frame, const uint32_t vertex, float *out) const { load_normal(frame, vertex, out); }
 
-    __always_inline void copy(const float *var, const float facing, float *out) const {
-        out[0] = var[0] * facing;
-        out[1] = var[1] * facing;
-        out[2] = var[2] * facing;
+    template <size_t M>
+    __always_inline void turn(const frame_t &, size_t, const float facing, float (&var)[3][M]) const {
+        turn_directions(facing, var, 0);
     }
 
     __always_inline const normal_shader_t &shader(const frame_t &, size_t, float) const { return normal_shader; }
@@ -715,28 +993,36 @@ struct normals_cutout_policy_t {
     static constexpr int N = normal_cutout_shader_t::VARYINGS;
     texture_filter_t filter;
 
-    __always_inline void load(const frame_t &frame, const uint32_t vertex, const float facing, float *out) const {
-        const vec3f_t n = frame.scratch->normals[vertex];
+    __always_inline void load(const frame_t &frame, const uint32_t vertex, float *out) const {
+        load_normal(frame, vertex, out);
         const vec2f_t uv = frame.mesh->uvs[vertex];
-        out[0] = n.x * facing;
-        out[1] = n.y * facing;
-        out[2] = n.z * facing;
         out[3] = uv.x;
         out[4] = uv.y;
     }
 
-    __always_inline void copy(const float *var, const float facing, float *out) const {
-        out[0] = var[0] * facing;
-        out[1] = var[1] * facing;
-        out[2] = var[2] * facing;
-        out[3] = var[3];
-        out[4] = var[4];
+    template <size_t M>
+    __always_inline void turn(const frame_t &, size_t, const float facing, float (&var)[3][M]) const {
+        turn_directions(facing, var, 0);
     }
 
     __always_inline normal_cutout_shader_t shader(const frame_t &frame, const size_t triangle, float) const {
         const texture_t &texture = frame.mesh->textures[frame.mesh->triangle_textures[triangle]];
         return {&texture, texture.alpha_cutoff > 0.0f, _mm256_set1_ps(texture.alpha_cutoff * 255.0f), filter};
     }
+};
+
+/**
+ * @brief a shader that only draws where its triangle can be seen, the second step of draw_tile_visible_first()
+ */
+template <typename Shader>
+struct owned_shader_t : Shader {
+    static constexpr bool OWNED = true;
+    static constexpr bool CUTOUT = false; // nobody can be seen in its holes
+
+    const tile_owners_t *owners;
+    __m256i number;
+
+    __always_inline __m256i owned(const int32_t x, const int32_t y, const int s) const { return _mm256_cmpeq_epi32(owners->load(x, y, s), number); }
 };
 
 template <int N>
@@ -805,58 +1091,86 @@ __always_inline void grow_rect(pixel_rect_t &rect, const pixel_rect_t &add) {
 constexpr pixel_rect_t EMPTY_RECT = {INT32_MAX, INT32_MAX, INT32_MIN, INT32_MIN};
 
 /**
- * @brief decides culling and facing for a screen space triangle, then fills it
- * @param var_source called as var_source(k, facing, float *out) to fill the varyings of corner k,
- *        facing is -1 when the back side is visible and normals have to be flipped, else 1
- * @param drawn when not null, grows to cover the pixels the triangle could have drawn
+ * @return how many there are in a rect that isn't empty
  */
-template <typename Policy, typename VarSource>
-__always_inline void shade_and_fill(const frame_t &frame, const Policy &policy, const pixel_rect_t &rect, const size_t triangle,
-                                    const vec4f_t s0, const vec4f_t s1, const vec4f_t s2, VarSource var_source, pixel_rect_t *drawn) {
-    constexpr int N = Policy::N;
+__always_inline float pixels_of(const pixel_rect_t &rect) {
+    return static_cast<float>((rect.max_x - rect.min_x + 1) * (rect.max_y - rect.min_y + 1));
+}
 
-    const double area = openrast::simd::triangle_area_exact(s0.x, s0.y, s1.x, s1.y, s2.x, s2.y);
-    if (!(std::fabs(area) > 0.0)) return; // degenerate, or nan from a broken vertex
-
-    // counter clockwise in NDC is the front, the y flip to screen space makes the front side negative
-    const bool back = (area > 0.0) != frame.mirrored;
-    if (is_hidden(frame, triangle, back)) return;
-
-    pixel_rect_t bounds;
-    if (!openrast::simd::triangle_pixel_bounds(s0.x, s0.y, s1.x, s1.y, s2.x, s2.y, rect, &bounds, frame.sample_reach)) return;
-    if (drawn) grow_rect(*drawn, bounds);
-
-    // seen from behind: light the side that faces the camera. a multiply instead of a branch,
-    // facing is random per triangle and a branch would mispredict half the time
-    const float facing = back ? -1.0f : 1.0f;
-
+/**
+ * @brief fills a screen space triangle
+ * @param rect the pixels only this thread draws to
+ * @param bounds the ones in there that the triangle can cover
+ * @param area from triangle_area_exact()
+ * @param load_varyings called with float (&)[3][N] to fill those of all corners, when there are any
+ */
+template <int N, typename LoadVaryings, typename Shader>
+__always_inline void fill_triangle(const frame_t &frame, const pixel_rect_t &rect, const pixel_rect_t &bounds, const double area, const vec4f_t s0,
+                                   const vec4f_t s1, const vec4f_t s2, const LoadVaryings &load_varyings, const Shader &shader) {
     raster_triangle_t<N> tri;
     set_raster_vertex(tri, 0, s0);
     set_raster_vertex(tri, 1, s1);
     set_raster_vertex(tri, 2, s2);
-    if constexpr (N > 0) {
-        for (int k = 0; k < 3; ++k) var_source(k, facing, tri.var[k]);
-    }
+    if constexpr (N > 0) load_varyings(tri.var);
 
     // the exact area is a multiple of 1/256, rounding it to float keeps it away from 0
     if (frame.samples == 1) {
-        openrast::simd::fill_triangle_shaded<1>(frame.target, tri, static_cast<float>(area), bounds, policy.shader(frame, triangle, facing));
+        openrast::simd::fill_triangle_shaded<1>(frame.target, tri, static_cast<float>(area), bounds, rect, shader);
     } else {
-        openrast::simd::fill_triangle_shaded<openrast::simd::MSAA_SAMPLES>(frame.target, tri, static_cast<float>(area), bounds,
-                                                                           policy.shader(frame, triangle, facing));
+        openrast::simd::fill_triangle_shaded<openrast::simd::MSAA_SAMPLES>(frame.target, tri, static_cast<float>(area), bounds, rect, shader);
     }
 }
 
 /**
+ * @return -1 when the back side of a triangle is visible: its normals have to be flipped to light the side that faces the camera.
+ *         else 1. a multiply instead of a branch, facing is random per triangle and a branch would mispredict half the time
+ */
+__always_inline float facing_of(const frame_t &frame, const double area) {
+    // counter clockwise in NDC is the front, the y flip to screen space makes the front side negative
+    return (area > 0.0) != frame.mirrored ? -1.0f : 1.0f;
+}
+
+/**
  * @brief area, culling and pixel bounds of a screen space triangle, without drawing it
+ * @param area gets what triangle_area_exact() says: twice as much, and negative for one that is wound the other way round
  * @return false when it has no area, gets culled or covers no pixel center inside rect
  */
 __always_inline bool visible_bounds(const frame_t &frame, const size_t triangle, const vec4f_t s0, const vec4f_t s1, const vec4f_t s2,
-                                    const pixel_rect_t &rect, pixel_rect_t *bounds) {
-    const double area = openrast::simd::triangle_area_exact(s0.x, s0.y, s1.x, s1.y, s2.x, s2.y);
-    if (!(std::fabs(area) > 0.0)) return false;
-    if (is_hidden(frame, triangle, (area > 0.0) != frame.mirrored)) return false;
+                                    const pixel_rect_t &rect, pixel_rect_t *bounds, double *area) {
+    *area = openrast::simd::triangle_area_exact(s0.x, s0.y, s1.x, s1.y, s2.x, s2.y);
+    if (!(std::fabs(*area) > 0.0)) return false; // degenerate, or nan from a broken vertex
+    if (is_hidden(frame, triangle, (*area > 0.0) != frame.mirrored)) return false;
     return openrast::simd::triangle_pixel_bounds(s0.x, s0.y, s1.x, s1.y, s2.x, s2.y, rect, bounds, frame.sample_reach);
+}
+
+/**
+ * @brief fills a screen space triangle that is known to be visible
+ * @param bounds, area from visible_bounds()
+ * @param var_source called as var_source(k, float *out) to load the varyings of corner k
+ */
+template <typename Policy, typename VarSource>
+__always_inline void shade_and_fill(const frame_t &frame, const Policy &policy, const pixel_rect_t &rect, const size_t triangle, const pixel_rect_t &bounds,
+                                    const double area, const vec4f_t s0, const vec4f_t s1, const vec4f_t s2, const VarSource &var_source) {
+    const float facing = facing_of(frame, area);
+    const auto load_varyings = [&](auto &var) {
+        for (int k = 0; k < 3; ++k) var_source(k, var[k]);
+        policy.turn(frame, triangle, facing, var);
+    };
+    fill_triangle<Policy::N>(frame, rect, bounds, area, s0, s1, s2, load_varyings, policy.shader(frame, triangle, facing));
+}
+
+/**
+ * @brief fills a screen space triangle if it is visible
+ * @param drawn when not null, grows to cover the pixels the triangle could have drawn
+ */
+template <typename Policy, typename VarSource>
+__always_inline void shade_and_fill(const frame_t &frame, const Policy &policy, const pixel_rect_t &rect, const size_t triangle,
+                                    const vec4f_t s0, const vec4f_t s1, const vec4f_t s2, const VarSource &var_source, pixel_rect_t *drawn) {
+    pixel_rect_t bounds;
+    double area;
+    if (!visible_bounds(frame, triangle, s0, s1, s2, rect, &bounds, &area)) return;
+    if (drawn) grow_rect(*drawn, bounds);
+    shade_and_fill(frame, policy, rect, triangle, bounds, area, s0, s1, s2, var_source);
 }
 
 /**
@@ -866,18 +1180,18 @@ template <typename Policy>
 __always_inline void draw_mesh_triangle(const frame_t &frame, const Policy &policy, const pixel_rect_t &rect, const vec4f_t *screen,
                                         const size_t triangle, const uint32_t *corner, pixel_rect_t *drawn = nullptr) {
     shade_and_fill(frame, policy, rect, triangle, screen[corner[0]], screen[corner[1]], screen[corner[2]],
-                   [&](const int c, const float facing, float *out) { policy.load(frame, corner[c], facing, out); }, drawn);
+                   [&](const int c, float *out) { policy.load(frame, corner[c], out); }, drawn);
 }
 
 /**
- * @brief draws one triangle of a clipped polygon, var are the varyings of its corners before the facing flip
+ * @brief draws one triangle of a clipped polygon, var are the varyings of its corners before the policy turns them
  */
 template <typename Policy>
 __always_inline void draw_clipped_triangle(const frame_t &frame, const Policy &policy, const pixel_rect_t &rect, const size_t triangle,
                                            const vec4f_t s0, const vec4f_t s1, const vec4f_t s2, const float *const *var,
                                            pixel_rect_t *drawn = nullptr) {
     shade_and_fill(frame, policy, rect, triangle, s0, s1, s2,
-                   [&](const int c, const float facing, float *out) { policy.copy(var[c], facing, out); }, drawn);
+                   [&](const int c, float *out) { std::copy_n(var[c], Policy::N, out); }, drawn);
 }
 
 /**
@@ -894,7 +1208,7 @@ __attribute__((noinline, cold)) void clip_triangle(const frame_t &frame, const P
         // recomputed instead of stored for every vertex, few triangles need clipping. same math, same result
         const vec3f_t p = frame.mesh->positions[corner[k]];
         buffers[0][k].pos = mat4f_mul_vec4f(&frame.mvp, {p.x, p.y, p.z, 1.0f});
-        policy.load(frame, corner[k], 1.0f, buffers[0][k].var);
+        policy.load(frame, corner[k], buffers[0][k].var);
     }
 
     int current = 0;
@@ -917,12 +1231,120 @@ __attribute__((noinline, cold)) void clip_triangle(const frame_t &frame, const P
 }
 
 /**
+ * @brief what is known of 8 mesh triangles that need no clipping
+ */
+struct seen8_t {
+    uint32_t seen;    // a bit for each that can be seen, nothing else is known of the others
+    uint32_t rounded; // a bit for each whose area isn't quite right
+    __m256 area;      // see triangle_areas()
+    openrast::simd::bounds8_t bounds;
+};
+
+/**
+ * @param corner_of called with the number of a triangle from 0 to 7, returns where its 3 vertexes are
+ */
+template <typename CornerOf>
+__always_inline openrast::simd::triangles8_t load_triangles8(const vec4f_t *screen, const CornerOf &corner_of) {
+    const auto corners = [&](const int k) {
+        return openrast::simd::load_corners8([&](const int lane) { return &screen[corner_of(lane)[k]]; });
+    };
+    return {corners(0), corners(1), corners(2)};
+}
+
+/**
+ * @brief draws those of 8 mesh triangles that can be seen
+ * @param triangle_of called with a lane, returns which one of the mesh it is
+ * @param drawn when not null, grows to cover the pixels the triangles could have drawn
+ */
+template <typename Policy, typename Triangle>
+__always_inline void draw_mesh_triangles(const frame_t &frame, const Policy &policy, const pixel_rect_t &rect, const vec4f_t *screen, const seen8_t &eight,
+                                         const Triangle &triangle_of, pixel_rect_t *drawn = nullptr) {
+    alignas(32) int32_t min_x[8], min_y[8], max_x[8], max_y[8];
+    _mm256_store_si256(reinterpret_cast<__m256i *>(min_x), eight.bounds.min_x);
+    _mm256_store_si256(reinterpret_cast<__m256i *>(min_y), eight.bounds.min_y);
+    _mm256_store_si256(reinterpret_cast<__m256i *>(max_x), eight.bounds.max_x);
+    _mm256_store_si256(reinterpret_cast<__m256i *>(max_y), eight.bounds.max_y);
+    alignas(32) float area[8];
+    _mm256_store_ps(area, eight.area);
+    for (uint32_t left = eight.seen; left != 0; left &= left - 1) {
+        const size_t i = static_cast<size_t>(__builtin_ctz(left));
+        const size_t triangle = triangle_of(i);
+        const uint32_t *corner = &frame.indexes[triangle * 3];
+        const vec4f_t s0 = screen[corner[0]], s1 = screen[corner[1]], s2 = screen[corner[2]];
+        const pixel_rect_t bounds = {min_x[i], min_y[i], max_x[i], max_y[i]};
+        if (drawn) grow_rect(*drawn, bounds);
+        // the same one as everywhere else, to the last bit
+        const double exact = __builtin_expect(eight.rounded >> i & 1, 0) ? openrast::simd::triangle_area_exact(s0.x, s0.y, s1.x, s1.y, s2.x, s2.y)
+                                                                         : static_cast<double>(area[i]);
+        shade_and_fill(frame, policy, rect, triangle, bounds, exact, s0, s1, s2, [&](const int c, float *out) { policy.load(frame, corner[c], out); });
+    }
+}
+
+/**
+ * @brief says which of 8 triangles can be seen
+ */
+struct look8_t {
+    const frame_t &frame;
+    const vec4f_t *screen;
+    pixel_rect_t rect;
+    // the bits of the sides that hide a triangle whose area is above 0, and one below 0
+    __m128i hidden_above, hidden_below;
+    uint32_t common_above, common_below; // 0xFF when that hides all, for a mesh whose triangles are all alike
+
+    look8_t(const frame_t &f, const pixel_rect_t &r) : frame(f), screen(f.scratch->screen.data()), rect(r) {
+        // see is_hidden(), above 0 is the back unless the mesh is mirrored
+        const uint8_t above = f.hidden[!f.mirrored], below = f.hidden[f.mirrored];
+        hidden_above = _mm_set1_epi8(static_cast<char>(above));
+        hidden_below = _mm_set1_epi8(static_cast<char>(below));
+        common_above = f.common_sides & above ? 0xFF : 0;
+        common_below = f.common_sides & below ? 0xFF : 0;
+    }
+
+    /**
+     * @param corner the vertexes of the first one, those of the others follow
+     * @return false when one of them has to be clipped, or has a broken vertex. then nothing is known about any of them
+     */
+    __always_inline bool operator()(const size_t triangle, const uint32_t *corner, seen8_t *out) const {
+        const openrast::simd::triangles8_t t = load_triangles8(screen, [corner](const int lane) { return corner + 3 * lane; });
+
+        // transform_vertices() puts a vertex behind the near plane at infinity, and one beyond the guard band at minus infinity
+        const __m256 infinity = _mm256_set1_ps(INFINITY);
+        const __m256 sum = _mm256_andnot_ps(_mm256_set1_ps(-0.0f), _mm256_add_ps(_mm256_add_ps(t.a.x, t.b.x), t.c.x));
+        const uint32_t finite = static_cast<uint32_t>(_mm256_movemask_ps(_mm256_cmp_ps(sum, infinity, _CMP_LT_OQ)));
+        if (__builtin_expect(finite != 0xFF, 0)) {
+            // nothing is left of a triangle that is behind the near plane as a whole. min takes the other one for nan, the sum doesn't
+            const __m256 nearest = _mm256_min_ps(_mm256_min_ps(t.a.x, t.b.x), t.c.x);
+            const __m256 behind = _mm256_and_ps(_mm256_cmp_ps(nearest, infinity, _CMP_EQ_OQ), _mm256_cmp_ps(sum, infinity, _CMP_EQ_OQ));
+            if ((finite | static_cast<uint32_t>(_mm256_movemask_ps(behind))) != 0xFF) return false;
+        }
+
+        out->area = openrast::simd::triangle_areas(t, &out->rounded);
+        const __m256 zero = _mm256_setzero_ps();
+        const uint32_t above = static_cast<uint32_t>(_mm256_movemask_ps(_mm256_cmp_ps(out->area, zero, _CMP_GT_OQ)));
+        const uint32_t below = static_cast<uint32_t>(_mm256_movemask_ps(_mm256_cmp_ps(out->area, zero, _CMP_LT_OQ)));
+        uint32_t hides_above = common_above, hides_below = common_below;
+        if (frame.sides) {
+            const __m128i sides = _mm_loadl_epi64(reinterpret_cast<const __m128i *>(frame.sides + triangle)), none = _mm_setzero_si128();
+            hides_above = ~static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_and_si128(sides, hidden_above), none)));
+            hides_below = ~static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_and_si128(sides, hidden_below), none)));
+        }
+        out->seen = finite & ((above & ~hides_above) | (below & ~hides_below));
+        if (out->seen == 0) return true;
+
+        uint32_t empty;
+        out->bounds = openrast::simd::pixel_bounds8(t, rect, frame.sample_reach, &empty);
+        out->seen &= ~empty;
+        return true;
+    }
+};
+
+/**
  * @brief rejects and clips the triangles [first, last) in order and hands every screen space triangle to sink:
  *        sink.mesh_triangle(triangle, corner) when it needed no clipping, else sink.clipped_triangle() for
  *        every triangle the clipped polygon gets split into
  */
 template <typename Policy, typename Sink>
-void walk_triangles(const frame_t &frame, const Policy &policy, const size_t first, const size_t last, Sink &sink) {
+void walk_one_by_one(const frame_t &frame, const Policy &policy, const size_t first, const size_t last, Sink &sink) {
     const uint32_t *indexes = frame.indexes;
     const uint16_t *outcodes = frame.scratch->outcodes.data();
 
@@ -945,6 +1367,29 @@ void walk_triangles(const frame_t &frame, const Policy &policy, const size_t fir
 }
 
 /**
+ * @brief walk_one_by_one(), but it looks at 8 triangles at a time: sink.mesh_triangles(triangle, corner, seen8_t) gets those that
+ *        can be seen, and only what has to be clipped or is left over at the end goes one by one
+ */
+template <typename Policy, typename Sink>
+void walk_triangles(const frame_t &frame, const Policy &policy, const size_t first, const size_t last, Sink &sink) {
+    size_t t = first;
+    // a triangle beyond the far plane is gone as a whole or not at all, and only the outcodes know that
+    if (!(frame.scratch->all_outcodes & OUT_FAR)) {
+        const look8_t look(frame, sink.screen_rect());
+        for (; t + 8 <= last; t += 8) {
+            const uint32_t *corner = &frame.indexes[t * 3];
+            seen8_t eight;
+            if (__builtin_expect(look(t, corner, &eight), 1)) {
+                if (eight.seen) sink.mesh_triangles(t, corner, eight);
+            } else {
+                walk_one_by_one(frame, policy, t, t + 8, sink);
+            }
+        }
+    }
+    walk_one_by_one(frame, policy, t, last, sink);
+}
+
+/**
  * @brief draws every triangle right away, the single threaded path without msaa
  */
 template <typename Policy>
@@ -954,8 +1399,14 @@ struct direct_sink_t {
     pixel_rect_t rect;
     const vec4f_t *screen; // scratch->screen, cached because the pixel stores could alias it
 
+    const pixel_rect_t &screen_rect() const { return rect; }
+
     __always_inline void mesh_triangle(const size_t triangle, const uint32_t *corner) {
         draw_mesh_triangle(frame, policy, rect, screen, triangle, corner);
+    }
+
+    __always_inline void mesh_triangles(const size_t first, const uint32_t *, const seen8_t &eight) {
+        draw_mesh_triangles(frame, policy, rect, screen, eight, [first](const size_t lane) { return first + lane; });
     }
 
     __always_inline void clipped_triangle(const size_t triangle, const vec4f_t s0, const vec4f_t s1, const vec4f_t s2, const float *const *var) {
@@ -968,10 +1419,14 @@ struct direct_sink_t {
 // tiles are this big when the screen still gets enough of them, else half as big. small tiles balance the
 // threads better, big ones cost less per triangle (fewer triangles land in more than one tile)
 constexpr int32_t TILE_SHIFT_BIG = 6;
+static_assert(1 << TILE_SHIFT_BIG == LARGEST_TILE, "the size of the buffers for drawing in two steps");
 constexpr size_t MIN_BIG_TILES = 256;
 
+// one thread guesses how many layers of triangles there are in at most this many parts of the picture, see tiles_pay_off()
+constexpr size_t MAX_GUESSES = 256;
+
 // most varyings a policy can have, clipped triangles store them in the bins
-constexpr int MAX_VARYINGS = 14;
+constexpr int MAX_VARYINGS = 15;
 
 // bin entries are triangle indexes, or with this bit set an index into bin_chunk_t::clipped
 constexpr uint32_t CLIPPED_BIT = 1u << 31;
@@ -987,11 +1442,6 @@ constexpr size_t VERTEX_BLOCK = 4096;
 // at most this many triangles in all tiles together get drawn on the calling thread, see render_mesh()
 constexpr size_t INLINE_TILE_ENTRIES = 64;
 
-struct tile_work_t {
-    uint32_t entries;
-    uint32_t tile;
-};
-
 struct clipped_triangle_t {
     vec4f_t screen[3];
     float var[3][MAX_VARYINGS];
@@ -999,17 +1449,30 @@ struct clipped_triangle_t {
 };
 
 /**
+ * @brief the triangles of a chunk that touch a tile
+ */
+struct tile_list_t {
+    std::vector<uint32_t> entries; // in mesh order
+    float area = 0.0f;             // about how many pixels of the tile they cover, all of them together. only for the policies that ask
+
+    void clear() {
+        entries.clear();
+        area = 0.0f;
+    }
+};
+
+/**
  * @brief the triangles of one consecutive range of the mesh, sorted into the tiles they touch
  */
 struct bin_chunk_t {
-    std::vector<std::vector<uint32_t>> tiles; // entries in mesh order
-    std::vector<uint32_t> used;               // the tiles with entries, so a small mesh costs nothing per empty tile
+    std::vector<tile_list_t> tiles;
+    std::vector<uint32_t> used; // the tiles with entries, so a small mesh costs nothing per empty tile
     std::vector<clipped_triangle_t> clipped;
 
     void reset(const size_t tile_count) {
         if (tiles.size() != tile_count) {
             tiles.resize(tile_count);
-            for (std::vector<uint32_t> &list : tiles) list.clear();
+            for (tile_list_t &list : tiles) list.clear();
         } else {
             for (const uint32_t tile : used) tiles[tile].clear();
         }
@@ -1024,10 +1487,13 @@ struct tile_grid_t {
     int32_t tiles_y;
     pixel_rect_t screen;
 
-    static tile_grid_t make(const pixel_rect_t &screen) {
+    /**
+     * @param threads that draw the tiles. a single one always gets big ones
+     */
+    static tile_grid_t make(const pixel_rect_t &screen, const unsigned threads) {
         tile_grid_t grid{TILE_SHIFT_BIG, 0, 0, screen};
         grid.resize();
-        if (grid.count() < MIN_BIG_TILES) {
+        if (threads > 1 && grid.count() < MIN_BIG_TILES) {
             grid.shift = TILE_SHIFT_BIG - 1;
             grid.resize();
         }
@@ -1041,32 +1507,107 @@ struct tile_grid_t {
 
     size_t count() const { return static_cast<size_t>(tiles_x) * static_cast<size_t>(tiles_y); }
 
-    pixel_rect_t tile_rect(const size_t tile) const {
+    size_t tile_at(const int32_t x, const int32_t y) const { return static_cast<size_t>(y) * static_cast<size_t>(tiles_x) + static_cast<size_t>(x); }
+
+    /**
+     * @return the pixels of count tiles side by side
+     */
+    pixel_rect_t tile_rect(const size_t tile, const uint32_t count = 1) const {
         const int32_t size = 1 << shift;
         const int32_t x = static_cast<int32_t>(tile % static_cast<size_t>(tiles_x)) * size;
         const int32_t y = static_cast<int32_t>(tile / static_cast<size_t>(tiles_x)) * size;
-        return {x, y, std::min(x + size - 1, screen.max_x), std::min(y + size - 1, screen.max_y)};
+        return {x, y, std::min(x + static_cast<int32_t>(count) * size - 1, screen.max_x), std::min(y + size - 1, screen.max_y)};
     }
 };
+
+/**
+ * @brief calls add(tile, covered) for a triangle that reaches several tiles, where covered is about how many pixels of the tile it covers
+ * @param tiles in x and y, from the first one in the box around the triangle to the last one. it doesn't reach those in the corners of the
+ *        box, and a big one covers some completely
+ * @param bounds, area from visible_bounds()
+ */
+template <typename Add>
+__always_inline void add_to_tiles(const tile_grid_t &grid, const pixel_rect_t &tiles, const pixel_rect_t &bounds, const double area, const float sample_reach,
+                                  const vec4f_t s0, const vec4f_t s1, const vec4f_t s2, const Add &add) {
+    // of a tile that it covers in part, about as much as of the whole box
+    const float width = std::max({s0.x, s1.x, s2.x}) - std::min({s0.x, s1.x, s2.x}), height = std::max({s0.y, s1.y, s2.y}) - std::min({s0.y, s1.y, s2.y});
+    const float share = 0.5f * static_cast<float>(std::fabs(area)) / (width * height);
+    // it reaches every tile of a box that is only one tile wide or high
+    const bool has_corners = tiles.min_x != tiles.max_x && tiles.min_y != tiles.max_y;
+    openrast::simd::edge_setup_t edges;
+    if (has_corners) {
+        const vec4f_t &a = area < 0.0 ? s2 : s1, &b = area < 0.0 ? s1 : s2;
+        openrast::simd::setup_edges(_mm_setr_ps(s0.x, a.x, b.x, s0.x), _mm_setr_ps(s0.y, a.y, b.y, s0.y), edges);
+    }
+
+    for (int32_t y = tiles.min_y; y <= tiles.max_y; ++y) {
+        for (int32_t x = tiles.min_x; x <= tiles.max_x; ++x) {
+            const pixel_rect_t part = {std::max(bounds.min_x, x << grid.shift), std::max(bounds.min_y, y << grid.shift),
+                                       std::min(bounds.max_x, ((x + 1) << grid.shift) - 1), std::min(bounds.max_y, ((y + 1) << grid.shift) - 1)};
+            float covered = share;
+            if (has_corners) {
+                const openrast::simd::block_cover_t cover = openrast::simd::classify_block(edges, part, sample_reach);
+                if (cover == openrast::simd::BLOCK_OUTSIDE) continue;
+                if (cover == openrast::simd::BLOCK_INSIDE) covered = 1.0f;
+            }
+            add(grid.tile_at(x, y), covered * pixels_of(part));
+        }
+    }
+}
+
+/**
+ * @brief the tiles in the box around a triangle, in x and y
+ * @param bounds clamped to the screen, never negative
+ */
+__always_inline pixel_rect_t tiles_around(const tile_grid_t &grid, const pixel_rect_t &bounds) {
+    return {bounds.min_x >> grid.shift, bounds.min_y >> grid.shift, bounds.max_x >> grid.shift, bounds.max_y >> grid.shift};
+}
 
 template <typename Policy>
 struct bin_sink_t {
     static_assert(Policy::N <= MAX_VARYINGS, "raise MAX_VARYINGS");
+    static constexpr bool AREAS = layers_from<Policy>() > 0.0f;
 
     const frame_t &frame;
     const tile_grid_t &grid;
     bin_chunk_t &chunk;
     const vec4f_t *screen;
 
+    const pixel_rect_t &screen_rect() const { return grid.screen; }
+
     __always_inline void mesh_triangle(const size_t triangle, const uint32_t *corner) {
+        const vec4f_t s0 = screen[corner[0]], s1 = screen[corner[1]], s2 = screen[corner[2]];
         pixel_rect_t bounds;
-        if (!visible_bounds(frame, triangle, screen[corner[0]], screen[corner[1]], screen[corner[2]], grid.screen, &bounds)) return;
-        add(static_cast<uint32_t>(triangle), bounds);
+        double area;
+        if (!visible_bounds(frame, triangle, s0, s1, s2, grid.screen, &bounds, &area)) return;
+        add(static_cast<uint32_t>(triangle), bounds, area, s0, s1, s2);
+    }
+
+    __always_inline void mesh_triangles(const size_t first, const uint32_t *corners, const seen8_t &eight) {
+        const openrast::simd::bounds8_t &b = eight.bounds;
+        const __m256i shift = _mm256_set1_epi32(grid.shift);
+        const __m256i x0 = _mm256_srlv_epi32(b.min_x, shift), y0 = _mm256_srlv_epi32(b.min_y, shift);
+        const __m256i x1 = _mm256_srlv_epi32(b.max_x, shift), y1 = _mm256_srlv_epi32(b.max_y, shift);
+        const __m256i one = _mm256_and_si256(_mm256_cmpeq_epi32(x0, x1), _mm256_cmpeq_epi32(y0, y1));
+        const uint32_t one_tile = static_cast<uint32_t>(_mm256_movemask_ps(_mm256_castsi256_ps(one)));
+        alignas(32) uint32_t tile[8];
+        alignas(32) float area[8];
+        _mm256_store_si256(reinterpret_cast<__m256i *>(tile), _mm256_add_epi32(_mm256_mullo_epi32(y0, _mm256_set1_epi32(grid.tiles_x)), x0));
+        _mm256_store_ps(area, _mm256_mul_ps(_mm256_andnot_ps(_mm256_set1_ps(-0.0f), eight.area), _mm256_set1_ps(0.5f)));
+        for (uint32_t left = eight.seen; left != 0; left &= left - 1) {
+            const size_t i = static_cast<size_t>(__builtin_ctz(left));
+            if (__builtin_expect(one_tile >> i & 1, 1)) {
+                add_to_tile(tile[i], static_cast<uint32_t>(first + i), area[i]);
+            } else {
+                mesh_triangle(first + i, corners + 3 * i);
+            }
+        }
     }
 
     void clipped_triangle(const size_t triangle, const vec4f_t s0, const vec4f_t s1, const vec4f_t s2, const float *const *var) {
         pixel_rect_t bounds;
-        if (!visible_bounds(frame, triangle, s0, s1, s2, grid.screen, &bounds)) return;
+        double area;
+        if (!visible_bounds(frame, triangle, s0, s1, s2, grid.screen, &bounds, &area)) return;
 
         clipped_triangle_t &out = chunk.clipped.emplace_back();
         out.screen[0] = s0;
@@ -1076,23 +1617,122 @@ struct bin_sink_t {
             for (int i = 0; i < Policy::N; ++i) out.var[k][i] = var[k][i];
         }
         out.triangle = static_cast<uint32_t>(triangle);
-        add(CLIPPED_BIT | static_cast<uint32_t>(chunk.clipped.size() - 1), bounds);
+        add(CLIPPED_BIT | static_cast<uint32_t>(chunk.clipped.size() - 1), bounds, area, s0, s1, s2);
     }
 
-    __always_inline void add(const uint32_t entry, const pixel_rect_t &bounds) {
-        // bounds are clamped to the screen, never negative
-        const int32_t tx0 = bounds.min_x >> grid.shift;
-        const int32_t tx1 = bounds.max_x >> grid.shift;
-        const int32_t ty0 = bounds.min_y >> grid.shift;
-        const int32_t ty1 = bounds.max_y >> grid.shift;
-        for (int32_t ty = ty0; ty <= ty1; ++ty) {
-            for (int32_t tx = tx0; tx <= tx1; ++tx) {
-                const size_t tile = static_cast<size_t>(ty) * grid.tiles_x + tx;
-                std::vector<uint32_t> &list = chunk.tiles[tile];
-                if (list.empty()) chunk.used.push_back(static_cast<uint32_t>(tile));
-                list.push_back(entry);
+    /**
+     * @param area of the triangle, from visible_bounds()
+     */
+    __always_inline void add(const uint32_t entry, const pixel_rect_t &bounds, const double area, const vec4f_t s0, const vec4f_t s1, const vec4f_t s2) {
+        const pixel_rect_t tiles = tiles_around(grid, bounds);
+        if (tiles.min_x == tiles.max_x && tiles.min_y == tiles.max_y) {
+            add_to_tile(grid.tile_at(tiles.min_x, tiles.min_y), entry, 0.5f * static_cast<float>(std::fabs(area)));
+        } else {
+            add_to_several(tiles, entry, bounds, area, s0, s1, s2);
+        }
+    }
+
+    /**
+     * @param area how many pixels of the tile the triangle covers
+     */
+    __always_inline void add_to_tile(const size_t tile, const uint32_t entry, const float area) {
+        tile_list_t &list = chunk.tiles[tile];
+        if (list.entries.empty()) chunk.used.push_back(static_cast<uint32_t>(tile));
+        list.entries.push_back(entry);
+        if (AREAS) list.area += area;
+    }
+
+    __attribute__((noinline)) void add_to_several(const pixel_rect_t &tiles, const uint32_t entry, const pixel_rect_t &bounds, const double area,
+                                                  const vec4f_t s0, const vec4f_t s1, const vec4f_t s2) {
+        add_to_tiles(grid, tiles, bounds, area, frame.sample_reach, s0, s1, s2, [&](const size_t tile, const float covered) { add_to_tile(tile, entry, covered); });
+    }
+};
+
+/**
+ * @brief what some of the triangles of a mesh say about how much of a tile all of them cover, see mesh_sample()
+ */
+struct tile_guess_t {
+    float area = 0.0f;      // pixels
+    float triangles = 0.0f;
+};
+
+/**
+ * @brief adds up what a picture will have in its tiles, every triangle of mesh_t::samples for all those it stands for
+ */
+struct guess_sink_t {
+    const frame_t &frame;
+    const tile_grid_t &grid;
+    tile_guess_t *guesses;
+    const vec4f_t *screen;
+    float stands_for = 1.0f;
+    pixel_rect_t reached = EMPTY_RECT; // the tiles with a triangle are in there, in x and y
+
+    void mesh_triangle(const size_t triangle, const uint32_t *corner) { add(triangle, screen[corner[0]], screen[corner[1]], screen[corner[2]]); }
+
+    void clipped_triangle(const size_t triangle, const vec4f_t s0, const vec4f_t s1, const vec4f_t s2, const float *const *) { add(triangle, s0, s1, s2); }
+
+    __always_inline void add(const size_t triangle, const vec4f_t s0, const vec4f_t s1, const vec4f_t s2) {
+        pixel_rect_t bounds;
+        double area;
+        if (!visible_bounds(frame, triangle, s0, s1, s2, grid.screen, &bounds, &area)) return;
+        if (stands_for > 1.0f) {
+            // about as much of the part of it on the screen as of the box around it
+            const float width = std::max({s0.x, s1.x, s2.x}) - std::min({s0.x, s1.x, s2.x}), height = std::max({s0.y, s1.y, s2.y}) - std::min({s0.y, s1.y, s2.y});
+            spread(bounds, stands_for * 0.5f * static_cast<float>(std::fabs(area)) / (width * height) * pixels_of(bounds));
+            return;
+        }
+        const pixel_rect_t tiles = tiles_around(grid, bounds);
+        grow_rect(reached, tiles);
+        const auto add_to_tile = [&](const size_t tile, const float covered) {
+            guesses[tile].area += covered;
+            guesses[tile].triangles += 1.0f;
+        };
+        if (tiles.min_x == tiles.max_x && tiles.min_y == tiles.max_y) {
+            add_to_tile(grid.tile_at(tiles.min_x, tiles.min_y), 0.5f * static_cast<float>(std::fabs(area)));
+        } else {
+            add_to_tiles(grid, tiles, bounds, area, frame.sample_reach, s0, s1, s2, add_to_tile);
+        }
+    }
+
+    /**
+     * @brief the triangles a sample stands for are around it, nobody knows where. so it spreads them over a square with four times
+     *        their area, which overlaps with those of its neighbours. without that a few tiles would get all and others nothing
+     * @param area of all of them together, pixels
+     */
+    __always_inline void spread(const pixel_rect_t &bounds, const float area) {
+        const int32_t half = static_cast<int32_t>(std::sqrt(std::min(area, 1e9f)));
+        const int32_t x = (bounds.min_x + bounds.max_x) / 2, y = (bounds.min_y + bounds.max_y) / 2;
+        const pixel_rect_t square = {std::max(x - half, 0), std::max(y - half, 0), std::min(x + half, grid.screen.max_x), std::min(y + half, grid.screen.max_y)};
+        const pixel_rect_t tiles = tiles_around(grid, square);
+        grow_rect(reached, tiles);
+        const float each = 1.0f / pixels_of(square);
+        for (int32_t ty = tiles.min_y; ty <= tiles.max_y; ++ty) {
+            for (int32_t tx = tiles.min_x; tx <= tiles.max_x; ++tx) {
+                const pixel_rect_t part = {std::max(square.min_x, tx << grid.shift), std::max(square.min_y, ty << grid.shift),
+                                           std::min(square.max_x, ((tx + 1) << grid.shift) - 1), std::min(square.max_y, ((ty + 1) << grid.shift) - 1)};
+                const float share = pixels_of(part) * each;
+                guesses[grid.tile_at(tx, ty)].area += share * area;
+                guesses[grid.tile_at(tx, ty)].triangles += share * stands_for;
             }
         }
+    }
+};
+
+/**
+ * @brief what one thread pays for drawing tile by tile and what it gets for that
+ */
+struct tile_gain_t {
+    float saved = 0.0f; // pixels that it doesn't have to draw
+    float cost = 0.0f;  // the time for the tiles, as so many pixels
+
+    /**
+     * @brief adds a tile with triangles. sorting a triangle into the tiles takes as long as shading a pixel, or as long as 8 pixels of
+     *        a shadow map, which has nothing but the depth
+     */
+    template <typename Policy>
+    void add(const tile_guess_t &guess, const float pixels) {
+        saved += std::max(saved_pixels<Policy>(guess.area, pixels, guess.triangles), 0.0f);
+        cost += 0.1f * pixels + (policy_near_to_far<Policy>::value ? 8.0f : 1.2f) * guess.triangles;
     }
 };
 
@@ -1113,6 +1753,18 @@ inline void clear_rect(const frame_t &frame, const pixel_rect_t &rect, const col
         const size_t row = static_cast<size_t>(y) * stride + static_cast<size_t>(rect.min_x);
         std::fill_n(frame.fb->buffer + row, count, color);
         std::fill_n(frame.db->buffer + row, count, INFINITY);
+    }
+}
+
+/**
+ * @brief clear_rect() for the whole picture or shadow map
+ */
+inline void clear_all(const frame_t &frame, const color_t color) {
+    if (frame.fb) {
+        openrast::clear_buf_FB2(frame.fb, color);
+        openrast::clear_DB(frame.db, INFINITY);
+    } else {
+        std::fill_n(frame.target.depth, frame.target.plane, INFINITY);
     }
 }
 
@@ -1171,7 +1823,8 @@ inline void materialize_samples(const frame_t &frame, const pixel_rect_t &rect, 
 }
 
 /**
- * @brief the average of 4 colors for 8 pixels, every channel rounded to nearest
+ * @brief the average of 4 colors for 8 pixels, every channel rounded to nearest. where some of them are too bright for the
+ *        screen, that light gets averaged and not the byte that says how much it is, see keep_brightness()
  */
 __always_inline __m256i average_samples(const __m256i a, const __m256i b, const __m256i c, const __m256i d) {
     const __m256i zero = _mm256_setzero_si256();
@@ -1183,7 +1836,12 @@ __always_inline __m256i average_samples(const __m256i a, const __m256i b, const 
                                     _mm256_add_epi16(_mm256_unpackhi_epi8(c, zero), _mm256_unpackhi_epi8(d, zero)));
     low = _mm256_srli_epi16(_mm256_add_epi16(low, two), 2);
     high = _mm256_srli_epi16(_mm256_add_epi16(high, two), 2);
-    return _mm256_packus_epi16(low, high);
+    const __m256i average = _mm256_packus_epi16(low, high);
+    if (__builtin_expect(!any_too_bright(_mm256_and_si256(_mm256_and_si256(a, b), _mm256_and_si256(c, d))), 1)) return average;
+
+    const __m256 sum = _mm256_add_ps(_mm256_add_ps(brightness_of(a), brightness_of(b)), _mm256_add_ps(brightness_of(c), brightness_of(d)));
+    const __m256i opaque = _mm256_set1_epi32(static_cast<int>(0xFF000000u));
+    return keep_brightness(_mm256_or_si256(average, opaque), _mm256_mul_ps(sum, _mm256_set1_ps(0.25f)), _mm256_set1_epi32(-1));
 }
 
 /**
@@ -1204,6 +1862,14 @@ inline void resolve_samples(const frame_t &frame, const pixel_rect_t &rect) {
 
     const auto load = [](const uint32_t *p) { return _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p)); };
 
+    // every row ends with a group that may have less than 8 pixels. the others look like black ones, which aren't too bright
+    const int32_t left = (rect.max_x - rect.min_x + 1) % 8;
+    const __m256i rest = _mm256_cmpgt_epi32(_mm256_set1_epi32(left), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7));
+    const __m256i black = _mm256_andnot_si256(rest, _mm256_set1_epi32(static_cast<int>(0xFF000000u)));
+    const auto load_rest = [rest, black](const uint32_t *p) {
+        return _mm256_or_si256(_mm256_maskload_epi32(reinterpret_cast<const int *>(p), rest), black);
+    };
+
     for (int32_t y = rect.min_y; y <= rect.max_y; ++y) {
         const size_t row = static_cast<size_t>(y) * t.stride;
         size_t i = row + static_cast<size_t>(rect.min_x);
@@ -1217,38 +1883,158 @@ inline void resolve_samples(const frame_t &frame, const pixel_rect_t &rect) {
                                                _mm256_min_ps(_mm256_loadu_ps(d2 + i), _mm256_loadu_ps(d3 + i)));
             _mm256_storeu_ps(frame.db->buffer + i, depth);
         }
+        if (left == 0) continue;
 
-        for (; i < end; ++i) {
-            uint32_t color = 0;
-            for (int shift = 0; shift < 32; shift += 8) {
-                const uint32_t sum = (c0[i] >> shift & 0xFF) + (c1[i] >> shift & 0xFF) + (c2[i] >> shift & 0xFF) + (c3[i] >> shift & 0xFF);
-                color |= (sum + 2) / 4 << shift;
-            }
-            frame.fb->buffer[i] = color;
-            frame.db->buffer[i] = std::min(std::min(d0[i], d1[i]), std::min(d2[i], d3[i]));
-        }
+        const __m256i color = average_samples(load_rest(c0 + i), load_rest(c1 + i), load_rest(c2 + i), load_rest(c3 + i));
+        _mm256_maskstore_epi32(reinterpret_cast<int *>(frame.fb->buffer + i), rest, color);
+        const __m256 depth = _mm256_min_ps(_mm256_min_ps(_mm256_maskload_ps(d0 + i, rest), _mm256_maskload_ps(d1 + i, rest)),
+                                           _mm256_min_ps(_mm256_maskload_ps(d2 + i, rest), _mm256_maskload_ps(d3 + i, rest)));
+        _mm256_maskstore_ps(frame.db->buffer + i, rest, depth);
     }
 }
 
 /**
- * @brief draws everything binned into one tile, chunk by chunk, so the order is the same as single threaded
+ * @brief what a thread needs for the tiles it draws in two steps and for those with something see-through, kept from frame to frame
+ */
+struct alignas(64) tile_scratch_t {
+    std::vector<tile_triangle_t> triangles;
+    std::vector<seen_pixels_t> seen;
+    tile_owners_t owners;
+    tile_layers_t layers;
+};
+
+/**
+ * @brief the triangles in a tile
+ */
+struct tile_view_t {
+    const std::vector<bin_chunk_t> *chunks;
+    size_t chunk_count;
+    size_t tile;
+    pixel_rect_t rect; // its pixels
+    size_t count;      // of triangles
+    bool cleared;      // nothing has been drawn to it yet
+};
+
+/**
+ * @brief the first step of draw_tile_visible_first(): writes the depth of the tile and finds out which triangle can be seen where
+ * @param uv where the texture coordinates are among the varyings of clipped triangles, only for a mesh with cutouts
+ * @param scratch gets the triangles of the tile in mesh order, the pixels each of them was drawn to, and who has them in the end
+ */
+void find_visible(const frame_t &frame, const tile_view_t &view, int uv, texture_filter_t filter, tile_scratch_t *scratch);
+
+/**
+ * @brief draws the depth of a tile, and nothing else, roughly from near to far: what is hidden by then doesn't even get looked at.
+ *        that saves the most where triangles have holes, because their textures get read for every pixel that isn't hidden
+ * @param frame with depth_policy_t, or with depth_cutout_policy_t when its mesh has cutouts
+ */
+void draw_depth_near_to_far(const frame_t &frame, const tile_view_t &view, tile_scratch_t *scratch);
+
+/**
+ * @brief draws a tile in two steps: first which triangle can be seen at every pixel, then the colors of these. so no pixel gets a
+ *        color twice, however many triangles are behind each other, and those behind others don't even get looked at. the picture
+ *        is the same to the bit as with triangle after triangle
+ * @return the pixels that changed
+ */
+template <typename Policy>
+pixel_rect_t draw_tile_visible_first(const frame_t &frame, const Policy &policy, const tile_view_t &view, tile_scratch_t *scratch) {
+    find_visible(frame, view, Policy::UV, policy.texture_filter(), scratch);
+    const pixel_rect_t &rect = view.rect;
+    const seen_pixels_t *seen = scratch->seen.data();
+    // the colors in mesh order, which keeps the triangles of a material together
+    pixel_rect_t all = EMPTY_RECT;
+    with_collector(frame, policy, [&](const Policy &p) {
+        using shader_t = std::decay_t<decltype(p.shader(frame, 0, 1.0f))>;
+        for (size_t n = 0; n < view.count; ++n) {
+            if (seen[n].min_x > seen[n].max_x) continue;
+            const pixel_rect_t bounds = {rect.min_x + seen[n].min_x, rect.min_y + seen[n].min_y, rect.min_x + seen[n].max_x, rect.min_y + seen[n].max_y};
+            grow_rect(all, bounds);
+            const tile_triangle_t &t = scratch->triangles[n];
+            const auto fill = [&](const size_t triangle, const vec4f_t &s0, const vec4f_t &s1, const vec4f_t &s2, const auto &var_source) {
+                const double area = openrast::simd::triangle_area_exact(s0.x, s0.y, s1.x, s1.y, s2.x, s2.y);
+                const float facing = facing_of(frame, area);
+                const owned_shader_t<shader_t> shader = {p.shader(frame, triangle, facing), &scratch->owners, _mm256_set1_epi32(static_cast<int>(n))};
+                const auto load_varyings = [&](auto &var) {
+                    for (int k = 0; k < 3; ++k) var_source(k, var[k]);
+                    p.turn(frame, triangle, facing, var);
+                };
+                fill_triangle<Policy::N>(frame, rect, bounds, area, s0, s1, s2, load_varyings, shader);
+            };
+            if (t.entry & CLIPPED_BIT) {
+                const clipped_triangle_t &clipped = (*view.chunks)[t.chunk].clipped[t.entry & ~CLIPPED_BIT];
+                fill(clipped.triangle, clipped.screen[0], clipped.screen[1], clipped.screen[2],
+                     [&](const int k, float *out) { std::copy_n(clipped.var[k], Policy::N, out); });
+            } else {
+                const uint32_t *corner = &frame.indexes[static_cast<size_t>(t.entry) * 3];
+                const vec4f_t *screen = frame.scratch->screen.data();
+                fill(t.entry, screen[corner[0]], screen[corner[1]], screen[corner[2]],
+                     [&](const int k, float *out) { p.load(frame, corner[k], out); });
+            }
+        }
+    });
+    return all;
+}
+
+/**
+ * @brief draws a tile triangle after triangle in mesh order
+ * @param drawn grows to hold every pixel that may have changed, null when nobody wants to know
+ */
+template <typename Policy>
+void draw_tile_in_order(const frame_t &frame, const Policy &policy, const tile_view_t &view, pixel_rect_t *drawn) {
+    const uint32_t *indexes = frame.indexes;
+    const vec4f_t *screen = frame.scratch->screen.data();
+    with_collector(frame, policy, [&](const Policy &p) {
+        for (size_t c = 0; c < view.chunk_count; ++c) {
+            const bin_chunk_t &chunk = (*view.chunks)[c];
+            const std::vector<uint32_t> &entries = chunk.tiles[view.tile].entries;
+            size_t e = 0;
+            for (; e + 8 <= entries.size(); e += 8) {
+                const uint32_t *next = &entries[e];
+                static_assert(CLIPPED_BIT == 1u << 31, "the sign of an int");
+                if (_mm256_movemask_ps(_mm256_loadu_ps(reinterpret_cast<const float *>(next))) != 0) break;
+                // all of them can be seen, only their pixels in this tile are still to be found
+                const openrast::simd::triangles8_t t = load_triangles8(screen, [&](const int lane) { return &indexes[static_cast<size_t>(next[lane]) * 3]; });
+                seen8_t eight;
+                uint32_t empty;
+                eight.area = openrast::simd::triangle_areas(t, &eight.rounded);
+                eight.bounds = openrast::simd::pixel_bounds8(t, view.rect, frame.sample_reach, &empty);
+                eight.seen = ~empty & 0xFF;
+                draw_mesh_triangles(frame, p, view.rect, screen, eight, [next](const size_t lane) { return static_cast<size_t>(next[lane]); }, drawn);
+            }
+            for (; e < entries.size(); ++e) {
+                const uint32_t entry = entries[e];
+                if (entry & CLIPPED_BIT) {
+                    const clipped_triangle_t &clipped = chunk.clipped[entry & ~CLIPPED_BIT];
+                    const float *var[3] = {clipped.var[0], clipped.var[1], clipped.var[2]};
+                    draw_clipped_triangle(frame, p, view.rect, clipped.triangle, clipped.screen[0], clipped.screen[1], clipped.screen[2], var, drawn);
+                } else {
+                    draw_mesh_triangle(frame, p, view.rect, screen, entry, &indexes[static_cast<size_t>(entry) * 3], drawn);
+                }
+            }
+        }
+    });
+}
+
+/**
+ * @brief draws the triangles binned into a tile, at least one, chunk by chunk, so the order is the same as single threaded
  * @param msaa the sample planes when frame.samples > 1, else null
+ * @param scratch of the thread that calls it
  */
 template <typename Policy>
 void draw_tile(const frame_t &frame, const Policy &policy, const std::vector<bin_chunk_t> &chunks, const size_t chunk_count,
-               const tile_grid_t &grid, const size_t tile, const color_t *clear_color, msaa_buffers_t *msaa) {
+               const tile_grid_t &grid, const size_t tile, const color_t *clear_color, msaa_buffers_t *msaa, [[maybe_unused]] tile_scratch_t *scratch) {
     const pixel_rect_t rect = grid.tile_rect(tile);
 
-    bool empty = true;
-    for (size_t c = 0; c < chunk_count && empty; ++c) empty = chunks[c].tiles[tile].empty();
+    size_t count = 0;
+    float area = 0.0f;
+    for (size_t c = 0; c < chunk_count; ++c) {
+        count += chunks[c].tiles[tile].entries.size();
+        area += chunks[c].tiles[tile].area;
+    }
+    bool cleared = clear_color != nullptr;
 
     if (msaa) {
-        if (empty) {
-            // the samples stay as they are marked, fb only has to show the clear
-            if (clear_color) clear_rect(frame, rect, *clear_color);
-            return;
-        }
         uint8_t &state = msaa->tiles[tile];
+        cleared = state == TILE_CLEARED;
         if (state != TILE_DRAWN) materialize_samples(frame, rect, static_cast<tile_samples_t>(state), msaa->clear_color);
         state = TILE_DRAWN;
     } else if (clear_color) {
@@ -1257,24 +2043,14 @@ void draw_tile(const frame_t &frame, const Policy &policy, const std::vector<bin
 
     // msaa resolves only the pixels the triangles reached: everywhere else fb already shows the samples
     pixel_rect_t drawn = EMPTY_RECT;
-    pixel_rect_t *track = msaa ? &drawn : nullptr;
-
-    const uint32_t *indexes = frame.indexes;
-    const vec4f_t *screen = frame.scratch->screen.data();
-    with_collector(frame, policy, [&](const Policy &p) {
-        for (size_t c = 0; c < chunk_count; ++c) {
-            const bin_chunk_t &chunk = chunks[c];
-            for (const uint32_t entry : chunk.tiles[tile]) {
-                if (entry & CLIPPED_BIT) {
-                    const clipped_triangle_t &clipped = chunk.clipped[entry & ~CLIPPED_BIT];
-                    const float *var[3] = {clipped.var[0], clipped.var[1], clipped.var[2]};
-                    draw_clipped_triangle(frame, p, rect, clipped.triangle, clipped.screen[0], clipped.screen[1], clipped.screen[2], var, track);
-                } else {
-                    draw_mesh_triangle(frame, p, rect, screen, entry, &indexes[static_cast<size_t>(entry) * 3], track);
-                }
-            }
-        }
-    });
+    const tile_view_t view = {&chunks, chunk_count, tile, rect, count, cleared};
+    if (layers_from<Policy>() == 0.0f || !(saved_pixels<Policy>(area, pixels_of(rect), static_cast<float>(count)) > 0.0f)) {
+        draw_tile_in_order(frame, policy, view, msaa ? &drawn : nullptr);
+    } else if constexpr (policy_visible_first<Policy>::value) {
+        drawn = draw_tile_visible_first(frame, policy, view, scratch);
+    } else if constexpr (policy_near_to_far<Policy>::value) {
+        draw_depth_near_to_far(frame, view, scratch);
+    }
 
     if (msaa) {
         // with a clear the rest of the tile still has to show it, fb wasn't cleared
@@ -1286,7 +2062,6 @@ void draw_tile(const frame_t &frame, const Policy &policy, const std::vector<bin
     }
 }
 
-
 /**
  * @brief what a renderer_t keeps between calls: its threads and the buffers it reuses
  */
@@ -1294,59 +2069,135 @@ struct render_state_t {
     thread_pool_t pool;
     render_scratch_t scratch;
     std::vector<bin_chunk_t> chunks;
-    std::vector<tile_work_t> tile_order;
-    std::vector<uint32_t> tile_entries;
+    std::vector<uint32_t> tile_triangles; // how many there are in every tile
+    std::vector<uint32_t> used_tiles;     // the tiles that have some
+    size_t tile_entries = 0;              // how many there are in all tiles together
+    tile_shares_t picture_shares;
+    tile_shares_t shadow_shares;          // a shadow map has other tiles
+    shadow_search_t shadow_search;        // for the last shadow map
+    std::vector<tile_scratch_t> tile_scratch; // one per thread
     std::vector<pbr_surface_t> surfaces; // those of the mesh, for SHADE_PBR
+    std::vector<tile_guess_t> guesses;   // per tile, zero between two calls
     msaa_buffers_t msaa;
+    glow_buffers_t glow;
 
     explicit render_state_t(const unsigned threads) : pool(threads) {}
 
     /**
-     * @brief transforms the vertices of frame.mesh into scratch, on all threads
-     * @return whether some of the mesh is nearer than the near plane or behind the camera
+     * @brief transforms the vertices [first, last) of frame.mesh into scratch, on all threads
+     * @return whether some of them are nearer than the near plane or behind the camera
      */
-    bool transform(const frame_t &frame, const bool need_normals) {
+    bool transform(const frame_t &frame, const bool need_normals, const size_t first, const size_t last) {
         const size_t vertex_count = frame.mesh->vertex_count();
         scratch.screen.resize(vertex_count);
         scratch.outcodes.resize(vertex_count);
+        scratch.all_outcodes = 0;
         if (need_normals) scratch.normals.resize(vertex_count);
         if (frame.shadows) scratch.shadow.resize(vertex_count);
         if (frame.tangents) scratch.tangents.resize(vertex_count);
 
         if (pool.size() > 1) {
-            const size_t blocks = (vertex_count + VERTEX_BLOCK - 1) / VERTEX_BLOCK;
-            std::atomic<bool> cut{false};
+            const size_t blocks = (last - first + VERTEX_BLOCK - 1) / VERTEX_BLOCK;
+            std::atomic<uint16_t> codes{0};
             pool.parallel_for(blocks, [&](const size_t block, unsigned) {
-                const size_t first = block * VERTEX_BLOCK;
-                const uint16_t codes = transform_vertices(frame, need_normals, &scratch, first, std::min(first + VERTEX_BLOCK, vertex_count));
-                if (codes & OUT_NEAR) cut.store(true, std::memory_order_relaxed);
+                const size_t from = first + block * VERTEX_BLOCK;
+                codes.fetch_or(transform_vertices(frame, need_normals, &scratch, from, std::min(from + VERTEX_BLOCK, last)), std::memory_order_relaxed);
             });
-            return cut.load(std::memory_order_relaxed);
+            scratch.all_outcodes = codes.load(std::memory_order_relaxed);
+        } else {
+            scratch.all_outcodes = transform_vertices(frame, need_normals, &scratch, first, last);
         }
-        return (transform_vertices(frame, need_normals, &scratch, 0, vertex_count) & OUT_NEAR) != 0;
+        return (scratch.all_outcodes & OUT_NEAR) != 0;
     }
 
     /**
-     * @brief draws the triangles of frame.mesh, their vertices transformed already
-     * @param tiled bin the triangles into the tiles of grid and draw tile by tile, else draw them right away
-     * @param clear_color clears the tiles first when set
+     * @brief draws the triangles [frame.first, frame.last) of frame.mesh, their vertices transformed already
+     * @param clear_color clears all of the picture first when set
      * @param samples the msaa planes, null without msaa
      */
     template <typename Policy>
-    void draw(const frame_t &frame, const Policy &policy, const tile_grid_t &grid, const bool tiled, const color_t *clear_color,
-              msaa_buffers_t *samples) {
-        const size_t triangle_count = frame.mesh->triangle_count();
-        if (!tiled) {
+    void draw(const frame_t &frame, const Policy &policy, const tile_grid_t &grid, const color_t *clear_color, msaa_buffers_t *samples) {
+        // msaa always draws tile by tile, even on one thread: it keeps track of its samples per tile, and a tile's samples stay in
+        // the cache from the first triangle to the resolve
+        if (pool.size() == 1 && !samples && !tiles_pay_off(frame, policy, grid)) {
+            if (clear_color) clear_all(frame, *clear_color);
             with_collector(frame, policy, [&](const Policy &p) {
                 direct_sink_t<Policy> sink{frame, p, grid.screen, scratch.screen.data()};
-                walk_triangles(frame, p, 0, triangle_count, sink);
+                walk_triangles(frame, p, frame.first, frame.last, sink);
             });
             return;
         }
 
-        const size_t max_chunks = static_cast<size_t>(pool.size()) * CHUNKS_PER_THREAD;
+        const size_t chunk_count = bin(frame, policy, grid);
+        const auto draw_one = [&](const size_t tile, const unsigned thread) {
+            draw_tile(frame, policy, chunks, chunk_count, grid, tile, clear_color, samples, &tile_scratch[thread]);
+        };
+        if (clear_color) {
+            draw_tiles(frame, grid, clear_color, draw_one);
+        } else {
+            draw_used_tiles(frame, grid, draw_one);
+        }
+    }
+
+    /**
+     * @brief looks at the samples of the mesh to find out whether one thread is quicker when it sorts the triangles into tiles first,
+     *        instead of drawing them right away: then it shades only what can be seen where they lie several layers deep
+     */
+    template <typename Policy>
+    bool tiles_pay_off(const frame_t &frame, const Policy &policy, tile_grid_t grid) {
+        if (layers_from<Policy>() == 0.0f || frame.mesh->samples.empty()) return false;
+        // there aren't many samples, and only several of them together know how much of a place is covered
+        while (grid.count() > MAX_GUESSES) {
+            ++grid.shift;
+            grid.resize();
+        }
+        const tile_gain_t gain = guess_gain(frame, policy, grid);
+        return gain.saved > gain.cost;
+    }
+
+    /**
+     * @return what the samples of the mesh say about drawing it in the tiles of grid
+     */
+    template <typename Policy>
+    tile_gain_t guess_gain(const frame_t &frame, const Policy &policy, const tile_grid_t &grid) {
+        if (guesses.size() < grid.count()) guesses.resize(grid.count());
+        guess_sink_t sink{frame, grid, guesses.data(), scratch.screen.data()};
+        for (const mesh_sample_t &s : frame.mesh->samples) {
+            if (s.triangle >= frame.last) continue; // somebody has taken triangles away since
+            sink.stands_for = s.stands_for;
+            walk_one_by_one(frame, policy, s.triangle, s.triangle + size_t{1}, sink);
+        }
+
+        tile_gain_t gain;
+        for (int32_t y = sink.reached.min_y; y <= sink.reached.max_y; ++y) {
+            for (int32_t x = sink.reached.min_x; x <= sink.reached.max_x; ++x) {
+                tile_guess_t &guess = guesses[grid.tile_at(x, y)];
+                if (guess.triangles == 0.0f) continue;
+                gain.add<Policy>(guess, pixels_of(grid.tile_rect(grid.tile_at(x, y))));
+                guess = {};
+            }
+        }
+        return gain;
+    }
+
+    /**
+     * @brief clears every tile, all there is to do for a mesh without triangles
+     */
+    void clear(const frame_t &frame, const tile_grid_t &grid, const color_t color) {
+        forget_tiles(grid);
+        draw_tiles(frame, grid, &color, [](size_t, unsigned) {});
+    }
+
+    /**
+     * @brief sorts the triangles [frame.first, frame.last) into the tiles of grid, for draw_used_tiles()
+     * @return how many of chunks they are in
+     */
+    template <typename Policy>
+    size_t bin(const frame_t &frame, const Policy &policy, const tile_grid_t &grid) {
+        const size_t triangle_count = frame.last - frame.first;
+        const size_t max_chunks = pool.size() == 1 ? 1 : static_cast<size_t>(pool.size()) * CHUNKS_PER_THREAD;
         const size_t chunk_count = std::clamp<size_t>((triangle_count + MIN_CHUNK_TRIANGLES - 1) / MIN_CHUNK_TRIANGLES, 1, max_chunks);
-        const size_t chunk_size = (triangle_count + chunk_count - 1) / chunk_count;
+        const size_t chunk_size = (triangle_count + chunk_count * 8 - 1) / (chunk_count * 8) * 8; // walk_triangles() likes them in eights
         if (chunks.size() < chunk_count) chunks.resize(chunk_count);
 
         pool.parallel_for(chunk_count, [&](const size_t c, unsigned) {
@@ -1354,49 +2205,68 @@ struct render_state_t {
             chunk.reset(grid.count());
             bin_sink_t<Policy> sink{frame, grid, chunk, scratch.screen.data()};
             const size_t first = c * chunk_size;
-            walk_triangles(frame, policy, std::min(first, triangle_count), std::min(first + chunk_size, triangle_count), sink);
+            walk_triangles(frame, policy, frame.first + std::min(first, triangle_count), frame.first + std::min(first + chunk_size, triangle_count), sink);
         });
 
-        // the tiles with triangles, and all of them when they have to be cleared. heaviest first, so no thread
-        // starts a big tile when the others are about to run out of work
-        std::vector<tile_work_t> &order = tile_order;
-        order.clear();
-        if (clear_color) {
-            for (size_t tile = 0; tile < grid.count(); ++tile) {
-                uint32_t entries = 0;
-                for (size_t c = 0; c < chunk_count; ++c) entries += static_cast<uint32_t>(chunks[c].tiles[tile].size());
-                order.push_back({entries, static_cast<uint32_t>(tile)});
-            }
-        } else {
-            // only the tiles the chunks used, counted in tile_entries, which is all 0 between calls
-            std::vector<uint32_t> &counts = tile_entries;
-            if (counts.size() != grid.count()) counts.assign(grid.count(), 0);
-            for (size_t c = 0; c < chunk_count; ++c) {
-                for (const uint32_t tile : chunks[c].used) {
-                    if (counts[tile] == 0) order.push_back({0, tile});
-                    counts[tile] += static_cast<uint32_t>(chunks[c].tiles[tile].size());
-                }
-            }
-            for (tile_work_t &work : order) {
-                work.entries = counts[work.tile];
-                counts[work.tile] = 0;
+        forget_tiles(grid);
+        tile_entries = 0;
+        for (size_t c = 0; c < chunk_count; ++c) {
+            for (const uint32_t tile : chunks[c].used) {
+                if (tile_triangles[tile] == 0) used_tiles.push_back(tile);
+                const size_t entries = chunks[c].tiles[tile].entries.size();
+                tile_triangles[tile] += static_cast<uint32_t>(entries);
+                tile_entries += entries;
             }
         }
-        size_t total_entries = 0;
-        for (const tile_work_t &work : order) total_entries += work.entries;
-        std::sort(order.begin(), order.end(), [](const tile_work_t &a, const tile_work_t &b) {
-            return a.entries != b.entries ? a.entries > b.entries : a.tile < b.tile;
-        });
+        if (tile_scratch.size() < pool.size()) tile_scratch.resize(pool.size());
+        return chunk_count;
+    }
 
-        const auto draw_one = [&](const size_t i, unsigned) {
-            draw_tile(frame, policy, chunks, chunk_count, grid, order[i].tile, clear_color, samples);
-        };
-        if (!clear_color && total_entries <= INLINE_TILE_ENTRIES) {
+    /**
+     * @brief calls draw(tile, thread) for every tile that has triangles, the others stay as they are
+     */
+    template <typename Draw>
+    void draw_used_tiles(const frame_t &frame, const tile_grid_t &grid, const Draw &draw) {
+        if (tile_entries <= INLINE_TILE_ENTRIES) {
             // a few small triangles: waking the other threads would take longer than drawing them
-            for (size_t i = 0; i < order.size(); ++i) draw_one(i, 0);
+            for (const uint32_t tile : used_tiles) draw(tile, 0);
         } else {
-            pool.parallel_for(order.size(), draw_one);
+            draw_tiles(frame, grid, nullptr, draw);
         }
+    }
+
+private:
+    /**
+     * @brief no tile has triangles any more. only looks at those that had some, a mesh may be drawn in a small part of a big picture
+     */
+    void forget_tiles(const tile_grid_t &grid) {
+        if (tile_triangles.size() != grid.count()) {
+            tile_triangles.assign(grid.count(), 0);
+        } else {
+            for (const uint32_t tile : used_tiles) tile_triangles[tile] = 0;
+        }
+        used_tiles.clear();
+    }
+
+    /**
+     * @brief calls draw(tile, thread) for each of used_tiles, and clears the others when clear_color is set
+     */
+    template <typename Draw>
+    void draw_tiles(const frame_t &frame, const tile_grid_t &grid, const color_t *clear_color, const Draw &draw) {
+        tile_shares_t &shares = frame.fb ? picture_shares : shadow_shares;
+        shares.resize(grid.count(), static_cast<size_t>(grid.tiles_x), pool.size());
+        shares.plan(&used_tiles, tile_triangles, clear_color != nullptr);
+        const auto draw_run = [&](const size_t i, const unsigned thread) {
+            const tile_run_t &run = shares.runs()[i];
+            const uint64_t begin = __rdtsc();
+            if (run.triangles) {
+                draw(run.tile, thread);
+            } else {
+                clear_rect(frame, grid.tile_rect(run.tile, run.count), *clear_color);
+            }
+            shares.took(run, __rdtsc() - begin);
+        };
+        pool.parallel_shares([&](const unsigned thread) { return shares.first_run(thread); }, draw_run);
     }
 };
 
@@ -1407,7 +2277,6 @@ struct textured_draw_t {
     render_state_t *state;
     const frame_t *frame;
     const tile_grid_t *grid;
-    bool tiled;               // see render_state_t::draw()
     const color_t *clear_color;
     msaa_buffers_t *samples;
     bool smooth;              // per pixel lighting, else per triangle
@@ -1425,7 +2294,7 @@ struct textured_draw_t {
  */
 template <bool Shadow>
 void draw_textured(const textured_draw_t &d) {
-    const auto draw = [&](const auto &policy) { d.state->draw(*d.frame, policy, *d.grid, d.tiled, d.clear_color, d.samples); };
+    const auto draw = [&](const auto &policy) { d.state->draw(*d.frame, policy, *d.grid, d.clear_color, d.samples); };
     if (!d.smooth) {
         if (d.vertex_color) {
             draw(textured_flat_policy_t<true, Shadow>{d.filter, d.base_r, d.base_g, d.base_b});
@@ -1455,7 +2324,6 @@ struct pbr_draw_t {
     render_state_t *state;
     const frame_t *frame;
     const tile_grid_t *grid;
-    bool tiled;               // see render_state_t::draw()
     const color_t *clear_color;
     msaa_buffers_t *samples;
     const pbr_frame_t *pbr;   // its surfaces are in state->surfaces
@@ -1465,5 +2333,26 @@ struct pbr_draw_t {
  * @brief draws a mesh with SHADE_PBR. compiled in renderer_pbr.cpp, like the textured draws in files of their own
  */
 void draw_pbr(const pbr_draw_t &d);
+
+/**
+ * @brief what render_mesh() hands over to draw the triangles of a mesh that can be seen through
+ */
+struct blended_draw_t {
+    render_state_t *state;
+    const frame_t *frame;
+    const tile_grid_t *grid;
+    msaa_buffers_t *samples;
+    shade_mode_t shade;
+    texture_filter_t filter;
+    bool keep_brightness;     // the pixels say how bright they are, see keep_brightness()
+    const light8_t *light8;   // null with SHADE_PBR
+    const pbr_frame_t *pbr;   // null with all others
+};
+
+/**
+ * @brief draws what is see-through, see blended.hpp. compiled in renderer_blended.cpp, and for SHADE_PBR in renderer_blended_pbr.cpp
+ */
+void draw_blended(const blended_draw_t &d);
+void draw_blended_pbr(const blended_draw_t &d);
 
 } // namespace openrast::render_detail

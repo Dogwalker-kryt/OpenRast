@@ -21,6 +21,7 @@
 #include "obj_parser/obj_parser.h"
 #include "rasterizer/Framebuffer/Framebuffer.hpp"
 #include "rasterizer/colors.h"
+#include "render/animation.hpp"
 #include "render/camera.hpp"
 #include "render/environment.hpp"
 #include "render/lighting.hpp"

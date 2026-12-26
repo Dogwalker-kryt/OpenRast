@@ -120,6 +120,23 @@ jobs:
       - name: compare images
         run: CHECK_ONLY=1 bench/run_compare.sh
 
+  # how much faster or slower a push or a pull request makes it, and which pictures it changes, as a table in the summary of
+  # the run. slower is no error: the machines this runs on are too different and too busy to draw a line
+  speed:
+    name: speed and pictures compared with the version before
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build
+      # a pull request is checked out merged, so the commit before is what it gets merged into
+      - name: build both and take turns
+        env:
+          BEFORE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
+        run: SUMMARY="$GITHUB_STEP_SUMMARY" make speed BASE="$BEFORE"
+
   docs:
     name: API reference
     runs-on: ubuntu-24.04

@@ -3,8 +3,10 @@
 #include "../src/obj_parser/obj_parser.h"
 #include "../src/rasterizer/simd/triangle_shaded_avx2.hpp"
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <utility>
 
 // the tests use the whole library
 using namespace openrast;
@@ -54,6 +56,36 @@ struct buffers_t {
 };
 
 /**
+ * @brief a triangle on the subpixel grid whose inside is asked for one point at a time, in whole numbers
+ */
+struct exact_triangle_t {
+    int64_t x[4], y[4]; // in 1/16 pixel, so that its area is positive. the first corner once more at the end
+
+    exact_triangle_t(const float *px, const float *py) {
+        for (int k = 0; k < 3; ++k) {
+            x[k] = std::lround(px[k] * 16.0f);
+            y[k] = std::lround(py[k] * 16.0f);
+        }
+        if ((x[1] - x[0]) * (y[2] - y[0]) - (y[1] - y[0]) * (x[2] - x[0]) < 0) {
+            std::swap(x[1], x[2]);
+            std::swap(y[1], y[2]);
+        }
+        x[3] = x[0];
+        y[3] = y[0];
+    }
+
+    /**
+     * @return whether a point is on the inner side of edge k, or exactly on it when that is a top or left one
+     */
+    bool inside_of(const int k, const int64_t px, const int64_t py) const {
+        const int64_t dx = x[k + 1] - x[k], dy = y[k + 1] - y[k];
+        const int64_t side = dx * (py - y[k]) - dy * (px - x[k]);
+        return side > 0 || (side == 0 && (dy < 0 || (dy == 0 && dx > 0)));
+    }
+    bool inside(const int64_t px, const int64_t py) const { return inside_of(0, px, py) && inside_of(1, px, py) && inside_of(2, px, py); }
+};
+
+/**
  * @brief parses obj text as if it came from a file
  */
 inline bool load_obj_text(const char *text, obj_model *model) {
@@ -67,15 +99,24 @@ void run_image_tests();
 void run_texture_tests();
 void run_sampler_tests();
 void run_lighting_tests();
+void run_shadow_filter_tests();
 void run_normal_map_tests();
 void run_obj_tests();
 void run_gltf_tests();
+void run_animation_tests();
 void run_environment_tests();
 void run_pbr_tests();
 void run_background_tests();
+void run_glow_tests();
 void run_culling_tests();
 void run_soft_shadow_tests();
 void run_bounced_light_tests();
 void run_sky_tests();
+void run_blended_tests();
+void run_unlit_tests();
 void run_material_tests();
 void run_thread_pool_tests();
+void run_eights_tests();
+void run_visible_first_tests();
+void run_tile_share_tests();
+void run_application_tests();

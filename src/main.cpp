@@ -31,11 +31,13 @@ constexpr unsigned long MAX_THREADS = 256;
 
 void print_usage() {
     printf(
-        "usage: openrast [options]\n"
+        "usage: openrast <model> [options]\n"
         "\n"
-        "  -model <path>      render a model instead of the demo triangles: wavefront .obj, glTF 2.0 .gltf or .glb\n"
+        "shows a model in a window: wavefront .obj, glTF 2.0 .gltf or .glb. with -png, -ppm or -bench it does that instead\n"
+        "\n"
+        "  -model <path>      the same model, but no window without -gtk. without a model there are demo triangles\n"
         "  -obj <path>        the same as -model\n"
-        "  -gtk               open the interactive window\n"
+        "  -gtk               open the window, whatever else there is to do\n"
         "  -png <path>        write the rendered frame as a png image\n"
         "  -ppm <path>        write the rendered frame as a binary ppm image\n"
         "  -w, -width <px>    framebuffer width (default %d)\n"
@@ -48,8 +50,9 @@ void print_usage() {
         "  -msaa <1|4>        samples per pixel, 4 smooths the edges (default 1)\n"
         "  -lights <preset>   camera (one light moving with the camera), sun, studio (three colored lights) or none\n"
         "  -shadows           the first light casts shadows\n"
-        "  -softshadows <on|off|directions>  pbr: soft shadows in the light from all around, looked at from 256 directions\n"
-        "                     or as many as you say, %u to %u (default on)\n"
+        "  -softshadows <on|off|directions>  pbr: soft shadows in the light from all around, looked at from 128 directions\n"
+        "                     or as many as you say, %u to %u (default on). a model that moves has quicker ones, from a\n"
+        "                     quarter as many\n"
         "  -bounces <n>       pbr: how often light goes on from one surface to the next, up to %u, 0 = never (default %u).\n"
         "                     only together with soft shadows\n"
         "  -floor             a floor under the model, catches the shadows. with a background its ground does that\n"
@@ -59,10 +62,15 @@ void print_usage() {
         "  -envturn <degrees> pbr: turns the environment around the model, its sun too\n"
         "  -background <off|sharp|blurred>  pbr: the environment behind the model (default sharp with -env, else off)\n"
         "  -exposure <factor> pbr: all light times this (default 1)\n"
+        "  -glow <on|off|0-1> pbr: very bright things shine onto what is around them in the picture. a number says with how\n"
+        "                     much of their light (default on, which is %.1f)\n"
         "  -metallic <0-1>    pbr: how metallic all materials are, instead of what they say (maps still vary it)\n"
         "  -roughness <0-1>   pbr: the same, from polished (0) to dull (1)\n"
+        "  -animation <what>  the name or the number of one of the animations in a glTF file, or off (default all those that\n"
+        "                     can play at the same time, which is the first when all of them move the same things)\n"
+        "  -time <seconds>    how far the animation has got: in a picture, or when the window opens (default 0)\n"
         "  -threads <n>       render threads, 0 = one per cpu core it may use (default 0)\n"
-        "  -bench <frames>    render frames during one camera turn and print frame times\n"
+        "  -bench <frames>    render frames during one camera turn and print frame times. an animation goes on by 1/60 s\n"
         "  -yaw <degrees>     turn the camera around the model (default 34.4)\n"
         "  -pitch <degrees>   look from above (> 0) or below (< 0), up to 88.8 (default 20.1)\n"
         "  -zoom <factor>     camera distance times factor, < 1 is closer (default 1)\n"
@@ -77,15 +85,16 @@ void print_usage() {
         "  t          next texture filter              a   msaa (smooth edges) on / off\n"
         "  l          next lights                      s   shadows on / off\n"
         "  f          floor on / off                   n   normal maps on / off\n"
-        "  p          screenshot (openrast-<date>-<time>.png)\n"
+        "  k          stop / go on with the animation  x   next animation\n"
+        "  , .        one step back / forward in it    p   screenshot (openrast-<date>-<time>.png)\n"
         "  q, esc     quit\n"
         "and for pbr:\n"
         "  e          next environment                 b   background off / sharp / blurred\n"
         "  left right turn the environment             up down  the sun of the sky\n"
         "  + -        exposure                         o   soft shadows on / off\n"
-        "  i          bounced light on / off\n"
+        "  i          bounced light on / off           g   glow on / off\n"
         "\n",
-        WIDTH, HEIGHT, SOFT_SHADOWS_MIN_DIRECTIONS, SOFT_SHADOWS_MAX_DIRECTIONS, SOFT_SHADOWS_MAX_BOUNCES, SOFT_SHADOWS_BOUNCES);
+        WIDTH, HEIGHT, SOFT_SHADOWS_MIN_DIRECTIONS, SOFT_SHADOWS_MAX_DIRECTIONS, SOFT_SHADOWS_MAX_BOUNCES, SOFT_SHADOWS_BOUNCES, static_cast<double>(GLOW));
 }
 
 /**
@@ -120,9 +129,10 @@ bool parse_float(const char *text, const float min, const float max, float *out)
 }
 
 /**
+ * @param show_window a model was given without an option, so a window should show it unless there is something else to do
  * @return false on bad input, the reason was already printed
  */
-bool parse_args(const int argc, char **argv, application_t *state, bool *show_help) {
+bool parse_args(const int argc, char **argv, application_t *state, bool *show_help, bool *show_window) {
     bool shade_given = false, pbr_wanted = false, no_lights = false, env_given = false, sun_given = false;
     int background = -1;
     for (int i = 1; i < argc; ++i) {
@@ -244,6 +254,16 @@ bool parse_args(const int argc, char **argv, application_t *state, bool *show_he
             }
             pbr_wanted = true;
             ++i;
+        } else if (is("-glow")) {
+            if (!need_value("on, off or a number from 0 to 1")) return false;
+            state->glow = strcmp(value, "on") == 0 ? GLOW : 0.0f;
+            if (strcmp(value, "on") != 0 && strcmp(value, "off") != 0 && !parse_float(value, 0.0f, 1.0f, &state->glow)) {
+                log_error(ANSI_BOLD "-glow" ANSI_RESET " needs " ANSI_BOLD "on" ANSI_RESET ", " ANSI_BOLD "off" ANSI_RESET " or a number from " ANSI_BOLD "0" ANSI_RESET " to "
+                          ANSI_BOLD "1" ANSI_RESET ", got " ANSI_BOLD "%s" ANSI_RESET, value);
+                return false;
+            }
+            pbr_wanted = true;
+            ++i;
         } else if (is("-metallic") || is("-roughness")) {
             if (!need_value("a number from 0 to 1")) return false;
             if (!parse_float(value, 0.0f, 1.0f, arg[1] == 'm' ? &state->metallic : &state->roughness)) {
@@ -312,6 +332,19 @@ bool parse_args(const int argc, char **argv, application_t *state, bool *show_he
             state->bounces = static_cast<uint32_t>(bounces);
             pbr_wanted = true;
             ++i;
+        } else if (is("-animation")) {
+            if (!need_value("the name or the number of an animation, or off")) return false;
+            state->animation_name = value;
+            ++i;
+        } else if (is("-time")) {
+            float seconds = 0.0f;
+            if (!need_value("seconds")) return false;
+            if (!parse_float(value, 0.0f, 1e6f, &seconds)) {
+                log_error(ANSI_BOLD "-time" ANSI_RESET " needs seconds, " ANSI_BOLD "0" ANSI_RESET " or more, got " ANSI_BOLD "%s" ANSI_RESET, value);
+                return false;
+            }
+            state->animation_time = static_cast<double>(seconds);
+            ++i;
         } else if (is("-floor")) {
             state->show_floor = true;
         } else if (is("-threads")) {
@@ -351,11 +384,20 @@ bool parse_args(const int argc, char **argv, application_t *state, bool *show_he
                 return false;
             }
             ++i;
+        } else if (arg[0] != '-' && arg[0] != '\0') {
+            if (state->model_path) {
+                log_error("one model at a time, got " ANSI_BOLD "%s" ANSI_RESET " and " ANSI_BOLD "%s" ANSI_RESET ANSI_GRAY
+                          " (a path with spaces needs quotes)" ANSI_RESET, state->model_path, arg);
+                return false;
+            }
+            state->model_path = arg;
+            *show_window = true;
         } else {
             log_error("unknown option " ANSI_BOLD "%s" ANSI_RESET ANSI_GRAY " (see -help)" ANSI_RESET, arg);
             return false;
         }
     }
+    *show_window = *show_window && !state->png_file_path && !state->write_ppm && !state->bench_frames;
 
     if (sun_given && env_given && state->environment_kind != ENVIRONMENT_SKY) {
         log_error(ANSI_BOLD "-sun" ANSI_RESET " needs " ANSI_BOLD "-env sky" ANSI_RESET ", only the sky has one");
@@ -376,15 +418,33 @@ bool parse_args(const int argc, char **argv, application_t *state, bool *show_he
 }
 
 int run(application_t *state, const int argc, char **argv) {
-    bool show_help = false;
-    if (!parse_args(argc, argv, state, &show_help)) return -1;
+    bool show_help = false, show_window = false;
+    if (!parse_args(argc, argv, state, &show_help, &show_window)) return -1;
 
     if (show_help) {
         print_usage();
         return 0;
     }
 
-    if (state->model_path && !load_model(state)) return -1;
+#if OPENRAST_HAVE_GTK
+    // before a big model gets loaded for nothing
+    if ((state->use_gtk_ || show_window) && !window_possible()) {
+        log_error("there is no display to open a window on " ANSI_GRAY "(-png <file> writes a picture instead)" ANSI_RESET);
+        return -1;
+    }
+    state->use_gtk_ = state->use_gtk_ || show_window;
+#else
+    if (show_window) {
+        log_error("this build has no window " ANSI_GRAY "(-png <file> writes a picture instead. for the window install "
+                  "libgtk-4-dev and rebuild)" ANSI_RESET);
+        return -1;
+    }
+#endif
+
+    if (state->model_path) {
+        state->renderer = std::make_unique<renderer_t>(state->threads);
+        if (!load_model(state)) return -1;
+    }
     if (state->environment_kind != ENVIRONMENT_STUDIO && !load_environment(state)) return -1;
 
     // -yaw and -pitch are already in the camera, the distance only exists now that the model is fitted
@@ -405,9 +465,8 @@ int run(application_t *state, const int argc, char **argv) {
     }
 
     if (state->has_model) {
-        state->renderer = std::make_unique<renderer_t>(state->threads);
         log_info("shading       " ANSI_BOLD "%s" ANSI_RESET ANSI_GRAY " · back face culling " ANSI_RESET "%s%s%s%s%s" ANSI_GRAY " · msaa " ANSI_RESET "%s"
-                 ANSI_GRAY " · lights " ANSI_RESET "%s" ANSI_GRAY " · shadows " ANSI_RESET "%s%s%s%s%s%s",
+                 ANSI_GRAY " · lights " ANSI_RESET "%s" ANSI_GRAY " · shadows " ANSI_RESET "%s%s%s%s%s%s%s%s",
                  shade_mode_name(state->settings.shade), culling_name(state->settings.culling),
                  state->mesh.textured() ? ANSI_GRAY " · texture filter " ANSI_RESET : "",
                  state->mesh.textured() ? texture_filter_name(state->settings.filter) : "",
@@ -418,12 +477,15 @@ int run(application_t *state, const int argc, char **argv) {
                  state->settings.shade == SHADE_PBR ? (state->soft ? "on" : "off") : "",
                  state->show_floor ? ANSI_GRAY " · floor" ANSI_RESET : "",
                  state->settings.shade == SHADE_PBR ? ANSI_GRAY " · background " ANSI_RESET : "",
-                 state->settings.shade == SHADE_PBR ? background_name(state->background) : "");
+                 state->settings.shade == SHADE_PBR ? background_name(state->background) : "",
+                 state->settings.shade == SHADE_PBR ? ANSI_GRAY " · glow " ANSI_RESET : "",
+                 state->settings.shade == SHADE_PBR ? (state->glow > 0.0f ? "on" : "off") : "");
         log_info("threads       " ANSI_BOLD "%u" ANSI_RESET "%s", state->renderer->threads(),
                  state->renderer->threads() > 1 ? ANSI_GRAY " · screen split into 32 or 64 px tiles" ANSI_RESET : "");
     }
 
     if (state->bench_frames) run_benchmark(state);
+    const bool draws_picture = !state->bench_frames || state->png_file_path != nullptr || state->write_ppm; // after the benchmark only for a file
 
 #if OPENRAST_HAVE_GTK
     if (state->use_gtk_) {
@@ -436,11 +498,11 @@ int run(application_t *state, const int argc, char **argv) {
 
         g_object_unref(state->gtk_app_);
         state->gtk_app_ = nullptr;
-    } else {
+    } else if (draws_picture) {
         rasterize_frame(state);
     }
 #else
-    rasterize_frame(state);
+    if (draws_picture) rasterize_frame(state);
 #endif
 
     if (state->png_file_path != nullptr) {
@@ -463,6 +525,9 @@ int run(application_t *state, const int argc, char **argv) {
                state->ppm_file_name, state->frame_buffer_->width, state->frame_buffer_->height);
     }
 
+    if (!state->use_gtk_ && !state->png_file_path && !state->write_ppm && !state->bench_frames) {
+        log_info("picture       nobody gets to see it " ANSI_GRAY "· -png <file> writes it, -gtk opens a window, -help says what else there is" ANSI_RESET);
+    }
     return 0;
 }
 

@@ -68,15 +68,25 @@ set(OPENRAST_CORE_SOURCES
     src/rasterizer/vector/vec.c
     src/obj_parser/obj_parser.c
     src/render/mesh.cpp
+    src/render/animation.cpp
     src/render/lighting.cpp
     src/render/normal_map.cpp
     src/render/renderer.cpp
     src/render/renderer_textured.cpp
     src/render/renderer_textured_shadows.cpp
     src/render/renderer_pbr.cpp
+    src/render/renderer_blended.cpp
+    src/render/renderer_blended_pbr.cpp
+    src/render/blended.cpp
+    src/render/visible_first.cpp
+    src/render/tile_shares.cpp
     src/render/pbr.cpp
+    src/render/glow.cpp
+    src/render/shadow_filter.cpp
     src/render/shadow_map.cpp
     src/render/soft_bounces.cpp
+    src/render/soft_directions.cpp
+    src/render/soft_ground.cpp
     src/render/soft_shadows.cpp
     src/render/environment.cpp
     src/render/panorama.cpp
@@ -93,8 +103,15 @@ set(OPENRAST_CORE_SOURCES
     src/image/image.cpp
     src/image/hdr.cpp
     src/gltf/json.cpp
+    src/gltf/gltf_reader.cpp
+    src/gltf/gltf_animation.cpp
     src/gltf/gltf.cpp
 )
+
+# a compiler may turn a * b + c * d into one of two fused multiply-adds, which round differently, and it can pick another one in
+# every copy it makes of a function: for one thread and for several of them, for example. pictures are the same for any number
+# of threads, so there are only those that the code asks for
+set(OPENRAST_SAME_BITS -ffp-contract=off)
 
 set(OPENRAST_COMPILE_OPTIONS
     -Wall
@@ -102,6 +119,7 @@ set(OPENRAST_COMPILE_OPTIONS
     -Wpedantic
     ${OPENRAST_OPTIMIZATION}
     -march=${OPENRAST_ARCH}
+    ${OPENRAST_SAME_BITS}
 )
 
 # OPENRAST_VERSION_STRING and friends for code that uses the library
@@ -147,17 +165,26 @@ if(OPENRAST_BUILD_TESTS)
         tests/test_texture.cpp
         tests/test_samplers.cpp
         tests/test_lighting.cpp
+        tests/test_shadow_filter.cpp
         tests/test_normal_map.cpp
         tests/test_obj.cpp
         tests/test_gltf.cpp
+        tests/test_animation.cpp
         tests/test_environment.cpp
         tests/test_pbr.cpp
         tests/test_background.cpp
+        tests/test_glow.cpp
         tests/test_culling.cpp
         tests/test_soft_shadows.cpp
         tests/test_sky.cpp
         tests/test_materials.cpp
         tests/test_thread_pool.cpp
+        tests/test_eights.cpp
+        tests/test_visible_first.cpp
+        tests/test_blended.cpp
+        tests/test_unlit.cpp
+        tests/test_tile_shares.cpp
+        tests/test_application.cpp
     )
     target_compile_options(openrast_tests PRIVATE ${OPENRAST_COMPILE_OPTIONS})
     target_link_libraries(openrast_tests PRIVATE openrast::core)
@@ -191,6 +218,12 @@ if(OPENRAST_INSTALL)
             PATTERN "log.h" EXCLUDE
             PATTERN "renderer_detail.hpp" EXCLUDE
             PATTERN "soft_shadows_detail.hpp" EXCLUDE
+            PATTERN "tile_shares.hpp" EXCLUDE
+            PATTERN "triangles8.hpp" EXCLUDE
+            PATTERN "vectors8.hpp" EXCLUDE
+            PATTERN "visible_first.hpp" EXCLUDE
+            PATTERN "layers.hpp" EXCLUDE
+            PATTERN "blended.hpp" EXCLUDE
             PATTERN "c_numbers.hpp" EXCLUDE
     )
     install(FILES ${PROJECT_BINARY_DIR}/generated/openrast_version.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/openrast)
@@ -226,10 +259,10 @@ if(OPENRAST_FUZZERS)
                           -fno-sanitize-recover=undefined,float-cast-overflow -fno-omit-frame-pointer -g)
     # the library once more, with the coverage the fuzzers steer by
     add_library(openrast_fuzz_core STATIC ${OPENRAST_CORE_SOURCES})
-    target_compile_options(openrast_fuzz_core PRIVATE ${OPENRAST_FUZZ_FLAGS} -O1 -march=${OPENRAST_ARCH} -mavx2 -mfma)
+    target_compile_options(openrast_fuzz_core PRIVATE ${OPENRAST_FUZZ_FLAGS} -O1 -march=${OPENRAST_ARCH} -mavx2 -mfma ${OPENRAST_SAME_BITS})
     foreach(target fuzz_image fuzz_model fuzz_gltf)
         add_executable(${target} tests/fuzz/${target}.cpp)
-        target_compile_options(${target} PRIVATE ${OPENRAST_FUZZ_FLAGS} -O1 -march=${OPENRAST_ARCH} -mavx2 -mfma)
+        target_compile_options(${target} PRIVATE ${OPENRAST_FUZZ_FLAGS} -O1 -march=${OPENRAST_ARCH} -mavx2 -mfma ${OPENRAST_SAME_BITS})
         target_link_options(${target} PRIVATE ${OPENRAST_FUZZ_FLAGS})
         target_link_libraries(${target} PRIVATE openrast_fuzz_core Threads::Threads)
     endforeach()

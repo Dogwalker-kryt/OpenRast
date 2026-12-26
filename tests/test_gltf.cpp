@@ -5,6 +5,7 @@
  *        scenes, broken files and the limits. a cube from glTF and from obj builds the same render mesh
  */
 
+#include "gltf_doc.hpp"
 #include "test_common.hpp"
 #include "../src/gltf/gltf.hpp"
 #include "../src/gltf/json.hpp"
@@ -21,7 +22,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
-#include <initializer_list>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -124,183 +124,6 @@ void test_json_locale() {
 }
 
 // ---------------------------------------------------------------------------------------------------------- glTF
-
-std::string base64(const std::vector<uint8_t> &bytes) {
-    static const char digits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out;
-    for (size_t i = 0; i < bytes.size(); i += 3) {
-        const size_t left = bytes.size() - i;
-        const uint32_t n = static_cast<uint32_t>(bytes[i]) << 16 | (left > 1 ? static_cast<uint32_t>(bytes[i + 1]) << 8 : 0) |
-                           (left > 2 ? bytes[i + 2] : 0);
-        out += digits[n >> 18 & 63];
-        out += digits[n >> 12 & 63];
-        out += left > 1 ? digits[n >> 6 & 63] : '=';
-        out += left > 2 ? digits[n & 63] : '=';
-    }
-    return out;
-}
-
-std::string text_of(const size_t n) { return std::to_string(n); }
-
-/**
- * @brief a glTF file in the making: one buffer, and lists of JSON objects for the rest
- */
-struct doc_t {
-    std::vector<uint8_t> bin;
-    std::vector<std::string> views, accessors, meshes, nodes, materials, textures, images;
-    std::string scenes;     // the whole array, left out when empty
-    std::string extra;      // more members of the top object, each followed by a ','
-    std::string asset = "{\"version\":\"2.0\"}";
-
-    /**
-     * @brief values at the end of the buffer, 4 byte aligned, and a buffer view of them
-     * @return the index of the buffer view
-     */
-    template <typename T>
-    size_t view_of(const std::initializer_list<T> values, const size_t stride = 0) {
-        while (bin.size() % 4) bin.push_back(0);
-        const size_t offset = bin.size();
-        for (const T value : values) {
-            uint8_t raw[sizeof(T)];
-            std::memcpy(raw, &value, sizeof(T));
-            bin.insert(bin.end(), raw, raw + sizeof(T));
-        }
-        return add_view(offset, bin.size() - offset, stride);
-    }
-
-    size_t view_of_bytes(const std::vector<uint8_t> &bytes) {
-        while (bin.size() % 4) bin.push_back(0);
-        const size_t offset = bin.size();
-        bin.insert(bin.end(), bytes.begin(), bytes.end());
-        return add_view(offset, bytes.size(), 0);
-    }
-
-    size_t add_view(const size_t offset, const size_t length, const size_t stride) {
-        std::string json = "{\"buffer\":0,\"byteOffset\":" + text_of(offset) + ",\"byteLength\":" + text_of(length);
-        if (stride) json += ",\"byteStride\":" + text_of(stride);
-        views.push_back(json + "}");
-        return views.size() - 1;
-    }
-
-    size_t accessor(const size_t view, const size_t offset, const int component_type, const size_t count, const char *type,
-                    const bool normalized = false, const std::string &more = "") {
-        std::string json = "{\"bufferView\":" + text_of(view) + ",\"byteOffset\":" + text_of(offset) + ",\"componentType\":" +
-                           std::to_string(component_type) + ",\"count\":" + text_of(count) + ",\"type\":\"" + type + "\"";
-        if (normalized) json += ",\"normalized\":true";
-        accessors.push_back(json + more + "}");
-        return accessors.size() - 1;
-    }
-
-    /**
-     * @brief floats in an accessor of their own, components per element after the type
-     */
-    size_t floats(const std::initializer_list<float> values, const char *type) {
-        const size_t components = std::strncmp(type, "VEC", 3) == 0 ? static_cast<size_t>(type[3] - '0') : 1;
-        return accessor(view_of(values), 0, 5126, values.size() / components, type);
-    }
-
-    size_t indices(const std::initializer_list<uint16_t> values) { return accessor(view_of(values), 0, 5123, values.size(), "SCALAR"); }
-
-    /**
-     * @brief a mesh of one primitive, attributes as JSON members
-     * @return the index of the mesh
-     */
-    size_t mesh(const std::string &attributes, const std::string &more = "") {
-        meshes.push_back("{\"primitives\":[{\"attributes\":{" + attributes + "}" + more + "}]}");
-        return meshes.size() - 1;
-    }
-
-    static std::string list(const std::vector<std::string> &items) {
-        std::string out = "[";
-        for (size_t i = 0; i < items.size(); ++i) out += (i ? "," : "") + items[i];
-        return out + "]";
-    }
-
-    /**
-     * @brief the JSON, with the buffer as a data uri or, for a .glb, as its binary chunk
-     */
-    std::string json(const bool glb = false) const {
-        std::string out = "{\"asset\":" + asset + "," + extra;
-        if (!bin.empty()) {
-            out += "\"buffers\":[{\"byteLength\":" + text_of(bin.size());
-            if (!glb) out += ",\"uri\":\"data:application/octet-stream;base64," + base64(bin) + "\"";
-            out += "}],";
-        }
-        const std::pair<const char *, const std::vector<std::string> *> arrays[] = {
-            {"bufferViews", &views}, {"accessors", &accessors}, {"meshes", &meshes},     {"nodes", &nodes},
-            {"materials", &materials}, {"textures", &textures}, {"images", &images},
-        };
-        for (const auto &array : arrays) {
-            if (!array.second->empty()) out += "\"" + std::string(array.first) + "\":" + list(*array.second) + ",";
-        }
-        if (!scenes.empty()) out += "\"scenes\":" + scenes + ",";
-        out.back() = '}';
-        return out;
-    }
-
-    /**
-     * @param pad spaces after the JSON to a multiple of 4 bytes, as the specification asks
-     */
-    std::string glb(const bool pad = true) const {
-        std::string text = json(true);
-        while (pad && text.size() % 4) text.push_back(' ');
-        std::vector<uint8_t> chunk = bin;
-        while (chunk.size() % 4) chunk.push_back(0);
-        std::string out;
-        const auto u32 = [&out](const size_t value) {
-            const uint32_t v = static_cast<uint32_t>(value);
-            out.append(reinterpret_cast<const char *>(&v), 4);
-        };
-        u32(0x46546C67);
-        u32(2);
-        u32(12 + 8 + text.size() + (chunk.empty() ? 0 : 8 + chunk.size()));
-        u32(text.size());
-        u32(0x4E4F534A);
-        out += text;
-        if (!chunk.empty()) {
-            u32(chunk.size());
-            u32(0x004E4942);
-            out.append(reinterpret_cast<const char *>(chunk.data()), chunk.size());
-        }
-        return out;
-    }
-};
-
-/**
- * @brief what gltf_parse() made of a file
- */
-struct loaded_t {
-    obj_model model{};
-    material_library_t library;
-    std::vector<std::string> warnings;
-    std::string error;
-    bool ok = false;
-
-    loaded_t() = default;
-    explicit loaded_t(const std::string &bytes, const size_t max_triangles = GLTF_MAX_TRIANGLES) { load(bytes, max_triangles); }
-    ~loaded_t() { obj_free(&model); }
-    loaded_t(const loaded_t &) = delete;
-    loaded_t &operator=(const loaded_t &) = delete;
-
-    void load(const std::string &bytes, const size_t max_triangles = GLTF_MAX_TRIANGLES) {
-        obj_free(&model);
-        warnings.clear();
-        ok = gltf_parse(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size(), "", &model, &library, &warnings, &error, max_triangles);
-    }
-
-    bool warned(const char *part) const {
-        for (const std::string &w : warnings) {
-            if (w.find(part) != std::string::npos) return true;
-        }
-        return false;
-    }
-
-    vec3f_t position(const size_t corner) const {
-        const vec4f_t &p = model.vertices[model.corners[corner].v].pos;
-        return {p.x, p.y, p.z};
-    }
-    vec3f_t normal(const size_t corner) const { return model.normals[model.corners[corner].vn]; }
-};
 
 bool near(const vec3f_t a, const vec3f_t b, const float tolerance = 1e-5f) {
     return std::fabs(a.x - b.x) <= tolerance && std::fabs(a.y - b.y) <= tolerance && std::fabs(a.z - b.z) <= tolerance;
@@ -1169,6 +992,59 @@ void test_specular_glossiness() {
     CHECK(m[8].image != m[6].image && pixels(m[8].surface.surface_map).size() == 4 && (pixels(m[8].surface.surface_map)[1] & 0xFFu) > 0xF0u, "specular: half a mirror");
 }
 
+void test_unlit() {
+    // KHR_materials_unlit: a material is nothing but its base color then. what else it has is there for programs that don't know the
+    // extension, so its images don't even get looked for
+    doc_t d;
+    const std::vector<uint32_t> texels = {0xFF804020u, 0x80FFFFFFu, 0x00C0C0C0u, 0xFF0000FFu};
+    d.images = {"{\"bufferView\":" + text_of(d.view_of_bytes(rgba_png_of(texels, 2, 2))) + "}", "{\"uri\":\"missing.png\"}"};
+    d.textures = {"{\"source\":0}", "{\"source\":1}"};
+    const std::string unlit = "\"KHR_materials_unlit\":{}";
+    const std::string pbr = "\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,0.5,0.25,0.5],\"baseColorTexture\":{\"index\":0},\"metallicFactor\":0.25,\"roughnessFactor\":0.75,"
+                            "\"metallicRoughnessTexture\":{\"index\":1}}";
+    const std::string rest = "\"normalTexture\":{\"index\":1},\"occlusionTexture\":{\"index\":1},\"emissiveTexture\":{\"index\":1},\"emissiveFactor\":[1,1,1]";
+    const std::string glossy = "\"KHR_materials_pbrSpecularGlossiness\":{\"diffuseFactor\":[0.25,0.5,0,0.75],\"diffuseTexture\":{\"index\":0},\"specularGlossinessTexture\":{\"index\":1}}";
+    d.materials = {
+        "{" + pbr + "," + rest + ",\"extensions\":{" + unlit + ",\"KHR_materials_emissive_strength\":{\"emissiveStrength\":4}},\"alphaMode\":\"BLEND\",\"doubleSided\":true}",
+        "{" + pbr + ",\"extensions\":{" + unlit + "},\"alphaMode\":\"MASK\",\"alphaCutoff\":0.25}",
+        "{\"emissiveFactor\":[1,1,1],\"extensions\":{" + unlit + "}}",
+        // two extensions that say what the rest is. its color is the one it scatters then, with nothing taken off for what it mirrors
+        "{\"extensions\":{" + unlit + "," + glossy + "}}",
+        "{" + pbr + ",\"extensions\":{" + unlit + "," + glossy + "}}",
+        // these are lit
+        "{}",
+        "{\"extensions\":{\"KHR_materials_unlit\":true}}",
+    };
+    const std::string attributes = "{\"POSITION\":" + text_of(d.floats({0, 0, 0, 1, 0, 0, 0, 1, 0}, "VEC3")) + ",\"TEXCOORD_0\":" + text_of(d.floats({0, 0, 1, 0, 0, 1}, "VEC2")) + "}";
+    d.meshes.push_back("{\"primitives\":[{\"attributes\":" + attributes + ",\"material\":5},{\"attributes\":" + attributes + ",\"material\":1},{\"attributes\":" + attributes + "}]}");
+    loaded_t l(d.glb());
+    CHECK(l.ok && l.library.materials.size() == 7 && l.warnings.empty(), "unlit: %s, %zu warnings", l.error.c_str(), l.warnings.size());
+    if (!l.ok || l.library.materials.size() != 7) return;
+    const std::vector<material_t> &m = l.library.materials;
+    CHECK(l.library.images.size() == 1 && l.library.images[0].pixels == texels, "unlit: %zu images", l.library.images.size());
+    for (size_t i = 0; i < m.size(); ++i) {
+        const surface_t &s = m[i].surface;
+        CHECK(s.unlit == (i < 5) && m[i].normal_image == -1 && s.surface_map == -1 && s.emissive_map == -1 && s.emissive.x == 0.0f && s.emissive.y == 0.0f && s.emissive.z == 0.0f,
+              "unlit: material %zu is %s, or it has more than a color", i, s.unlit ? "unlit" : "lit");
+    }
+    CHECK(!l.library.default_surface.unlit, "unlit: what has no material");
+    // the color with its alpha and its holes, and which sides it has
+    CHECK(near(m[0].diffuse, {1.0f, 0.73535699f, 0.53709871f}) && m[0].image == 0 && m[0].blended && m[0].alpha == 0.5f && !m[0].one_sided, "unlit: see-through");
+    CHECK(near(m[1].diffuse, m[0].diffuse) && m[1].image == 0 && !m[1].blended && m[1].alpha_cutoff == 0.5f && m[1].one_sided, "unlit: with holes, a cutoff of %g", static_cast<double>(m[1].alpha_cutoff));
+    CHECK(near(m[2].diffuse, {1, 1, 1}) && m[2].image == -1, "unlit: without a color it is white");
+    CHECK(near(m[3].diffuse, {0.53709871f, 0.73535699f, 0.0f}) && m[3].image == 0, "unlit: the color of the older model");
+    CHECK(near(m[4].diffuse, m[0].diffuse) && m[4].image == 0, "unlit: the base color first");
+    // for who wants to light it after all
+    CHECK(m[0].surface.metallic == 0.25f && m[0].surface.roughness == 0.75f, "unlit: how metallic and rough it says it is");
+
+    mesh_t mesh;
+    CHECK(mesh_build(&l.model, &l.library, MESH_DEFAULT_CREASE_ANGLE, &mesh) && mesh.triangle_surfaces.size() == 3 && mesh.has_unlit(), "unlit: %zu triangles know their surface",
+          mesh.triangle_surfaces.size());
+    if (mesh.triangle_surfaces.size() != 3) return;
+    const auto of = [&mesh](const size_t triangle) { return mesh.surfaces[mesh.triangle_surfaces[triangle]].unlit; };
+    CHECK(!of(0) && of(1) && !of(2), "unlit: the wrong triangles of the mesh are unlit");
+}
+
 void test_required_extensions() {
     // what a file may require: read, left out with a warning, or failed with a reason
     doc_t d;
@@ -1182,7 +1058,8 @@ void test_required_extensions() {
         {"KHR_mesh_quantization", nullptr},
         {"KHR_texture_transform", nullptr},
         {"KHR_xmp_json_ld", nullptr},
-        {"KHR_materials_unlit", "the material extension KHR_materials_unlit is left out"},
+        {"KHR_materials_unlit", nullptr},
+        {"KHR_materials_clearcoat", "the material extension KHR_materials_clearcoat is left out"},
         {"KHR_lights_punctual", "the lights of the file (KHR_lights_punctual) are left out"},
         {"KHR_texture_basisu", "the textures in KHR_texture_basisu are left out"},
         {"KHR_draco_mesh_compression", ""},
@@ -1242,7 +1119,7 @@ void test_warnings() {
 
 void test_alpha_modes() {
     // MASK: the alpha of the base color factor moves into the cutoff the texture gets, without a texture it decides
-    // alone. BLEND is drawn solid, with a warning
+    // alone. BLEND keeps it
     doc_t d;
     const size_t positions = d.floats({0, 0, 0, 1, 0, 0, 0, 1, 0}, "VEC3");
     const size_t texcoords = d.floats({0, 0, 1, 0, 0, 1}, "VEC2");
@@ -1257,8 +1134,11 @@ void test_alpha_modes() {
         "{\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,0,0,0.25]},\"alphaMode\":\"MASK\"}",          // see-through everywhere
         texture + "},\"alphaMode\":\"MASK\",\"alphaCutoff\":0}",                                       // solid
         texture + "},\"alphaMode\":\"MASK\",\"alphaCutoff\":-1}",                                      // bad, solid
-        texture + "},\"alphaMode\":\"BLEND\"}",                                                        // solid
+        texture + "},\"alphaMode\":\"BLEND\"}",                                                        // the texture has the alpha
         texture + "},\"alphaMode\":\"OPAQUE\",\"alphaCutoff\":0.7}",                                   // the cutoff doesn't count
+        "{\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,0,0,0.25]},\"alphaMode\":\"BLEND\",\"alphaCutoff\":0.7}",
+        "{\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,0,0,0]},\"alphaMode\":\"BLEND\"}",            // nothing can be seen of it
+        "{\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,0,0,0.25]}}",                                 // OPAQUE, solid
     };
     std::string primitives;
     for (size_t m = 0; m < d.materials.size(); ++m) {
@@ -1267,25 +1147,65 @@ void test_alpha_modes() {
     }
     d.meshes.push_back("{\"primitives\":[" + primitives + "]}");
     loaded_t l(d.json());
-    CHECK(l.ok && l.library.materials.size() == 9, "%s", l.error.c_str());
-    if (!l.ok || l.library.materials.size() != 9) return;
+    CHECK(l.ok && l.library.materials.size() == 12, "%s", l.error.c_str());
+    if (!l.ok || l.library.materials.size() != 12) return;
 
-    const float cutoffs[9] = {0.5f, 0.5f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    for (size_t m = 0; m < 9; ++m) CHECK(l.library.materials[m].alpha_cutoff == cutoffs[m], "material %zu has the cutoff %g", m, l.library.materials[m].alpha_cutoff);
+    const float cutoffs[12] = {0.5f, 0.5f}, alphas[12] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.25f, 0.0f, 1.0f};
+    for (size_t m = 0; m < 12; ++m) {
+        const material_t &material = l.library.materials[m];
+        CHECK(material.alpha_cutoff == cutoffs[m] && material.blended == (m == 7 || m == 9 || m == 10) && material.alpha == alphas[m],
+              "material %zu has the cutoff %g and the alpha %g, blended %d", m, material.alpha_cutoff, material.alpha, material.blended);
+    }
     // the primitives of the materials that are see-through everywhere are left out, the materials stay
-    const uint32_t materials[7] = {0, 1, 3, 5, 6, 7, 8};
-    CHECK(l.model.face_count == 7, "%zu faces", l.model.face_count);
-    for (size_t f = 0; f < 7 && f < l.model.face_count; ++f) CHECK(l.model.faces[f].material == materials[f], "face %zu has material %u", f, l.model.faces[f].material);
+    const uint32_t materials[9] = {0, 1, 3, 5, 6, 7, 8, 9, 11};
+    CHECK(l.model.face_count == 9, "%zu faces", l.model.face_count);
+    for (size_t f = 0; f < 9 && f < l.model.face_count; ++f) CHECK(l.model.faces[f].material == materials[f], "face %zu has material %u", f, l.model.faces[f].material);
     CHECK(l.warned("material 6 has a bad alphaCutoff, it is drawn solid"), "bad alphaCutoff");
-    CHECK(l.warned("material 7 is see-through (alphaMode BLEND), OpenRast draws it solid"), "BLEND");
-    CHECK(l.warnings.size() == 2, "%zu warnings", l.warnings.size());
+    CHECK(l.warnings.size() == 1, "%zu warnings", l.warnings.size());
 
-    // the cutouts keep their texture, the others get a copy of it without the cutoff
+    // the cutouts keep their texture, the others get a copy of it without the cutoff. the image has no alpha, so only one triangle
+    // is see-through, and it is the last one now
     mesh_t mesh;
-    const std::vector<uint32_t> textures = {1, 1, 0, 2, 2, 2, 2};
+    const std::vector<uint32_t> textures = {1, 1, 0, 2, 2, 2, 2, 0, 0};
     CHECK(mesh_build(&l.model, &l.library, MESH_DEFAULT_CREASE_ANGLE, &mesh) && mesh.textures.size() == 3 && mesh.triangle_textures == textures &&
               mesh.textures[1].alpha_cutoff == 0.5f && mesh.textures[2].alpha_cutoff == 0.0f,
           "mesh textures");
+    CHECK(mesh.blended_triangles == 1 && mesh.alphas.size() == mesh.vertex_count() && mesh.alphas[mesh.indexes.back()] == 0.25f, "%zu see-through triangles", mesh.blended_triangles);
+}
+
+/**
+ * @brief the alpha of COLOR_0 counts for a blended material, and only there
+ */
+void test_vertex_alphas() {
+    doc_t d;
+    const size_t positions = d.floats({0, 0, 0, 1, 0, 0, 0, 1, 0}, "VEC3");
+    const size_t colors = d.floats({1, 0, 0, 0.5f, 0, 1, 0, 1, 0, 0, 1, 0}, "VEC4"), solid = d.floats({1, 0, 0, 0, 1, 0, 0, 0, 1}, "VEC3"),
+                 strange = d.floats({1, 0, 0, 7, 0, 1, 0, -3, 0, 0, 1, 1}, "VEC4");
+    d.materials = {"{\"alphaMode\":\"BLEND\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,1,1,0.5]}}", "{\"alphaMode\":\"BLEND\"}", "{}"};
+    std::string primitives;
+    for (const size_t c : {colors, solid, strange}) {
+        for (size_t m = 0; m < d.materials.size(); ++m) {
+            primitives += std::string(primitives.empty() ? "" : ",") + "{\"attributes\":{\"POSITION\":" + text_of(positions) + ",\"COLOR_0\":" + text_of(c) + "},\"material\":" + text_of(m) + "}";
+        }
+    }
+    d.meshes.push_back("{\"primitives\":[" + primitives + "]}");
+    loaded_t l(d.json());
+    CHECK(l.ok && l.model.vertex_count == 27 && l.warnings.empty(), "%s", l.error.c_str());
+    if (!l.ok || l.model.vertex_count != 27) return;
+    const uint32_t expected[3][3] = {{128, 255, 0}, {255, 255, 255}, {255, 0, 255}};
+    for (size_t v = 0; v < 27; ++v) CHECK(l.model.vertices[v].color >> 24 == expected[v / 9][v % 3], "vertex %zu has the alpha %u", v, l.model.vertices[v].color >> 24);
+
+    // the first material is see-through anyway. the second one is where a vertex is, which goes for all of its triangles
+    mesh_t mesh;
+    CHECK(mesh_build(&l.model, &l.library, MESH_DEFAULT_CREASE_ANGLE, &mesh) && mesh.triangle_count() == 9 && mesh.blended_triangles == 6, "%zu see-through triangles", mesh.blended_triangles);
+    if (mesh.triangle_count() != 9 || mesh.blended_triangles != 6) return;
+    // material 0 and 1 with each of the colors, in the order of the file
+    for (size_t t = 0; t < 6; ++t) {
+        for (size_t k = 0; k < 3; ++k) {
+            const float alpha = static_cast<float>(expected[t / 2][k]) / 255.0f * (t % 2 ? 1.0f : 0.5f), got = mesh.alphas[mesh.indexes[(3 + t) * 3 + k]];
+            CHECK(std::fabs(got - alpha) < 1e-6f, "corner %zu of see-through triangle %zu has the alpha %g", k, t, got);
+        }
+    }
 }
 
 } // namespace
@@ -1311,7 +1231,9 @@ void run_gltf_tests() {
     test_surfaces();
     test_double_sided();
     test_specular_glossiness();
+    test_unlit();
     test_required_extensions();
     test_warnings();
     test_alpha_modes();
+    test_vertex_alphas();
 }

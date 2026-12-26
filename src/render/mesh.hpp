@@ -15,6 +15,8 @@
 
 namespace openrast {
 
+struct animation_t;
+
 /**
  * @brief what is known about the sides of a triangle, the bits of mesh_t::triangle_sides
  */
@@ -22,6 +24,7 @@ enum triangle_side_t : uint8_t {
     SIDE_NO_BACK = 1,     // it can't be seen from the back, its material is one-sided (material_t::one_sided)
     SIDE_NO_FRONT = 2,    // the same, but mesh_build() turned it around, so it is its front that can't be seen
     SIDE_BACK_HIDDEN = 4, // it is part of a closed surface without holes: seen from outside there is a front face before its back
+    SIDE_NO_SHADOW = 8,   // more than half of the light gets through, so it doesn't cast a shadow, see mesh_t::blended_triangles
 };
 
 /**
@@ -31,6 +34,14 @@ enum triangle_side_t : uint8_t {
  * @note triangles are wound counter clockwise seen from their front, the side the vertex normals point to. neighbours stay
  *       wound alike where a normal from the file bends away from a small fold, so back face culling works for any closed model
  */
+/**
+ * @brief a triangle of a mesh that also speaks for some of the others
+ */
+struct mesh_sample_t {
+    uint32_t triangle;
+    float stands_for; // that many triangles, itself included
+};
+
 struct mesh_t {
     std::vector<vec3f_t> positions;     // per vertex, model space
     std::vector<vec3f_t> normals;       // per vertex, unit length, model space
@@ -57,6 +68,13 @@ struct mesh_t {
     std::vector<surface_t> surfaces;
     std::vector<uint32_t> triangle_surfaces;
 
+    // only when something can be seen through (material_t::blended), glass or smoke for example: its triangles are the last ones
+    // of indexes, this many, and alphas has for every vertex how much of what is behind it it hides, from 0 to 1, times the
+    // alpha of the texture. they always take their color from colors, uniform_color doesn't matter. shadows are all or nothing:
+    // where it hides at least half it casts one, that is what the alpha_cutoff of its texture says
+    size_t blended_triangles = 0;
+    std::vector<float> alphas;
+
     std::vector<vec3f_t> face_normals;  // per triangle, unit length, (0, 0, 0) for degenerate triangles
     std::vector<vec3f_t> face_colors;   // per triangle, average of its corners
 
@@ -71,18 +89,28 @@ struct mesh_t {
     // pieces are closed. empty: closed holds for all triangles
     std::vector<uint8_t> triangle_sides;
 
+    // some of the solid triangles, for a quick guess at how many of them lie behind each other in a picture, see mesh_sample()
+    std::vector<mesh_sample_t> samples;
+
     size_t file_normal_corners = 0;     // corners that use a vn from the file
     size_t computed_normal_corners = 0; // corners whose normal got computed from the faces around them
     size_t reoriented_triangles = 0;    // triangles that got flipped to agree with their neighbours
 
     size_t triangle_count() const { return indexes.size() / 3; }
+    size_t solid_triangles() const { return triangle_count() - blended_triangles; }
     size_t vertex_count() const { return positions.size(); }
     bool textured() const { return !textures.empty(); }
     bool normal_mapped() const { return !tangents.empty(); }
-    // some of its textures are cutouts (texture_t::alpha_cutoff)
+    // some of its textures have holes, at least for the light (texture_t::alpha_cutoff)
     bool has_cutouts() const {
         for (const texture_t &t : textures) {
             if (t.alpha_cutoff > 0.0f) return true;
+        }
+        return false;
+    }
+    bool has_unlit() const {
+        for (const surface_t &s : surfaces) {
+            if (s.unlit) return true;
         }
         return false;
     }
@@ -94,9 +122,19 @@ struct mesh_t {
  * @param library materials of the model from materials_load(), can be null. textures of all kinds come from its images
  * @param crease_angle radians, corners without a vn from the file average the normals of the faces around them
  *        that are within this angle of their own face, so a cube keeps hard edges and a sphere gets smooth
+ * @param animation what gltf_load() found out about how model moves, null or empty when it stands still. the mesh is in the pose at
+ *        rest then, renderer_t::pose_mesh() puts it into others
  * @return false when out of memory
  */
-bool mesh_build(const obj_model *model, const material_library_t *library, float crease_angle, mesh_t *mesh);
+bool mesh_build(const obj_model *model, const material_library_t *library, float crease_angle, mesh_t *mesh, animation_t *animation = nullptr);
+
+/**
+ * @brief picks mesh->samples. a renderer with one thread looks at them before it draws the mesh: where the triangles lie several layers
+ *        deep it is quicker to sort them into tiles first and to shade only what can be seen in the end. the picture is the same
+ *        either way, and without samples the triangles just get drawn one after the other
+ * @note mesh_build() calls it. call it after making a mesh by hand, it needs positions and indexes
+ */
+void mesh_sample(mesh_t *mesh);
 
 /**
  * @brief the crease angle of mesh_load_obj(), 60 degrees: a cube keeps its hard edges, a sphere gets smooth
@@ -124,7 +162,9 @@ bool is_gltf_path(const char *path);
  *        in gltf/gltf.hpp), wavefront obj for the others
  * @param warnings when not null, gets what could be worked around or was left out
  * @param error when not null, gets why it failed
+ * @param animation when not null, gets what moves in the model, see animation.hpp. empty when nothing does
  */
-bool mesh_load(const char *path, mesh_t *mesh, std::vector<std::string> *warnings = nullptr, std::string *error = nullptr);
+bool mesh_load(const char *path, mesh_t *mesh, std::vector<std::string> *warnings = nullptr, std::string *error = nullptr,
+               animation_t *animation = nullptr);
 
 } // namespace openrast

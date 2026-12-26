@@ -15,7 +15,7 @@ void draw_mesh(const pbr_draw_t &d) {
     const pbr_surface_t *surfaces = d.state->surfaces.data();
     // with a single surface there is nothing to choose from
     const uint32_t *triangle_surfaces = mesh.surfaces.size() > 1 && !mesh.triangle_surfaces.empty() ? mesh.triangle_surfaces.data() : nullptr;
-    const auto draw = [&](const auto &policy) { d.state->draw(*d.frame, policy, *d.grid, d.tiled, d.clear_color, d.samples); };
+    const auto draw = [&](const auto &policy) { d.state->draw(*d.frame, policy, *d.grid, d.clear_color, d.samples); };
     if (d.frame->shadows) {
         draw(pbr_policy_t<Textured, NormalMap, VertexColor, true>{d.pbr, surfaces, triangle_surfaces});
     } else {

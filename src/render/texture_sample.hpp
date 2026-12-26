@@ -55,13 +55,14 @@ __always_inline __m256i clamp_index(const __m256i v, const __m256i max) {
     return _mm256_min_epi32(_mm256_max_epi32(v, _mm256_setzero_si256()), max);
 }
 
-// the channels of 8 packed ARGB texels, the color or the alpha
+// the channels of 8 packed ARGB texels, the color or the alpha. red and green stay where they are in a texel, 65536 and 256
+// times as large as they should be, which saves shifting them. blending them gives the same bits: in a float only the
+// exponent is another one. true_size() makes them right at the end
 __always_inline void unpack(const __m256i t, texel8_t *out) {
-    const __m256i mask = _mm256_set1_epi32(0xFF);
     *out = {
-        _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32(t, 16), mask)),
-        _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32(t, 8), mask)),
-        _mm256_cvtepi32_ps(_mm256_and_si256(t, mask))
+        _mm256_cvtepi32_ps(_mm256_and_si256(t, _mm256_set1_epi32(0xFF0000))),
+        _mm256_cvtepi32_ps(_mm256_and_si256(t, _mm256_set1_epi32(0xFF00))),
+        _mm256_cvtepi32_ps(_mm256_and_si256(t, _mm256_set1_epi32(0xFF)))
     };
 }
 
@@ -72,6 +73,12 @@ __always_inline void unpack(const __m256i t, alpha8_t *out) {
 __always_inline void unpack(const __m256i t, alpha_slope8_t *out) {
     *out = {_mm256_cvtepi32_ps(_mm256_srli_epi32(t, 24)), _mm256_setzero_ps(), _mm256_setzero_ps()};
 }
+
+__always_inline texel8_t true_size(const texel8_t &t) {
+    return {_mm256_mul_ps(t.r, _mm256_set1_ps(1.0f / 65536.0f)), _mm256_mul_ps(t.g, _mm256_set1_ps(1.0f / 256.0f)), t.b};
+}
+__always_inline alpha8_t true_size(const alpha8_t &t) { return t; }
+__always_inline alpha_slope8_t true_size(const alpha_slope8_t &t) { return t; }
 
 template <typename Texel>
 __always_inline Texel unpack(const __m256i t) {
@@ -183,8 +190,8 @@ __always_inline void fetch_two(const texture_t &t, const __m256i row, const __m2
  * @brief u - floor(u), the texture repeats. nan and infinity become 0, the result is in [0, 1]
  */
 __always_inline __m256 texture_wrap(const __m256 u) {
-    const __m256 f = _mm256_sub_ps(u, _mm256_floor_ps(u));
-    return _mm256_and_ps(f, _mm256_cmp_ps(f, f, _CMP_ORD_Q));
+    // max gives its second operand for nan
+    return _mm256_max_ps(_mm256_sub_ps(u, _mm256_floor_ps(u)), _mm256_setzero_ps());
 }
 
 /**
@@ -201,22 +208,19 @@ __always_inline Texel texture_sample_nearest(const texture_t &t, const __m256 u,
     // u = 1 can come out of the wrap, the clamp keeps it on the last texel
     const __m256i x = clamp_index(_mm256_cvttps_epi32(_mm256_mul_ps(u, _mm256_cvtepi32_ps(w))), _mm256_sub_epi32(w, one));
     const __m256i y = clamp_index(_mm256_cvttps_epi32(_mm256_mul_ps(v, _mm256_cvtepi32_ps(h))), _mm256_sub_epi32(h, one));
-    return unpack<Texel>(openrast::simd::load8(t.texels.data(), _mm256_add_epi32(_mm256_mullo_epi32(y, w), x)));
+    return true_size(unpack<Texel>(openrast::simd::load8(t.texels.data(), _mm256_add_epi32(_mm256_mullo_epi32(y, w), x))));
 }
 
+namespace texture_detail {
+
 /**
- * @brief blends the 4 texels around (u, v) of the mip level of each lane
- * @param u, v from texture_wrap()
- * @param level per lane, in [0, t.levels)
- * @tparam Repeats what comes after the texels at one edge are those at the other one. false = only along the axes where
- *         t.sampler repeats, else they are followed by themselves
+ * @brief blends the 4 texels around (u, v), wherever they are. see texture_sample_bilinear()
+ * @param w, h the size of the mip level of each lane
+ * @param offset where its texels begin
+ * @return the channels as unpack() has them
  */
-template <typename Texel = texel8_t, bool Repeats = true>
-__always_inline Texel texture_sample_bilinear(const texture_t &t, const __m256 u, const __m256 v, const __m256i level) {
-    using namespace texture_detail;
-    const __m256i w = lookup_level(t.level_width, level);
-    const __m256i h = lookup_level(t.level_height, level);
-    const __m256i offset = lookup_level(t.level_offset, level);
+template <typename Texel, bool Repeats>
+__always_inline Texel blend_around(const texture_t &t, const __m256 u, const __m256 v, const __m256i w, const __m256i h, const __m256i offset) {
     const __m256i one = _mm256_set1_epi32(1);
     const __m256i zero = _mm256_setzero_si256();
     const __m256i w_last = _mm256_sub_epi32(w, one);
@@ -266,6 +270,110 @@ __always_inline Texel texture_sample_bilinear(const texture_t &t, const __m256 u
 }
 
 /**
+ * @brief blend_around() kept out of line, for the few pixels that need it
+ */
+template <typename Texel, bool Repeats>
+__attribute__((noinline)) Texel blend_around_call(const texture_t &t, const __m256 u, const __m256 v, const __m256i w, const __m256i h, const __m256i offset) {
+    return blend_around<Texel, Repeats>(t, u, v, w, h, offset);
+}
+
+/**
+ * @brief the same with the mip level of each lane
+ */
+template <typename Texel, bool Repeats>
+__attribute__((noinline)) Texel blend_in_levels(const texture_t &t, const __m256 u, const __m256 v, const __m256i level) {
+    return blend_around<Texel, Repeats>(t, u, v, lookup_level(t.level_width, level), lookup_level(t.level_height, level), lookup_level(t.level_offset, level));
+}
+
+/**
+ * @brief blend_around() when all lanes have the same level, which is nearly always so: they are pixels next to each other.
+ *        where also none of the texels is past an edge, they need no wrapping, and those of the second row are just one
+ *        row further on. the result has the same bits
+ */
+template <typename Texel, bool Repeats>
+__always_inline Texel blend_in_level(const texture_t &t, const __m256 u, const __m256 v, const int level) {
+    const int32_t width = t.level_width[level], height = t.level_height[level];
+    const __m256i w = _mm256_set1_epi32(width);
+    const __m256i h = _mm256_set1_epi32(height);
+    const auto any_place = [&] { return blend_around_call<Texel, Repeats>(t, u, v, w, h, _mm256_set1_epi32(t.level_offset[level])); };
+    // two texels next to each other are never both inside
+    if (__builtin_expect(width == 1 || height == 1, 0)) return any_place();
+
+    const __m256 half = _mm256_set1_ps(0.5f);
+    const __m256 w_float = _mm256_cvtepi32_ps(w);
+    const __m256 h_float = _mm256_cvtepi32_ps(h);
+    const __m256 x = _mm256_fmsub_ps(u, w_float, half);
+    const __m256 y = _mm256_fmsub_ps(v, h_float, half);
+    // rounds towards 0, which is down unless they are negative
+    const __m256i x0 = _mm256_cvttps_epi32(x);
+    const __m256i y0 = _mm256_cvttps_epi32(y);
+
+    // a sign bit where x or y is left of or above the first center, or x0 + 1 or y0 + 1 past the last texel. what is no number
+    // or too big for an int became INT_MIN, which gives one too
+    const __m256i right = _mm256_sub_epi32(_mm256_set1_epi32(width - 2), x0);
+    const __m256i below = _mm256_sub_epi32(_mm256_set1_epi32(height - 2), y0);
+    const __m256 past = _mm256_or_ps(_mm256_or_ps(x, y), _mm256_castsi256_ps(_mm256_or_si256(right, below)));
+    if (__builtin_expect(_mm256_movemask_ps(past) != 0, 0)) return any_place();
+
+    const __m256 fx = _mm256_sub_ps(x, _mm256_cvtepi32_ps(x0));
+    const __m256 fy = _mm256_sub_ps(y, _mm256_cvtepi32_ps(y0));
+    openrast::simd::indexes8_t index;
+    openrast::simd::store_indexes(_mm256_add_epi32(_mm256_mullo_epi32(y0, w), x0), &index);
+    const uint32_t *texels = t.texels.data() + t.level_offset[level];
+    const openrast::simd::two8_t top = openrast::simd::load8_twice(texels, index);
+    const openrast::simd::two8_t bottom = openrast::simd::load8_twice(texels + width, index);
+    return blend4(unpack<Texel>(top.first), unpack<Texel>(top.second), unpack<Texel>(bottom.first), unpack<Texel>(bottom.second), fx, fy, w_float, h_float);
+}
+
+/**
+ * @brief texture_sample_trilinear() with the channels as unpack() has them
+ */
+template <typename Texel, bool Repeats>
+__always_inline Texel blend_levels(const texture_t &t, const __m256 u, const __m256 v, __m256 lod) {
+    // max returns its second operand for nan, so a nan lod becomes 0
+    lod = _mm256_min_ps(_mm256_max_ps(lod, _mm256_setzero_ps()), _mm256_set1_ps(static_cast<float>(t.levels - 1)));
+    const __m256i level0 = _mm256_cvttps_epi32(lod);
+    const __m256 fraction = _mm256_sub_ps(lod, _mm256_cvtepi32_ps(level0));
+    // in the last level and where the texture is magnified there is nothing to blend with
+    const bool two = _mm256_movemask_ps(_mm256_cmp_ps(fraction, _mm256_setzero_ps(), _CMP_GT_OQ)) != 0;
+
+    const __m128i first = _mm256_castsi256_si128(level0);
+    if (__builtin_expect(openrast::simd::all_lanes(_mm256_cmpeq_epi32(level0, _mm256_broadcastd_epi32(first))), 1)) {
+        const int level = _mm_cvtsi128_si32(first);
+        const Texel near = blend_in_level<Texel, Repeats>(t, u, v, level);
+        if (!two) return near;
+        return lerp(near, blend_in_level<Texel, Repeats>(t, u, v, level + 1), fraction);
+    }
+    const Texel near = blend_in_levels<Texel, Repeats>(t, u, v, level0);
+    if (!two) return near;
+    const __m256i level1 = _mm256_min_epi32(_mm256_add_epi32(level0, _mm256_set1_epi32(1)), _mm256_set1_epi32(t.levels - 1));
+    return lerp(near, blend_in_levels<Texel, Repeats>(t, u, v, level1), fraction);
+}
+
+} // namespace texture_detail
+
+/**
+ * @brief blends the 4 texels around (u, v) of the mip level of each lane
+ * @param u, v from texture_wrap()
+ * @param level per lane, in [0, t.levels)
+ * @tparam Repeats what comes after the texels at one edge are those at the other one. false = only along the axes where
+ *         t.sampler repeats, else they are followed by themselves
+ */
+template <typename Texel = texel8_t, bool Repeats = true>
+__always_inline Texel texture_sample_bilinear(const texture_t &t, const __m256 u, const __m256 v, const __m256i level) {
+    return texture_detail::true_size(texture_detail::blend_in_levels<Texel, Repeats>(t, u, v, level));
+}
+
+/**
+ * @brief the same with one level for all lanes, with less work
+ * @param level in [0, t.levels)
+ */
+template <typename Texel = texel8_t, bool Repeats = true>
+__always_inline Texel texture_sample_bilinear(const texture_t &t, const __m256 u, const __m256 v, const int level) {
+    return texture_detail::true_size(texture_detail::blend_in_level<Texel, Repeats>(t, u, v, level));
+}
+
+/**
  * @brief log2 for positive normal x, less than 0.001 off and exact for powers of two, plenty for picking mip levels
  */
 __always_inline __m256 fast_log2(const __m256 x) {
@@ -306,18 +414,8 @@ __always_inline __m256 texture_lod(const texture_t &t, const __m256 dudx, const 
  * @tparam Repeats see texture_sample_bilinear()
  */
 template <typename Texel = texel8_t, bool Repeats = true>
-__always_inline Texel texture_sample_trilinear(const texture_t &t, const __m256 u, const __m256 v, __m256 lod) {
-    // max returns its second operand for nan, so a nan lod becomes 0
-    lod = _mm256_min_ps(_mm256_max_ps(lod, _mm256_setzero_ps()), _mm256_set1_ps(static_cast<float>(t.levels - 1)));
-    const __m256 level_floor = _mm256_floor_ps(lod);
-    const __m256 fraction = _mm256_sub_ps(lod, level_floor);
-    const __m256i level0 = _mm256_cvttps_epi32(level_floor);
-
-    const Texel near = texture_sample_bilinear<Texel, Repeats>(t, u, v, level0);
-    if (_mm256_movemask_ps(_mm256_cmp_ps(fraction, _mm256_setzero_ps(), _CMP_GT_OQ)) == 0) return near;
-
-    const __m256i level1 = _mm256_min_epi32(_mm256_add_epi32(level0, _mm256_set1_epi32(1)), _mm256_set1_epi32(t.levels - 1));
-    return texture_detail::lerp(near, texture_sample_bilinear<Texel, Repeats>(t, u, v, level1), fraction);
+__always_inline Texel texture_sample_trilinear(const texture_t &t, const __m256 u, const __m256 v, const __m256 lod) {
+    return texture_detail::true_size(texture_detail::blend_levels<Texel, Repeats>(t, u, v, lod));
 }
 
 /**
@@ -414,9 +512,9 @@ __always_inline Texel texture_sample_anisotropic(const texture_t &t, const __m25
     const anisotropy8_t a = texture_anisotropy(t, dudx, dvdx, dudy, dvdy);
     const int samples = texture_detail::most_samples(a.count);
     if (samples <= 1) return texture_sample_trilinear<Texel>(t, u, v, a.lod);
-    return texture_detail::average_along<Texel>(a.count, samples, [&](const __m256 offset) {
-        return texture_sample_trilinear<Texel>(t, texture_wrap(_mm256_fmadd_ps(offset, a.axis_u, u)), texture_wrap(_mm256_fmadd_ps(offset, a.axis_v, v)), a.lod);
-    });
+    return texture_detail::true_size(texture_detail::average_along<Texel>(a.count, samples, [&](const __m256 offset) {
+        return texture_detail::blend_levels<Texel, true>(t, texture_wrap(_mm256_fmadd_ps(offset, a.axis_u, u)), texture_wrap(_mm256_fmadd_ps(offset, a.axis_v, v)), a.lod);
+    }));
 }
 
 namespace texture_detail {
@@ -504,7 +602,7 @@ __attribute__((noinline)) Texel sample_moved(const texture_t &t, const texture_f
 
     if (filter == FILTER_NEAREST) return at(u, v, [&](const __m256 x, const __m256 y) { return texture_sample_nearest<Texel>(t, x, y); });
     if (filter == FILTER_BILINEAR) {
-        return at(u, v, [&](const __m256 x, const __m256 y) { return texture_sample_bilinear<Texel, false>(t, x, y, _mm256_setzero_si256()); });
+        return at(u, v, [&](const __m256 x, const __m256 y) { return texture_sample_bilinear<Texel, false>(t, x, y, 0); });
     }
     if (filter == FILTER_TRILINEAR) {
         const __m256 lod = texture_lod(t, ddx[0], ddx[1], ddy[0], ddy[1]);
@@ -528,6 +626,8 @@ __attribute__((noinline)) Texel sample_moved(const texture_t &t, const texture_f
 template <typename Texel = texel8_t>
 __always_inline Texel texture_sample(const texture_t &t, const texture_filter_t filter, const __m256 u, const __m256 v, const __m256 *ddx,
                                      const __m256 *ddy) {
+    // 1 x 1, what triangles without a texture (or without a normal map) have in a mesh where others have one
+    if (t.levels == 1) return texture_detail::true_size(texture_detail::unpack<Texel>(_mm256_set1_epi32(static_cast<int>(t.texels[0]))));
     if (__builtin_expect(!t.sampler.is_plain(), 0)) return texture_detail::sample_moved<Texel>(t, filter, u, v, ddx, ddy);
     const __m256 x = texture_wrap(u), y = texture_wrap(v);
     if (filter == FILTER_TRILINEAR) return texture_sample_trilinear<Texel>(t, x, y, texture_lod(t, ddx[0], ddx[1], ddy[0], ddy[1]));
@@ -538,7 +638,7 @@ __always_inline Texel texture_sample(const texture_t &t, const texture_filter_t 
             return texture_sample_anisotropic<Texel>(t, x, y, ddx[0], ddx[1], ddy[0], ddy[1]);
         }
     }
-    if (filter == FILTER_BILINEAR) return texture_sample_bilinear<Texel>(t, x, y, _mm256_setzero_si256());
+    if (filter == FILTER_BILINEAR) return texture_sample_bilinear<Texel>(t, x, y, 0);
     return texture_sample_nearest<Texel>(t, x, y);
 }
 
