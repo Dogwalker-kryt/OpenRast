@@ -156,6 +156,9 @@ Each version's section is also the text of its GitHub release.
   the bit
 - Pixels get written 8 at once, those that don't change with what they had, instead of with AVX2's masked stores, which
   take 12 cycles on AMD's Zen 3 and Zen 4. On an EPYC with Zen 4 frames take 3 to 18 % less time, on Intel nothing changes
+- All of that together makes OpenRast faster than Mesa's llvmpipe in every one of 34 measured configurations, by 1.6× to 8.8×
+  on 4 cores of a cloud VM. With 0.1.0 it was 1.0× to 6.2×, on another such VM:
+  [bench/RESULTS.md](https://github.com/Dogwalker-kryt/OpenRast/blob/main/bench/RESULTS.md)
 - Models load about twice as fast with less than half the memory: the 400k triangle knot in 150 instead of 280 ms,
   and the program peaks at 100 instead of 230 MB. The OBJ parser is 4 to 5 times as fast: it reads the file in blocks,
   numbers such as `-12.375` or `1.5e-05` without `strtof()` (to exactly the float it gives), and puts the corners of

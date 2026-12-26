@@ -35,49 +35,51 @@ Every configuration ran 3 times, alternating which renderer went first; the tabl
 
 Median frame time in ms, OpenRast / llvmpipe; the factor is how many times faster OpenRast is.
 
-- cpu: Intel(R) Xeon(R) Processor @ 2.10GHz, 4 cores
+- cpu: Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cores
 - frames: 100 per camera turn, reps: 3
+- OpenRast: December 2026, commit b15cd11
 - llvmpipe: llvmpipe (LLVM 20.1.2, 256 bits), OpenGL 4.5 (Core Profile) Mesa 25.2.8-0ubuntu0.24.04.5
 
 ### Default view (the model covers about 11 to 15 % of the image), smooth shading
 
 | Model | Triangles | Size | 1 thread | | 4 threads | |
 | --- | ---: | --- | ---: | ---: | ---: | ---: |
-| torus | 2,304 | 1000 × 500 | 1.4 / 2.3 | **1.7×** | 1.0 / 1.3 | **1.3×** |
-| torus | 2,304 | 1920 × 1080 | 4.2 / 6.8 | **1.6×** | 2.1 / 3.5 | **1.7×** |
-| torus | 2,304 | 3840 × 2160 | 17.9 / 28.8 | **1.6×** | 8.4 / 11.4 | **1.4×** |
-| textured torus | 4,096 | 1000 × 500 | 3.7 / 5.1 | **1.4×** | 1.6 / 2.0 | **1.3×** |
-| textured torus | 4,096 | 1920 × 1080 | 11.3 / 14.2 | **1.3×** | 3.8 / 5.8 | **1.5×** |
-| textured torus | 4,096 | 3840 × 2160 | 39.3 / 52.0 | **1.3×** | 13.8 / 18.7 | **1.4×** |
-| knot 100k | 102,400 | 1000 × 500 | 7.5 / 24.6 | **3.3×** | 3.6 / 18.9 | **5.3×** |
-| knot 100k | 102,400 | 1920 × 1080 | 13.7 / 41.1 | **3.0×** | 5.4 / 26.4 | **4.9×** |
-| knot 100k | 102,400 | 3840 × 2160 | 33.9 / 76.3 | **2.3×** | 13.9 / 40.1 | **2.9×** |
-| knot 400k | 409,600 | 1000 × 500 | 24.0 / 89.5 | **3.7×** | 8.1 / 49.7 | **6.2×** |
-| knot 400k | 409,600 | 1920 × 1080 | 31.1 / 107.7 | **3.5×** | 12.6 / 46.9 | **3.7×** |
-| knot 400k | 409,600 | 3840 × 2160 | 57.4 / 165.8 | **2.9×** | 22.8 / 57.5 | **2.5×** |
+| torus | 2,304 | 1000 × 500 | 1.1 / 1.9 | **1.8×** | 0.3 / 0.8 | **2.8×** |
+| torus | 2,304 | 1920 × 1080 | 3.1 / 5.2 | **1.6×** | 0.8 / 2.2 | **2.7×** |
+| torus | 2,304 | 3840 × 2160 | 12.9 / 29.9 | **2.3×** | 2.6 / 8.6 | **3.3×** |
+| textured torus | 4,096 | 1000 × 500 | 2.2 / 3.9 | **1.8×** | 0.6 / 1.5 | **2.5×** |
+| textured torus | 4,096 | 1920 × 1080 | 6.4 / 11.9 | **1.9×** | 1.7 / 4.0 | **2.4×** |
+| textured torus | 4,096 | 3840 × 2160 | 25.1 / 46.8 | **1.9×** | 5.1 / 11.6 | **2.3×** |
+| knot 100k | 102,400 | 1000 × 500 | 5.8 / 18.5 | **3.2×** | 1.8 / 12.7 | **6.9×** |
+| knot 100k | 102,400 | 1920 × 1080 | 10.1 / 32.6 | **3.2×** | 3.2 / 16.3 | **5.0×** |
+| knot 100k | 102,400 | 3840 × 2160 | 28.0 / 64.7 | **2.3×** | 6.6 / 26.4 | **4.0×** |
+| knot 400k | 409,600 | 1000 × 500 | 12.8 / 57.2 | **4.5×** | 3.9 / 34.7 | **8.8×** |
+| knot 400k | 409,600 | 1920 × 1080 | 25.1 / 81.9 | **3.3×** | 7.2 / 35.7 | **5.0×** |
+| knot 400k | 409,600 | 3840 × 2160 | 46.5 / 129.9 | **2.8×** | 12.6 / 41.2 | **3.3×** |
 
 ### Close-up (zoom 0.5, the model covers about 73 % of the image), smooth shading
 
 | Model | Triangles | Size | 1 thread | | 4 threads | |
 | --- | ---: | --- | ---: | ---: | ---: | ---: |
-| torus | 2,304 | 1920 × 1080 | 13.4 / 16.3 | **1.2×** | 4.4 / 7.0 | **1.6×** |
-| textured torus | 4,096 | 1920 × 1080 | 30.7 / 41.2 | **1.3×** | 9.5 / 13.1 | **1.4×** |
-| textured torus | 4,096 | 3840 × 2160 | 132.9 / 135.0 | **1.0×** | 39.6 / 46.4 | **1.2×** |
-| knot 100k | 102,400 | 1920 × 1080 | 24.9 / 54.5 | **2.2×** | 8.3 / 31.4 | **3.8×** |
+| torus | 2,304 | 1920 × 1080 | 7.6 / 13.7 | **1.8×** | 2.0 / 4.6 | **2.3×** |
+| textured torus | 4,096 | 1920 × 1080 | 19.4 / 33.1 | **1.7×** | 4.2 / 9.2 | **2.2×** |
+| textured torus | 4,096 | 3840 × 2160 | 69.3 / 116.0 | **1.7×** | 17.5 / 33.7 | **1.9×** |
+| knot 100k | 102,400 | 1920 × 1080 | 20.0 / 41.9 | **2.1×** | 4.9 / 19.5 | **4.0×** |
 
 ### Normals shading (no lighting, the cheapest pixel shader)
 
 | Model | Triangles | Size | 1 thread | | 4 threads | |
 | --- | ---: | --- | ---: | ---: | ---: | ---: |
-| knot 100k | 102,400 | 1920 × 1080 | 9.9 / 35.8 | **3.6×** | 4.2 / 19.8 | **4.7×** |
+| knot 100k | 102,400 | 1920 × 1080 | 7.4 / 28.8 | **3.9×** | 2.3 / 14.0 | **6.2×** |
 
-Largest difference between the runs of one configuration: 1.57× (openrast, knot 100k, 1920 × 1080, 1 thread).
+Largest difference between the runs of one configuration: 1.40× (openrast, torus, 1920 × 1080, 4 threads).
 
 ## A second machine
 
 The 1080p rows on an AMD Ryzen AI 9 HX 370 laptop (12 cores: 4 fast Zen 5 and 8 slower Zen 5c, llvmpipe with
-LLVM 20.1.2, 256 bits), median ms as above, best of 3 runs. The single thread runs are pinned to one fast core with
-`taskset`, otherwise the result depends on the core they land on.
+LLVM 20.1.2, 256 bits), median ms as above, best of 3 runs. They were measured with an earlier version, OpenRast has become
+faster since then. The single thread runs are pinned to one fast core with `taskset`, otherwise the result depends on the core
+they land on.
 
 | Model | View | 1 thread | | 12 threads | |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -95,24 +97,21 @@ stage stays on one of them. Textures are again the closest.
 
 ## What the numbers say
 
-- **OpenRast is faster in 33 of the 34 configurations**, by 1.2× to 6.2×. In the last one, a textured close-up in
-  4K on one thread, both are level (1.0×, within 2 %; in an earlier run llvmpipe was the 2 % ahead).
-- **Many triangles: 2.2× to 6.2×.** llvmpipe runs its vertex stage (fetching, the vertex shader, clipping, triangle
+- **OpenRast is faster in all 34 configurations**, by 1.6× to 8.8×.
+- **Many triangles: 2.1× to 8.8×.** llvmpipe runs its vertex stage (fetching, the vertex shader, clipping, triangle
   setup and binning) on the calling thread, only rasterizing and shading the pixels is spread over its render threads. With 4 threads the
-  100k triangle knot at 1000 × 500 only goes from 24.6 to 18.9 ms on llvmpipe, but from 7.5 to 3.6 ms on OpenRast,
+  100k triangle knot at 1000 × 500 only goes from 18.5 to 12.7 ms on llvmpipe, but from 5.8 to 1.8 ms on OpenRast,
   which transforms and bins on all threads.
-- **Few triangles, many pixels: 1.2× to 1.7×.** Here both spend their time in the same per-pixel work and
-  llvmpipe's JIT compiled shaders are good at it.
-- **Textures are the closest: 1.0× to 1.5×.** llvmpipe's texture sampler is fast, and trilinear sampling is the most
-  expensive part of OpenRast's pixel work. That is the place to look for OpenRast's next speedup.
-- **Threads**: OpenRast gets 2× to 3.4× faster with 4 threads, the most where there are many pixels to shade
-  (textured close-up in 4K: 132.9 → 39.6 ms). Only the smallest job, the plain torus at 1000 × 500 that takes about
-  a millisecond, gains just 1.4×.
+- **Few triangles, many pixels: 1.6× to 3.3×.** Here both spend their time in the same per-pixel work and
+  llvmpipe's JIT compiled shaders are good at it. On one thread the two are closest, 1.6× to 2.3×, with and without a texture.
+- **Threads**: OpenRast gets 3.1× to 5.0× faster with 4 threads, llvmpipe 1.5× to 4.0×. Every thread of OpenRast clears
+  its tiles right before it draws into them, and gets the same ones in the next frame. The larger the picture the more that
+  helps.
 
 Keep in mind:
 
 - The main tables are from one machine, a virtual one with 4 cores, and its timings are noisy: the runs of one configuration were
-  up to 1.57× apart, which is why the tables show the best of three.
+  up to 1.40× apart, which is why the tables show the best of three.
 - llvmpipe is a complete, conformant OpenGL implementation and pays for being general. OpenRast does exactly this one
   job: one mesh, one light, one shading model. The OpenGL calls themselves cost next to nothing here, a frame is
   one or two draw calls.
@@ -123,7 +122,7 @@ Keep in mind:
 
 ```sh
 sudo apt install libegl-dev libgl-dev libopengl-dev libegl-mesa0 libgl1-mesa-dri
-make compare            # about half an hour on 4 cores, results in build-compare/results.md
+make compare            # about 10 minutes on 4 cores, results in build-compare/results.md
 make compare QUICK=1    # only the 1080p rows, once
 ```
 

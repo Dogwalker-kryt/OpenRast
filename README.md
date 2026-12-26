@@ -9,12 +9,12 @@
 <p align="center">
   <img src="docs/media/sea.webp" width="800" alt="Four jellyfish swim in the deep sea. Their bells of clear glass open and close, blue canals and orange rings glow inside them, and long tentacles with glowing dots follow every stroke in slow waves">
   <br>
-  <sub>A glTF file with 720 bones that move 167,000 triangles of glass and light. Drawn by OpenRast at 96 frames per second, 1200 × 600 with smooth edges on 4 cores of a cloud VM.</sub>
+  <sub>A glTF file with 720 bones that move 167,000 triangles of glass and light. OpenRast plays it with soft shadows at 45 frames per second, 1200 × 600 with smooth edges on 4 cores of a cloud VM.</sub>
 </p>
 
 OpenRast turns 3D models into pictures without a graphics card. It loads Wavefront OBJ and glTF 2.0 files and shows them in a window or writes them into a PNG, with physically based materials, shadows, light that goes from surface to surface and a computed sky. It is a program and a C++ library, and everything in it is written from scratch: the rasterizer, the file formats, the image decoders, the sky. Only the window comes from GTK4.
 
-- **Fast**: 8 pixels at a time with AVX2, on all cores. A model of 409,600 triangles runs at 128 frames per second in Full HD on 4 cores of a cloud VM, and at 40 in 1200 × 600 with physically based materials, a sky, shadows and anti-aliasing. On big models it is several times as fast as [Mesa's llvmpipe](#compared-with-mesa-llvmpipe), the CPU renderer Linux falls back to without a GPU.
+- **Fast**: 8 pixels at a time with AVX2, on all cores. A model of 409,600 triangles runs at 200 frames per second in Full HD on 4 cores of a cloud VM, and at 67 in 1200 × 600 with physically based materials, a sky, shadows and anti-aliasing. On big models it is several times as fast as [Mesa's llvmpipe](#compared-with-mesa-llvmpipe), the CPU renderer Linux falls back to without a GPU.
 - **Exact**: no gaps between triangles, no pixel drawn twice, and the same picture to the last bit with any number of threads.
 - **Lit like the real world**: metal and plastic, polished or dull, lit from all around by a photo studio, a sky with the sun at any height or a panorama photo, with soft shadows, bounced light and glowing lamps.
 - **Moves**: plays the animations of glTF files, with bones, morph targets and parts that turn.
@@ -72,7 +72,7 @@ All of these are OpenRast's own pixels, at up to twice the size they are shown a
 
 <p align="center"><img src="docs/media/glass.webp" width="800" alt="Eight big glass balls in all colors stand in a circle on a dark plain and overlap. Lamps and golden balls shine through them, and through several of them behind each other, while the camera goes around from the glowing horizon to the dark side of the sky"></p>
 
-**409,600 triangles** (`-sun 17 -roughness 0.15 -shadows -floor`) at 40 frames per second, 1200 × 600 on the same 4 cores: a knot of polished plastic in all colors, while the camera goes around it.
+**409,600 triangles** (`-sun 17 -roughness 0.15 -shadows -floor`) at 67 frames per second, 1200 × 600 on the same 4 cores: a knot of polished plastic in all colors, while the camera goes around it.
 
 <p align="center"><img src="docs/media/knot.webp" width="800" alt="A shiny knot in all colors stands on a plain under an evening sky and throws a long shadow, while the camera circles around it from the blue side of the sky to the sun and back"></p>
 
@@ -370,34 +370,37 @@ The GTK window requires a graphical session; images can be written without openi
 
 ### Performance
 
-Median time for a frame of 1280 × 720 on 4 cores of a cloud VM (Intel Xeon, 2.1 GHz), from clearing the buffers to the finished picture:
+Median time for a frame of 1280 × 720 on 4 cores of a cloud VM (Intel Xeon, 2.3 GHz), from clearing the buffers to the finished picture, while the camera goes once around the model:
 
 | | knot, 102k triangles | textured torus, 4k triangles | torus with a normal map, 9k triangles |
 | --- | ---: | ---: | ---: |
-| **smooth shading** | **3.4 ms** | **2.0 ms** | **3.3 ms** |
-| on one thread | 6.3 ms | 4.3 ms | 9.1 ms |
-| with 4× MSAA (`-msaa 4`) | 5.1 ms | 3.4 ms | 5.1 ms |
-| with three colored lights (`-lights studio`) | 4.1 ms | 2.3 ms | 3.8 ms |
-| with a floor and shadows (`-shadows -floor`) | 8.1 ms | 4.9 ms | 6.7 ms |
-| with anisotropic filtering (`-filter anisotropic`) | – | 2.9 ms | 5.9 ms |
-| **physically based** (`-shade pbr`) | **5.3 ms** | **3.7 ms** | **5.1 ms** |
-| on one thread | 13.4 ms | 10.8 ms | 15.4 ms |
-| with 4× MSAA | 8.4 ms | 5.4 ms | 7.1 ms |
-| **under the sky** (`-sun 20`) | **8.3 ms** | **6.7 ms** | **8.1 ms** |
-| with the ground and shadows | 12.6 ms | 8.9 ms | 11.5 ms |
-| with all of that and 4× MSAA | 17.1 ms | 11.7 ms | 13.7 ms |
+| **smooth shading** | **1.3 ms** | **0.8 ms** | **1.5 ms** |
+| on one thread | 4.1 ms | 2.7 ms | 5.5 ms |
+| with 4× MSAA (`-msaa 4`) | 2.6 ms | 1.3 ms | 2.2 ms |
+| with three colored lights (`-lights studio`) | 2.0 ms | 0.9 ms | 1.8 ms |
+| with a floor and shadows (`-shadows -floor`) | 4.4 ms | 2.5 ms | 3.3 ms |
+| with anisotropic filtering (`-filter anisotropic`) | – | 1.2 ms | 2.7 ms |
+| **physically based** (`-shade pbr`) | **2.3 ms** | **1.8 ms** | **2.6 ms** |
+| on one thread | 8.1 ms | 6.8 ms | 9.5 ms |
+| with 4× MSAA | 4.5 ms | 2.5 ms | 3.6 ms |
+| **under the sky** (`-sun 20`) | **4.3 ms** | **3.7 ms** | **4.5 ms** |
+| with the ground and shadows | 6.1 ms | 5.1 ms | 5.8 ms |
+| with all of that and 4× MSAA | 8.5 ms | 5.8 ms | 6.9 ms |
 
-Many small objects are cheap too: a cube takes about 5 µs, each in a `render_mesh()` call of its own, so 200 of them add 1 ms to a frame. With MSAA it's 12 µs.
+Shadows cost more in smooth shading, because its light follows the camera there and the shadow map has to be drawn again for every frame. The sun stays where it is, so its map stays too.
+
+Many small objects are cheap: a cube takes about 4 µs, each in a `render_mesh()` call of its own, so 200 of them add not even 1 ms to a frame. With MSAA it's 9 µs.
 
 Some things take their time once, or whenever the light changes:
 
 | | 4 cores | 1 core |
 | --- | ---: | ---: |
-| load an OBJ file of 15 MB with 410k triangles | 130 ms | 130 ms |
-| load Sponza from the [glTF sample models](https://github.com/KhronosGroup/glTF-Sample-Assets), 262k triangles and 69 images with 71 million pixels | 0.4 s | 1.1 s |
-| load an `.hdr` panorama of 2048 × 1024 pixels | 0.1 s | 0.25 s |
-| compute the sky | 40 ms | 110 ms |
-| soft shadows and bounced light, depending on the model | 0.1 to 0.3 s | 0.2 to 1.2 s |
+| load an OBJ file of 15 MB with 410k triangles | 100 ms | 100 ms |
+| load Sponza from the [glTF sample models](https://github.com/KhronosGroup/glTF-Sample-Assets), 262k triangles and 69 images with 71 million pixels | 0.3 s | 0.9 s |
+| load an `.hdr` panorama of 2048 × 1024 pixels | 70 ms | 180 ms |
+| compute the sky | 25 ms | 80 ms |
+| soft shadows and bounced light, depending on the model | 0.1 to 0.4 s | 0.2 to 1.6 s |
+| the coarser ones of a model that moves, for every frame | 2 to 15 ms | 6 to 48 ms |
 
 And smooth shading on a laptop with an AMD Ryzen AI 9 HX 370 (12 cores), measured with an earlier version. The runs on one thread are pinned to one of its fast cores (`taskset -c 2`):
 
@@ -418,20 +421,20 @@ And smooth shading on a laptop with an AMD Ryzen AI 9 HX 370 (12 cores), measure
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/media/benchmark-dark.svg">
-  <img src="docs/media/benchmark-light.svg" alt="Bar chart: how many times faster OpenRast renders than llvmpipe at 1920 × 1080. On a 4-core Xeon virtual machine 1.3× to 3.5× with one thread and 1.5× to 4.9× with all cores; on a 12-core Ryzen AI 9 HX 370 laptop 1.4× to 3.4× with one thread and 1.9× to 7.9× with all cores. The lead is largest on the 100k and 400k triangle knots.">
+  <img src="docs/media/benchmark-light.svg" alt="Bar chart: how many times faster OpenRast renders than llvmpipe at 1920 × 1080. On a 4-core Xeon virtual machine 1.6× to 3.3× with one thread and 2.4× to 5.0× with all cores; on a 12-core Ryzen AI 9 HX 370 laptop, with an earlier version, 1.4× to 3.4× with one thread and 1.9× to 7.9× with all cores. The lead is largest on the 100k and 400k triangle knots.">
 </picture>
 
-Median frame times on a 4-core virtual machine (Intel Xeon, 2.1 GHz), smooth shading, OpenRast / llvmpipe:
+Median frame times on a 4-core virtual machine (Intel Xeon, 2.3 GHz), smooth shading, OpenRast / llvmpipe:
 
 | Scene | Size | 1 thread | 4 threads |
 | --- | --- | --- | --- |
-| torus, 2.3k triangles | 1920 × 1080 | 4.2 / 6.8 ms (**1.6×**) | 2.1 / 3.5 ms (**1.7×**) |
-| textured torus, 4.1k triangles | 1920 × 1080 | 11.3 / 14.2 ms (**1.3×**) | 3.8 / 5.8 ms (**1.5×**) |
-| knot, 102k triangles | 1920 × 1080 | 13.7 / 41.1 ms (**3.0×**) | 5.4 / 26.4 ms (**4.9×**) |
-| knot, 410k triangles | 1920 × 1080 | 31.1 / 107.7 ms (**3.5×**) | 12.6 / 46.9 ms (**3.7×**) |
-| textured torus, close-up | 3840 × 2160 | 132.9 / 135.0 ms (**1.0×**) | 39.6 / 46.4 ms (**1.2×**) |
+| torus, 2.3k triangles | 1920 × 1080 | 3.1 / 5.2 ms (**1.6×**) | 0.8 / 2.2 ms (**2.7×**) |
+| textured torus, 4.1k triangles | 1920 × 1080 | 6.4 / 11.9 ms (**1.9×**) | 1.7 / 4.0 ms (**2.4×**) |
+| knot, 102k triangles | 1920 × 1080 | 10.1 / 32.6 ms (**3.2×**) | 3.2 / 16.3 ms (**5.0×**) |
+| knot, 410k triangles | 1920 × 1080 | 25.1 / 81.9 ms (**3.3×**) | 7.2 / 35.7 ms (**5.0×**) |
+| textured torus, close-up | 3840 × 2160 | 69.3 / 116.0 ms (**1.7×**) | 17.5 / 33.7 ms (**1.9×**) |
 
-OpenRast is faster in 33 of the 34 configurations: by 2.2× to 6.2× on the big meshes, where llvmpipe transforms the vertices on one thread, and by 1.2× to 1.7× where the time goes into the pixels. In the last one, a textured close-up in 4K on one thread, both are level within 2 %; textures are where the two are closest. Method, all results and caveats: [bench/RESULTS.md](bench/RESULTS.md).
+OpenRast is faster in all 34 configurations: by 2.1× to 8.8× on the big meshes, where llvmpipe transforms the vertices on one thread, and by 1.6× to 3.3× where the time goes into the pixels. Method, all results and caveats: [bench/RESULTS.md](bench/RESULTS.md).
 
 ## Documentation
 

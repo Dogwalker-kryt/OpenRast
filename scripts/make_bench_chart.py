@@ -12,10 +12,10 @@ import sys
 # (model, triangles, factor with 1 thread, factor with all cores)
 MACHINES = [
     ('Xeon virtual machine · 4 cores', [
-        ('torus', '2.3k', 1.6, 1.7),
-        ('textured torus', '4.1k', 1.3, 1.5),
-        ('knot 100k', '102k', 3.0, 4.9),
-        ('knot 400k', '410k', 3.5, 3.7),
+        ('torus', '2.3k', 1.6, 2.7),
+        ('textured torus', '4.1k', 1.9, 2.4),
+        ('knot 100k', '102k', 3.2, 5.0),
+        ('knot 400k', '410k', 3.3, 5.0),
     ]),
     ('Ryzen AI 9 HX 370 laptop · 12 cores', [
         ('torus', '2.3k', 2.0, 2.1),
@@ -118,7 +118,8 @@ def chart(theme):
             'text-anchor="middle">llvmpipe = 1×</text>')
 
     add(f'<text x="0" y="{height - 6}" font-size="11" fill="{t["ink2"]}">'
-        'Best median of 3 runs of 100 frames each. All numbers and how they were measured: bench/RESULTS.md</text>')
+        'Best median of 3 runs of 100 frames each, the laptop with an earlier version. All numbers and how they were measured: '
+        'bench/RESULTS.md</text>')
     add('</svg>')
     return '\n'.join(out) + '\n'
 
