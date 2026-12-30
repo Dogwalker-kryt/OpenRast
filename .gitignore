@@ -1,0 +1,13 @@
+build/
+images/
+build-*/
+cmake-build-*/
+.vscode/
+*.o
+*.obj
+models/
+.cache/
+!tests/data/**/*.obj
+!tests/data/images/
+__pycache__/
+dist/

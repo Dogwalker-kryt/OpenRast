@@ -1,0 +1,29 @@
+name: Release
+
+# pushing a tag like v0.2.0 builds the Linux zip and publishes it as a release, with the notes from that
+# version's section of CHANGELOG.md
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    name: Linux x86-64 zip
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build pkg-config libgtk-4-dev
+      - name: build, test and pack
+        run: scripts/package_release.sh "${GITHUB_REF_NAME#v}"
+      - name: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v v="$version" '/^## /{p = ($2 == v); next} p' CHANGELOG.md > notes.md
+          if [ ! -s notes.md ]; then echo "CHANGELOG.md has no section for $version"; exit 1; fi
+          gh release create "$GITHUB_REF_NAME" dist/*.zip --title "OpenRast $version" --notes-file notes.md --verify-tag

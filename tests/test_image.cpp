@@ -1,0 +1,511 @@
+/**
+ * Image decoder tests: the fixtures in tests/data/images come from scripts/gen_image_fixtures.py,
+ * which also wrote the pixels every one of them has to decode to.
+ */
+
+#include "test_common.hpp"
+#include "../src/image/deflate.hpp"
+#include "../src/image/image.hpp"
+#include "../src/image/inflate.hpp"
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iterator>
+#include <random>
+#include <string>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+
+static std::string fixture_dir() {
+    return std::string(OPENRAST_TEST_DATA_DIR) + "/images/";
+}
+
+static std::vector<uint8_t> read_file(const std::string &path) {
+    std::ifstream file(path, std::ios::binary);
+    return std::vector<uint8_t>(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+}
+
+static int channel_difference(const uint32_t a, const uint32_t b) {
+    int worst = 0;
+    for (int shift = 0; shift < 32; shift += 8) {
+        worst = std::max(worst, std::abs(static_cast<int>((a >> shift) & 0xFF) - static_cast<int>((b >> shift) & 0xFF)));
+    }
+    return worst;
+}
+
+/**
+ * @brief every fixture decodes to exactly the pixels the generator wrote next to it
+ */
+static void test_fixtures() {
+    std::ifstream manifest(fixture_dir() + "manifest.txt");
+    CHECK(manifest.good(), "images: no manifest.txt in %s, run scripts/gen_image_fixtures.py", fixture_dir().c_str());
+
+    std::string name;
+    uint32_t width, height;
+    int tolerance;
+    int files = 0;
+    while (manifest >> name >> width >> height >> tolerance) {
+        ++files;
+        const std::string path = fixture_dir() + name;
+
+        image_t image;
+        std::string error;
+        const bool decoded = image_load(path.c_str(), &image, &error);
+        CHECK(decoded, "%s: %s", name.c_str(), error.c_str());
+        if (!decoded) continue;
+
+        CHECK(image.width == width && image.height == height, "%s: decoded as %ux%u, expected %ux%u",
+              name.c_str(), image.width, image.height, width, height);
+        if (image.width != width || image.height != height) continue;
+
+        const std::vector<uint8_t> expected_bytes = read_file(path.substr(0, path.rfind('.')) + ".argb");
+        CHECK(expected_bytes.size() == image.pixels.size() * 4, "%s: .argb file has the wrong size", name.c_str());
+        if (expected_bytes.size() != image.pixels.size() * 4) continue;
+
+        int worst = 0;
+        size_t worst_at = 0;
+        for (size_t i = 0; i < image.pixels.size(); ++i) {
+            uint32_t expected;
+            std::memcpy(&expected, &expected_bytes[i * 4], 4);
+            const int d = channel_difference(expected, image.pixels[i]);
+            if (d > worst) {
+                worst = d;
+                worst_at = i;
+            }
+        }
+        CHECK(worst <= tolerance, "%s: pixel (%zu, %zu) is off by %d", name.c_str(), worst_at % width, worst_at / width, worst);
+    }
+    CHECK(files >= 90, "images: only %d fixtures in the manifest", files);
+}
+
+/**
+ * @brief cut off and corrupted files: decoding has to fail cleanly or give a consistent image, never crash
+ *        or read out of bounds (the asan build checks that part)
+ */
+static void test_corrupt_files() {
+    const char *names[] = {"rgb8_dynamic_n.png", "rgb8_fixed_i.png", "palette4_i.png", "rgba16_i.png", "big_rgb.png",
+                           "rgb24_rle_bottom.tga", "rgba32_rle.tga", "mapped8.tga", "color_ascii.ppm", "color16.ppm",
+                           "jpeg_sub420.jpg", "jpeg_restart1.jpg", "jpeg_progressive.jpg", "jpeg_progressive_refine.jpg",
+                           "jpeg_ycck.jpg", "jpeg_submixed.jpg"};
+    std::mt19937 rng(12345);
+    int decoded = 0;
+    int failed = 0;
+    int inconsistent = 0;
+
+    const auto try_decode = [&](const std::vector<uint8_t> &bytes, const char *name) {
+        image_t image;
+        std::string error;
+        if (image_decode(bytes.data(), bytes.size(), name, &image, &error)) {
+            ++decoded;
+            const bool sane = image.width > 0 && image.height > 0 && image.width <= IMAGE_MAX_SIDE && image.height <= IMAGE_MAX_SIDE &&
+                              image.pixels.size() == static_cast<size_t>(image.width) * image.height;
+            inconsistent += !sane;
+        } else {
+            ++failed;
+            inconsistent += error.empty(); // a failure always says why
+        }
+    };
+
+    for (const char *name : names) {
+        const std::vector<uint8_t> data = read_file(fixture_dir() + name);
+        CHECK(!data.empty(), "corrupt: could not read %s", name);
+        if (data.empty()) continue;
+
+        const size_t step = std::max<size_t>(1, data.size() / 61);
+        for (size_t length = 0; length < data.size(); length += step) {
+            try_decode(std::vector<uint8_t>(data.begin(), data.begin() + static_cast<long>(length)), name);
+        }
+
+        std::uniform_int_distribution<size_t> position(0, data.size() - 1);
+        std::uniform_int_distribution<int> bits(1, 255);
+        for (int i = 0; i < 150; ++i) {
+            std::vector<uint8_t> broken = data;
+            for (int k = 0; k < 1 + i % 3; ++k) broken[position(rng)] ^= static_cast<uint8_t>(bits(rng));
+            try_decode(broken, name);
+        }
+    }
+
+    CHECK(inconsistent == 0, "corrupt: %d decodes gave an inconsistent image or failed without a reason", inconsistent);
+    CHECK(failed > 500, "corrupt: only %d of %d broken files were rejected, the checks are too loose", failed, failed + decoded);
+}
+
+/**
+ * @brief offset of the body of the first segment with this marker before the scan data, 0 if there is none
+ */
+static size_t jpeg_segment(const std::vector<uint8_t> &data, const uint8_t marker) {
+    size_t at = 2;
+    while (at + 4 <= data.size() && data[at] == 0xFF) {
+        if (data[at + 1] == marker) return at + 4;
+        if (data[at + 1] == 0xDA) break;
+        at += 2 + (static_cast<size_t>(data[at + 2]) << 8 | data[at + 3]);
+    }
+    return 0;
+}
+
+/**
+ * @brief well formed jpegs with one thing changed the decoder does not support or that is invalid: each has
+ *        to fail, with the right reason
+ */
+static void test_jpeg_rejects() {
+    const std::vector<uint8_t> baseline = read_file(fixture_dir() + "jpeg_sub420.jpg");
+    const std::vector<uint8_t> full = read_file(fixture_dir() + "jpeg_sub444.jpg");
+    const size_t frame = jpeg_segment(baseline, 0xC0);
+    const size_t full_frame = jpeg_segment(full, 0xC0);
+    const size_t huffman = jpeg_segment(baseline, 0xC4);
+    CHECK(frame && full_frame && huffman, "jpeg rejects: the fixtures have no baseline frame or huffman table");
+    if (!frame || !full_frame || !huffman) return;
+
+    image_t image;
+    std::string error;
+    CHECK(image_decode(baseline.data(), baseline.size(), "unpatched.jpg", &image, &error), "jpeg rejects: unpatched: %s", error.c_str());
+
+    const auto rejects = [&](const char *what, const std::vector<uint8_t> &bytes, const char *reason) {
+        error.clear();
+        const bool decoded = image_decode(bytes.data(), bytes.size(), what, &image, &error);
+        CHECK(!decoded, "jpeg rejects: %s decoded", what);
+        CHECK(error.find(reason) != std::string::npos, "jpeg rejects: %s failed with \"%s\", expected \"%s\"", what, error.c_str(), reason);
+    };
+
+    std::vector<uint8_t> b = baseline;
+    b[frame - 3] = 0xC9;
+    rejects("SOF9", b, "arithmetic coded jpeg is not supported");
+
+    b = baseline;
+    b[frame - 3] = 0xC3;
+    rejects("SOF3", b, "lossless jpeg is not supported");
+
+    b = baseline;
+    b[frame - 3] = 0xC5;
+    rejects("SOF5", b, "hierarchical jpeg is not supported");
+
+    b = baseline;
+    b[frame] = 12;
+    rejects("12 bit precision", b, "only 8 bit jpeg is supported");
+
+    b = baseline;
+    b[frame + 5] = 2;
+    rejects("2 components", b, "jpeg needs 1, 3 or 4 color components");
+
+    b = baseline;
+    b[frame + 1] = b[frame + 2] = 0;
+    rejects("height 0", b, "height in a DNL marker");
+
+    b = baseline;
+    b[frame + 3] = b[frame + 4] = 0;
+    rejects("width 0", b, "jpeg image has no pixels");
+
+    b = baseline; // y 2x2, cb 3x1: 2 is not a multiple of 3
+    b[frame + 6 + 3 + 1] = 0x31;
+    rejects("fractional subsampling", b, "fractional chroma subsampling");
+
+    b = baseline;
+    b[frame + 6 + 1] = 0x55;
+    rejects("sampling factor 5", b, "bad jpeg frame header");
+
+    b = full; // y 4x3 and two 1x1 chroma components make 14 blocks per mcu, at most 10 are allowed
+    b[full_frame + 6 + 1] = 0x43;
+    rejects("14 blocks per mcu", b, "bad jpeg scan header");
+
+    b = baseline; // the first table gets 3 codes of length 1, the counts still add up to the same total
+    uint8_t *counts = &b[huffman + 1];
+    for (int moved = 0, length = 15; moved < 3 - counts[0] && length > 0; --length) {
+        const int take = std::min<int>(counts[length], 3 - counts[0] - moved);
+        counts[length] = static_cast<uint8_t>(counts[length] - take);
+        moved += take;
+        if (moved == 3 - counts[0]) {
+            counts[0] = 3;
+            break;
+        }
+    }
+    CHECK(counts[0] == 3, "jpeg rejects: could not build an over-subscribed huffman table");
+    rejects("over-subscribed huffman table", b, "bad jpeg huffman table");
+
+    b = baseline;
+    b[huffman] = 0x24;
+    rejects("huffman table class 2", b, "bad jpeg huffman table");
+
+    b = baseline;
+    b.erase(b.begin(), b.begin() + 2);
+    rejects("no SOI", b, "unknown image format");
+
+    b = std::vector<uint8_t>(baseline.begin(), baseline.begin() + static_cast<long>(huffman));
+    rejects("cut off before the scan", b, "jpeg");
+}
+
+/**
+ * @brief zlib wrapper details that well formed fixtures never hit
+ */
+static void test_zlib_edge_cases() {
+    const uint8_t wikipedia[] = {'W', 'i', 'k', 'i', 'p', 'e', 'd', 'i', 'a'};
+    CHECK(adler32(wikipedia, sizeof(wikipedia)) == 0x11E60398u, "zlib: adler32 of \"Wikipedia\" is %08x", adler32(wikipedia, sizeof(wikipedia)));
+
+    // a zlib stream with one stored block, built by hand
+    const uint8_t payload[] = {1, 2, 3, 250, 251, 0, 7};
+    std::vector<uint8_t> stream = {0x78, 0x01, 0x01, sizeof(payload), 0x00, static_cast<uint8_t>(~sizeof(payload)), 0xFF};
+    stream.insert(stream.end(), payload, payload + sizeof(payload));
+    const uint32_t sum = adler32(payload, sizeof(payload));
+    for (int shift = 24; shift >= 0; shift -= 8) stream.push_back(static_cast<uint8_t>(sum >> shift));
+
+    uint8_t out[16];
+    size_t written = 0;
+    std::string error;
+    CHECK(zlib_decompress(stream.data(), stream.size(), out, sizeof(out), &written, &error) && written == sizeof(payload) &&
+          std::memcmp(out, payload, sizeof(payload)) == 0, "zlib: stored block: %s", error.c_str());
+
+    CHECK(!zlib_decompress(stream.data(), stream.size(), out, sizeof(payload) - 1, &written, &error),
+          "zlib: output bigger than the buffer has to fail");
+
+    std::vector<uint8_t> wrong_sum = stream;
+    wrong_sum.back() ^= 1;
+    CHECK(!zlib_decompress(wrong_sum.data(), wrong_sum.size(), out, sizeof(out), &written, &error), "zlib: a wrong adler32 has to fail");
+
+    std::vector<uint8_t> no_sum(stream.begin(), stream.end() - 4);
+    CHECK(zlib_decompress(no_sum.data(), no_sum.size(), out, sizeof(out), &written, &error) && written == sizeof(payload),
+          "zlib: a missing adler32 is accepted: %s", error.c_str());
+
+    std::vector<uint8_t> bad_nlen = stream;
+    bad_nlen[5] ^= 0x10;
+    CHECK(!zlib_decompress(bad_nlen.data(), bad_nlen.size(), out, sizeof(out), &written, &error), "zlib: LEN and NLEN have to match");
+
+    // a fixed huffman block whose first code is a back reference, nothing to copy from yet
+    // bits: final 1, type 01, then length code 257 (0000001) and distance code 0 (00000)
+    const uint8_t far_back[] = {0x78, 0x01, 0x03, 0x02, 0x00, 0x00};
+    CHECK(!zlib_decompress(far_back, sizeof(far_back), out, sizeof(out), &written, &error), "zlib: a distance before the start has to fail");
+}
+
+
+/**
+ * @brief zlib_compress output comes back exactly through zlib_decompress, for data that takes every path of the
+ *        compressor: nothing to match, long runs, matches at the far end of the window, stored block limits, blocks
+ *        of different kinds after each other
+ */
+static void test_deflate() {
+    const uint8_t check[] = {'1', '2', '3', '4', '5', '6', '7', '8', '9'};
+    CHECK(crc32(check, sizeof(check)) == 0xCBF43926u, "crc32 of \"123456789\" is %08x", crc32(check, sizeof(check)));
+    CHECK(crc32(check + 4, 5, crc32(check, 4)) == 0xCBF43926u, "crc32 doesn't go on from an earlier crc");
+    CHECK(crc32(nullptr, 0) == 0, "crc32 of nothing is %08x", crc32(nullptr, 0));
+
+    // the same bytes zlib itself makes of nothing: a fixed code block with only its end in it
+    const std::vector<uint8_t> nothing = zlib_compress(nullptr, 0);
+    CHECK(nothing == std::vector<uint8_t>({0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01}), "deflate: nothing compresses to %zu bytes",
+          nothing.size());
+
+    std::mt19937 rng(1234);
+    const auto random_bytes = [&rng](const size_t n) {
+        std::vector<uint8_t> v(n);
+        for (uint8_t &b : v) b = static_cast<uint8_t>(rng());
+        return v;
+    };
+    struct input_t {
+        std::string name;
+        std::vector<uint8_t> data;
+        size_t at_most; // compressed bytes
+    };
+    std::vector<input_t> inputs;
+    inputs.push_back({"one byte", {42}, 9});
+    inputs.push_back({"zeros", std::vector<uint8_t>(200000, 0), 300});
+    // next to nothing to find: stored blocks, which hold up to 65535 bytes and cost 5 bytes more; a few short matches
+    // that random data has make it two now and then
+    for (const size_t n : {65535, 65536, 65537, 150000}) {
+        inputs.push_back({"random " + std::to_string(n), random_bytes(n), n + 10 * (n / 65535 + 1) + 6});
+    }
+    // repeats, up to the farthest distance there is (32768) and past it, where nothing matches any more
+    for (const size_t period : {1, 2, 3, 258, 259, 32767, 32768, 32769, 40000}) {
+        const std::vector<uint8_t> pattern = random_bytes(period);
+        std::vector<uint8_t> v(100000);
+        for (size_t i = 0; i < v.size(); ++i) v[i] = pattern[i % period];
+        const size_t at_most = period <= 32768 ? period + period / 50 + 1500 : v.size() + 50;
+        inputs.push_back({"period " + std::to_string(period), v, at_most});
+    }
+    // a fibonacci word: long matches everywhere and hash chains full of near misses
+    std::string a = "a";
+    std::string b = "ab";
+    while (b.size() < 200000) {
+        std::string c = b + a;
+        a = std::move(b);
+        b = std::move(c);
+    }
+    inputs.push_back({"fibonacci", std::vector<uint8_t>(b.begin(), b.end()), b.size() / 2});
+    // random parts, runs and copies in turn: blocks of every kind after each other
+    std::vector<uint8_t> mixed;
+    for (int part = 0; part < 12; ++part) {
+        const std::vector<uint8_t> chunk = random_bytes(5000 + rng() % 20000);
+        mixed.insert(mixed.end(), chunk.begin(), chunk.end());
+        if (part % 3 == 0) mixed.insert(mixed.end(), 30000, static_cast<uint8_t>(part));
+        if (part % 3 == 1) mixed.insert(mixed.end(), chunk.begin(), chunk.end());
+    }
+    inputs.push_back({"mixed", mixed, mixed.size()});
+    // words from a small vocabulary, like text
+    const char *words[] = {"the ", "rasterizer ", "draws ", "triangles ", "into ", "tiles ", "and ", "a ", "frame ", "buffer\n"};
+    std::string text;
+    while (text.size() < 100000) text += words[rng() % 10];
+    inputs.push_back({"text", std::vector<uint8_t>(text.begin(), text.end()), text.size() / 3});
+
+    for (const input_t &input : inputs) {
+        const std::vector<uint8_t> z = zlib_compress(input.data.data(), input.data.size());
+        std::vector<uint8_t> back(input.data.size() + 1);
+        size_t written = 0;
+        std::string error;
+        const bool header = z.size() >= 6 && z[0] == 0x78 && (z[0] * 256 + z[1]) % 31 == 0;
+        const bool decompressed = header && zlib_decompress(z.data(), z.size(), back.data(), back.size(), &written, &error);
+        CHECK(decompressed && written == input.data.size() && std::equal(input.data.begin(), input.data.end(), back.begin()),
+              "deflate: %s doesn't come back: %s", input.name.c_str(), error.c_str());
+        CHECK(z.size() <= input.at_most, "deflate: %s compresses to %zu bytes, expected at most %zu", input.name.c_str(), z.size(),
+              input.at_most);
+    }
+}
+
+/**
+ * @brief the filter types of an encoded 8 bit RGB png, after checking that its chunks are well formed
+ * @return false if they aren't, the reason is in why
+ */
+static bool png_filters(const std::vector<uint8_t> &png, const uint32_t width, const uint32_t height, std::vector<uint8_t> *filters,
+                        std::string *why) {
+    const auto u32 = [&png](const size_t at) {
+        return static_cast<uint32_t>(png[at]) << 24 | static_cast<uint32_t>(png[at + 1]) << 16 | static_cast<uint32_t>(png[at + 2]) << 8 | png[at + 3];
+    };
+    const uint8_t signature[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
+    if (png.size() < 8 || std::memcmp(png.data(), signature, 8) != 0) return *why = "no png signature", false;
+    std::vector<uint8_t> idat;
+    std::vector<std::string> types;
+    size_t at = 8;
+    while (at + 12 <= png.size()) {
+        const uint32_t length = u32(at);
+        if (length > png.size() - at - 12) return *why = "a chunk runs past the end", false;
+        types.emplace_back(reinterpret_cast<const char *>(png.data() + at + 4), 4);
+        if (crc32(png.data() + at + 4, length + 4) != u32(at + 8 + length)) return *why = types.back() + " has a wrong crc", false;
+        if (types.back() == "IHDR") {
+            const uint8_t expected[5] = {8, 2, 0, 0, 0}; // 8 bits, RGB, deflate, the five filters, not interlaced
+            if (length != 13 || u32(at + 8) != width || u32(at + 12) != height || std::memcmp(png.data() + at + 16, expected, 5) != 0) {
+                return *why = "unexpected IHDR", false;
+            }
+        }
+        if (types.back() == "IDAT") idat.insert(idat.end(), png.begin() + static_cast<long>(at + 8), png.begin() + static_cast<long>(at + 8 + length));
+        at += 12 + length;
+    }
+    if (at != png.size()) return *why = "bytes after the last chunk", false;
+    if (types.size() < 3 || types.front() != "IHDR" || types.back() != "IEND") return *why = "not IHDR first and IEND last", false;
+    const size_t row = 1 + size_t{3} * width;
+    std::vector<uint8_t> rows(row * height);
+    size_t written = 0;
+    if (!zlib_decompress(idat.data(), idat.size(), rows.data(), rows.size(), &written, why) || written != rows.size()) {
+        return *why = "IDAT doesn't decompress to the rows: " + *why, false;
+    }
+    for (uint32_t y = 0; y < height; ++y) filters->push_back(rows[y * row]);
+    return true;
+}
+
+/**
+ * @brief png_encode output decodes to the same pixels with the alpha made opaque, has well formed chunks, and
+ *        between the images each of the five filters gets picked
+ */
+static void test_png_encode() {
+    std::mt19937 rng(99);
+    struct sample_t {
+        std::string name;
+        uint32_t width;
+        uint32_t height;
+        std::vector<uint32_t> pixels;
+    };
+    std::vector<sample_t> samples;
+    // the same function of x and y for red, green and blue, each with its own offset
+    const auto add = [&samples](const std::string &name, const uint32_t w, const uint32_t h, const auto &value) {
+        sample_t s{name, w, h, std::vector<uint32_t>(size_t{w} * h)};
+        for (uint32_t y = 0; y < h; ++y) {
+            for (uint32_t x = 0; x < w; ++x) {
+                uint32_t pixel = 0;
+                for (uint32_t channel = 0; channel < 3; ++channel) pixel = pixel << 8 | (value(x, y, channel) & 0xFF);
+                s.pixels[size_t{y} * w + x] = pixel | static_cast<uint32_t>(x * 37 + y) << 24; // alpha that has to go
+            }
+        }
+        samples.push_back(std::move(s));
+    };
+    add("black", 40, 20, [](uint32_t, uint32_t, uint32_t) { return 0u; });                       // none
+    add("ramps", 64, 32, [](uint32_t x, uint32_t y, uint32_t c) { return y * 101 + c * 50 + x * 7; }); // sub
+    std::vector<uint32_t> column(64);
+    for (uint32_t &v : column) v = rng();
+    add("columns", 64, 32, [&column](uint32_t x, uint32_t, uint32_t c) { return column[x] >> (8 * c); }); // up
+    // every value the average of its left and upper neighbour, random along the top and left edge
+    std::vector<uint32_t> averaged(48 * 48 * 3);
+    for (uint32_t y = 0; y < 48; ++y) {
+        for (uint32_t x = 0; x < 48; ++x) {
+            for (uint32_t c = 0; c < 3; ++c) {
+                uint32_t &v = averaged[(y * 48 + x) * 3 + c];
+                v = x == 0 || y == 0 ? rng() & 0xFF : (averaged[(y * 48 + x - 1) * 3 + c] + averaged[((y - 1) * 48 + x) * 3 + c]) >> 1;
+            }
+        }
+    }
+    add("averages", 48, 48, [&averaged](uint32_t x, uint32_t y, uint32_t c) { return averaged[(y * 48 + x) * 3 + c]; }); // average
+    std::vector<uint32_t> row_offset(40);
+    std::vector<uint32_t> column_offset(40);
+    for (uint32_t &v : row_offset) v = rng() & 0x7F7F7F;
+    for (uint32_t &v : column_offset) v = rng() & 0x7F7F7F;
+    add("planes", 40, 40, [&](uint32_t x, uint32_t y, uint32_t c) { return (row_offset[y] >> (8 * c)) + (column_offset[x] >> (8 * c)); }); // paeth
+    add("noise", 33, 17, [&rng](uint32_t, uint32_t, uint32_t) { return static_cast<uint32_t>(rng()); });
+    add("one pixel", 1, 1, [](uint32_t, uint32_t, uint32_t c) { return 60 * c + 1; });
+    add("one column", 1, 300, [](uint32_t, uint32_t y, uint32_t c) { return y * (c + 1); });
+    add("one row", 500, 1, [](uint32_t x, uint32_t, uint32_t c) { return x ^ (c << 6); });
+    add("big gradient", 700, 300, [](uint32_t x, uint32_t y, uint32_t c) { return c == 0 ? x * 255 / 699 : (c == 1 ? y * 255 / 299 : (x + y) / 4); });
+
+    bool used[5] = {};
+    for (const sample_t &s : samples) {
+        std::vector<uint8_t> png;
+        std::string error;
+        const bool encoded = png_encode(s.pixels.data(), s.width, s.height, &png, &error);
+        CHECK(encoded, "png encode: %s: %s", s.name.c_str(), error.c_str());
+        if (!encoded) continue;
+
+        std::vector<uint8_t> filters;
+        CHECK(png_filters(png, s.width, s.height, &filters, &error), "png encode: %s: %s", s.name.c_str(), error.c_str());
+        for (const uint8_t f : filters) {
+            CHECK(f < 5, "png encode: %s: filter type %d", s.name.c_str(), f);
+            if (f < 5) used[f] = true;
+        }
+
+        image_t image;
+        const bool decoded = png_decode(png.data(), png.size(), &image, &error);
+        CHECK(decoded && image.width == s.width && image.height == s.height, "png encode: %s doesn't decode: %s", s.name.c_str(),
+              error.c_str());
+        if (!decoded) continue;
+        size_t wrong = 0;
+        for (size_t i = 0; i < s.pixels.size(); ++i) wrong += image.pixels[i] != (s.pixels[i] | 0xFF000000u);
+        CHECK(wrong == 0, "png encode: %s: %zu pixels came back different", s.name.c_str(), wrong);
+    }
+    CHECK(used[0] && used[1] && used[2] && used[3] && used[4], "png encode: filters used: none %d sub %d up %d average %d paeth %d", used[0],
+          used[1], used[2], used[3], used[4]);
+
+    std::vector<uint8_t> png;
+    std::string error;
+    const uint32_t pixel = 0;
+    CHECK(!png_encode(nullptr, 4, 4, &png, &error) && !error.empty(), "png encode: no pixels has to fail");
+    CHECK(!png_encode(&pixel, 0, 1, &png, &error) && !png_encode(&pixel, 1, 0, &png, &error), "png encode: an empty image has to fail");
+    CHECK(!png_encode(&pixel, 1, IMAGE_MAX_SIDE + 1, &png, &error), "png encode: a side over %u has to fail", IMAGE_MAX_SIDE);
+
+    // through a file and image_load
+    char directory[] = "/tmp/openrast_png_XXXXXX";
+    CHECK(mkdtemp(directory) != nullptr, "png write: no temporary directory");
+    const std::string path = std::string(directory) + "/frame.png";
+    const sample_t &planes = samples[4];
+    CHECK(png_write(path.c_str(), planes.pixels.data(), planes.width, planes.height, &error), "png write: %s", error.c_str());
+    image_t loaded;
+    CHECK(image_load(path.c_str(), &loaded, &error) && loaded.width == planes.width && loaded.pixels.size() == planes.pixels.size() &&
+              loaded.pixels[77] == (planes.pixels[77] | 0xFF000000u),
+          "png write: the file doesn't load back: %s", error.c_str());
+    unlink(path.c_str());
+    rmdir(directory);
+    error.clear();
+    CHECK(!png_write((std::string(directory) + "/gone/frame.png").c_str(), planes.pixels.data(), planes.width, planes.height, &error) &&
+              error.find("could not create") != std::string::npos,
+          "png write: a missing directory has to fail with a reason, got \"%s\"", error.c_str());
+}
+
+void run_image_tests() {
+    test_fixtures();
+    test_corrupt_files();
+    test_jpeg_rejects();
+    test_zlib_edge_cases();
+    test_deflate();
+    test_png_encode();
+}

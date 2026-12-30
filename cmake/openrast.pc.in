@@ -1,0 +1,10 @@
+prefix=@OPENRAST_PC_PREFIX@
+libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
+includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+
+Name: OpenRast
+Description: CPU software rasterizer for Wavefront OBJ models, AVX2 and FMA
+Version: @PROJECT_VERSION@
+URL: https://github.com/Dogwalker-kryt/OpenRast
+Cflags: -I${includedir}/openrast -mavx2 -mfma
+Libs: -L${libdir} -lopenrast -pthread

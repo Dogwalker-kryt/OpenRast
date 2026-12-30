@@ -1,0 +1,179 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+# a newer push to the same branch makes the older run pointless
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: build and test (${{ matrix.compiler }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - compiler: gcc
+            cc: gcc
+            cxx: g++
+          - compiler: clang
+            cc: clang
+            cxx: clang++
+    steps:
+      - uses: actions/checkout@v4
+      # a locale with a decimal comma, for the test that numbers in obj and mtl files read the same with it
+      - name: dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y cmake ninja-build pkg-config libgtk-4-dev locales
+          sudo locale-gen de_DE.UTF-8
+      - name: build
+        env:
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
+        run: |
+          cmake -S . -B build -G Ninja
+          cmake --build build
+      - name: test
+        run: ./build/openrast_tests
+      - name: render a model to ppm
+        run: |
+          python3 scripts/gen_test_models.py models/textured_torus.obj
+          ./build/openrast -model models/textured_torus.obj -z -ppm torus.ppm
+
+  library:
+    name: install and use as a library
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build pkg-config
+      # only the library, the way another project would build it
+      - name: build and install
+        run: |
+          cmake -S . -B build -G Ninja -DOPENRAST_BUILD_APP=OFF -DOPENRAST_BUILD_TESTS=OFF -DOPENRAST_BUILD_EXAMPLES=OFF
+          cmake --build build
+          cmake --install build --prefix "$PWD/prefix"
+      - name: model
+        run: python3 scripts/gen_test_models.py models/textured_torus.obj
+      - name: find_package
+        run: |
+          cmake -S examples/consumer -B build-consumer -G Ninja -DCMAKE_PREFIX_PATH="$PWD/prefix"
+          cmake --build build-consumer
+          ./build-consumer/render_obj models/textured_torus.obj torus.ppm 320 240
+      - name: pkg-config
+        env:
+          PKG_CONFIG_PATH: ${{ github.workspace }}/prefix/lib/pkgconfig
+        run: |
+          g++ -std=c++17 -O2 examples/render_obj.cpp $(pkg-config --cflags --libs openrast) -o render_obj_pc
+          ./render_obj_pc models/textured_torus.obj torus_pc.ppm 320 240
+          cmp torus.ppm torus_pc.ppm
+
+  release:
+    name: release zip
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build pkg-config libgtk-4-dev
+      # what pushing a v* tag publishes (release.yml), so a broken package script shows up before a release
+      - name: build, test and pack
+        run: make release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openrast-linux-x86_64
+          path: dist/*.zip
+          retention-days: 14
+
+  sanitizers:
+    name: address and undefined behavior sanitizers
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      # no gtk on purpose: this also checks that everything but the window builds without it
+      - name: dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y cmake ninja-build locales
+          sudo locale-gen de_DE.UTF-8
+      - name: build
+        run: make asan
+      - name: test
+        env:
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: ./build-asan/openrast_tests
+
+  llvmpipe:
+    name: same images as Mesa llvmpipe
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build libegl-dev libgl-dev libopengl-dev libegl-mesa0 libgl1-mesa-dri
+      - name: build
+        run: |
+          cmake -S . -B build-compare -G Ninja -DOPENRAST_COMPARE=ON -DOPENRAST_GTK=OFF
+          cmake --build build-compare --target compare_llvmpipe
+      # one frame of each test model drawn by both, fails when they differ by more than rounding and edge pixels
+      - name: compare images
+        run: CHECK_ONLY=1 bench/run_compare.sh
+
+  # how much faster or slower a push or a pull request makes it, and which pictures it changes, as a table in the summary of
+  # the run. slower is no error: the machines this runs on are too different and too busy to draw a line
+  speed:
+    name: speed and pictures compared with the version before
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build
+      # a pull request is checked out merged, so the commit before is what it gets merged into
+      - name: build both and take turns
+        env:
+          BEFORE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
+        run: SUMMARY="$GITHUB_STEP_SUMMARY" make speed BASE="$BEFORE"
+
+  docs:
+    name: API reference
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: dependencies
+        run: sudo apt-get update && sudo apt-get install -y doxygen graphviz
+      # fails when a comment contradicts the code, e.g. a @param that names no parameter
+      - name: build
+        run: make docs
+      - name: keep the html
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-reference
+          path: build-docs/html
+
+  fuzz:
+    name: fuzz for a minute each
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build clang libclang-rt-18-dev
+      - name: image decoders
+        run: make fuzz FUZZER=image FUZZ_TIME=60
+      - name: model parsing and rendering
+        run: make fuzz FUZZER=model FUZZ_TIME=60 ARGS="-close_fd_mask=1"
+      - name: glTF parsing and rendering
+        run: make fuzz FUZZER=gltf FUZZ_TIME=60
+      - name: keep the inputs that crashed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashes
+          path: |
+            build-fuzz/crash-*
+            build-fuzz/leak-*
+            build-fuzz/timeout-*
+            build-fuzz/oom-*
+          if-no-files-found: ignore

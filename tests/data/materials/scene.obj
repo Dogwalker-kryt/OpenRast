@@ -1,0 +1,19 @@
+mtllib Scene.MTL missing.mtl
+v 0 0 0
+v 1 0 0
+v 0 1 0
+vt 0 0
+vt 1 0
+vt 0 1
+usemtl wood
+f 1/1 2/2 3/3
+usemtl shared
+f 1/1 2/2 3/3
+usemtl no texture file
+f 1/1 2/2 3/3
+usemtl not defined
+f 1/1 2/2 3/3
+usemtl plain
+f 1/1 2/2 3/3
+usemtl broken
+f 1/1 2/2 3/3

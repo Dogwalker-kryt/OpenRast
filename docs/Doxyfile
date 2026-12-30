@@ -1,0 +1,51 @@
+# API reference of OpenRast: make docs (or doxygen docs/Doxyfile from the repository root) writes it to
+# build-docs/html/index.html. Only settings that differ from doxygen's defaults are listed.
+
+PROJECT_NAME           = OpenRast
+PROJECT_BRIEF          = "A small CPU software rasterizer built from scratch in C++17"
+OUTPUT_DIRECTORY       = build-docs
+
+INPUT                  = src docs/api.md
+FILE_PATTERNS          = *.h *.hpp *.c *.cpp
+# the inside of renderer_t, not part of the library's interface
+EXCLUDE_SYMBOLS        = openrast::render_detail
+RECURSIVE              = YES
+USE_MDFILE_AS_MAINPAGE = docs/api.md
+STRIP_FROM_PATH        = src
+FULL_PATH_NAMES        = YES
+
+# everything is listed, also what has no comment yet; the internals in anonymous namespaces stay out
+EXTRACT_ALL            = YES
+EXTRACT_STATIC         = YES
+EXTRACT_PRIVATE        = NO
+EXTRACT_ANON_NSPACES   = NO
+SOURCE_BROWSER         = YES
+STRIP_CODE_COMMENTS    = NO
+SORT_MEMBER_DOCS       = NO
+
+# the compiler attributes would confuse the parser, the window code should be documented too
+ENABLE_PREPROCESSING   = YES
+MACRO_EXPANSION        = YES
+EXPAND_ONLY_PREDEF     = YES
+PREDEFINED             = __cplusplus=201703L \
+                         __always_inline=inline \
+                         "__attribute__(x)=" \
+                         OPENRAST_HAVE_GTK=1
+
+# warnings are for comments that contradict the code, not for missing ones: the comments describe the
+# parameters that need it, not every one
+QUIET                  = YES
+WARN_IF_UNDOCUMENTED   = NO
+WARN_NO_PARAMDOC       = NO
+WARN_IF_INCOMPLETE_DOC = NO
+WARN_IF_DOC_ERROR      = YES
+WARN_LOGFILE           = build-docs/warnings.txt
+
+GENERATE_LATEX         = NO
+GENERATE_TREEVIEW      = YES
+HTML_COLORSTYLE        = TOGGLE
+HAVE_DOT               = YES
+DOT_IMAGE_FORMAT       = svg
+INTERACTIVE_SVG        = YES
+CALL_GRAPH             = NO
+CALLER_GRAPH           = NO

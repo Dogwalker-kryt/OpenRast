@@ -1,0 +1,18 @@
+# materials for test_texture.cpp: the obj asks for Scene.MTL, the file is scene.mtl
+
+newmtl wood
+Kd 1 0.5 0.25
+# windows path in the wrong case, the file is textures/wood.png
+map_Kd -s 2 2 1 -clamp on Textures\WOOD.PNG
+
+newmtl shared
+map_Kd textures/wood.png
+
+newmtl no texture file
+map_Kd nothere.png
+
+newmtl plain
+Kd 0.2 0.4 0.6
+
+newmtl broken
+map_Kd textures/broken.png

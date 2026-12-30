@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="410" viewBox="0 0 880 410" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-labelledby="title desc">
+<title id="title">How many times faster OpenRast renders than Mesa llvmpipe</title>
+<desc id="desc">1920 × 1080, smooth shading. Xeon virtual machine · 4 cores: torus 1.6× with 1 thread, 1.7× with all cores, textured torus 1.3× with 1 thread, 1.5× with all cores, knot 100k 3.0× with 1 thread, 4.9× with all cores, knot 400k 3.5× with 1 thread, 3.7× with all cores; Ryzen AI 9 HX 370 laptop · 12 cores: torus 2.0× with 1 thread, 2.1× with all cores, textured torus 1.4× with 1 thread, 1.9× with all cores, knot 100k 3.3× with 1 thread, 7.9× with all cores, knot 400k 3.4× with 1 thread, 7.7× with all cores.</desc>
+<text x="0" y="24" font-size="17" font-weight="600" fill="#191919">How many times faster OpenRast renders than Mesa llvmpipe</text>
+<text x="0" y="46" font-size="13" fill="#666666">1920 × 1080, smooth shading, the whole model in view · llvmpipe frame time ÷ OpenRast frame time</text>
+<rect x="0" y="64" width="12" height="12" rx="3" fill="#257de0"/>
+<text x="18" y="74.5" font-size="13" fill="#191919">1 thread</text>
+<rect x="106" y="64" width="12" height="12" rx="3" fill="#f47230"/>
+<text x="124" y="74.5" font-size="13" fill="#191919">all cores</text>
+<text x="160" y="116" font-size="13" font-weight="600" fill="#191919">Xeon virtual machine · 4 cores</text>
+<text x="160.0" y="352" font-size="11" fill="#666666" text-anchor="middle" font-variant-numeric="tabular-nums">0×</text>
+<line x1="232.5" y1="126" x2="232.5" y2="334" stroke="#e7e7e7" stroke-width="1"/>
+<text x="232.5" y="352" font-size="11" fill="#666666" text-anchor="middle" font-variant-numeric="tabular-nums">2×</text>
+<line x1="305.0" y1="126" x2="305.0" y2="334" stroke="#e7e7e7" stroke-width="1"/>
+<text x="305.0" y="352" font-size="11" fill="#666666" text-anchor="middle" font-variant-numeric="tabular-nums">4×</text>
+<line x1="377.5" y1="126" x2="377.5" y2="334" stroke="#e7e7e7" stroke-width="1"/>
+<text x="377.5" y="352" font-size="11" fill="#666666" text-anchor="middle" font-variant-numeric="tabular-nums">6×</text>
+<line x1="450.0" y1="126" x2="450.0" y2="334" stroke="#e7e7e7" stroke-width="1"/>
+<text x="450.0" y="352" font-size="11" fill="#666666" text-anchor="middle" font-variant-numeric="tabular-nums">8×</text>
+<text x="140" y="146" font-size="13" fill="#191919" text-anchor="end">torus</text>
+<text x="140" y="162" font-size="11" fill="#666666" text-anchor="end">2.3k triangles</text>
+<path d="M160.0,136.0 H214.0 A4,4 0 0 1 218.0,140.0 V144.0 A4,4 0 0 1 214.0,148.0 H160.0 Z" fill="#257de0"/>
+<text x="223.0" y="146" font-size="11" fill="#191919">1.6×</text>
+<path d="M160.0,150.0 H217.6 A4,4 0 0 1 221.6,154.0 V158.0 A4,4 0 0 1 217.6,162.0 H160.0 Z" fill="#f47230"/>
+<text x="226.6" y="160" font-size="11" fill="#191919">1.7×</text>
+<text x="140" y="198" font-size="13" fill="#191919" text-anchor="end">textured torus</text>
+<text x="140" y="214" font-size="11" fill="#666666" text-anchor="end">4.1k triangles</text>
+<path d="M160.0,188.0 H203.1 A4,4 0 0 1 207.1,192.0 V196.0 A4,4 0 0 1 203.1,200.0 H160.0 Z" fill="#257de0"/>
+<text x="212.1" y="198" font-size="11" fill="#191919">1.3×</text>
+<path d="M160.0,202.0 H210.4 A4,4 0 0 1 214.4,206.0 V210.0 A4,4 0 0 1 210.4,214.0 H160.0 Z" fill="#f47230"/>
+<text x="219.4" y="212" font-size="11" fill="#191919">1.5×</text>
+<text x="140" y="250" font-size="13" fill="#191919" text-anchor="end">knot 100k</text>
+<text x="140" y="266" font-size="11" fill="#666666" text-anchor="end">102k triangles</text>
+<path d="M160.0,240.0 H264.8 A4,4 0 0 1 268.8,244.0 V248.0 A4,4 0 0 1 264.8,252.0 H160.0 Z" fill="#257de0"/>
+<text x="273.8" y="250" font-size="11" fill="#191919">3.0×</text>
+<path d="M160.0,254.0 H333.6 A4,4 0 0 1 337.6,258.0 V262.0 A4,4 0 0 1 333.6,266.0 H160.0 Z" fill="#f47230"/>
+<text x="342.6" y="264" font-size="11" fill="#191919">4.9×</text>
+<text x="140" y="302" font-size="13" fill="#191919" text-anchor="end">knot 400k</text>
+<text x="140" y="318" font-size="11" fill="#666666" text-anchor="end">410k triangles</text>
+<path d="M160.0,292.0 H282.9 A4,4 0 0 1 286.9,296.0 V300.0 A4,4 0 0 1 282.9,304.0 H160.0 Z" fill="#257de0"/>
+<text x="291.9" y="302" font-size="11" fill="#191919">3.5×</text>
+<path d="M160.0,306.0 H290.1 A4,4 0 0 1 294.1,310.0 V314.0 A4,4 0 0 1 290.1,318.0 H160.0 Z" fill="#f47230"/>
+<text x="299.1" y="316" font-size="11" fill="#191919">3.7×</text>
+<line x1="160" y1="126" x2="160" y2="334" stroke="#c2c2c2" stroke-width="1"/>
+<line x1="196.2" y1="126" x2="196.2" y2="334" stroke="#666666" stroke-width="1.5" stroke-dasharray="6 4"/>
+<text x="196.2" y="368" font-size="11" fill="#666666" text-anchor="middle">llvmpipe = 1×</text>
+<text x="515" y="116" font-size="13" font-weight="600" fill="#191919">Ryzen AI 9 HX 370 laptop · 12 cores</text>
+<text x="515.0" y="352" font-size="11" fill="#666666" text-anchor="middle" font-variant-numeric="tabular-nums">0×</text>
+<line x1="587.5" y1="126" x2="587.5" y2="334" stroke="#e7e7e7" stroke-width="1"/>
+<text x="587.5" y="352" font-size="11" fill="#666666" text-anchor="middle" font-variant-numeric="tabular-nums">2×</text>
+<line x1="660.0" y1="126" x2="660.0" y2="334" stroke="#e7e7e7" stroke-width="1"/>
+<text x="660.0" y="352" font-size="11" fill="#666666" text-anchor="middle" font-variant-numeric="tabular-nums">4×</text>
+<line x1="732.5" y1="126" x2="732.5" y2="334" stroke="#e7e7e7" stroke-width="1"/>
+<text x="732.5" y="352" font-size="11" fill="#666666" text-anchor="middle" font-variant-numeric="tabular-nums">6×</text>
+<line x1="805.0" y1="126" x2="805.0" y2="334" stroke="#e7e7e7" stroke-width="1"/>
+<text x="805.0" y="352" font-size="11" fill="#666666" text-anchor="middle" font-variant-numeric="tabular-nums">8×</text>
+<path d="M515.0,136.0 H583.5 A4,4 0 0 1 587.5,140.0 V144.0 A4,4 0 0 1 583.5,148.0 H515.0 Z" fill="#257de0"/>
+<text x="592.5" y="146" font-size="11" fill="#191919">2.0×</text>
+<path d="M515.0,150.0 H587.1 A4,4 0 0 1 591.1,154.0 V158.0 A4,4 0 0 1 587.1,162.0 H515.0 Z" fill="#f47230"/>
+<text x="596.1" y="160" font-size="11" fill="#191919">2.1×</text>
+<path d="M515.0,188.0 H561.8 A4,4 0 0 1 565.8,192.0 V196.0 A4,4 0 0 1 561.8,200.0 H515.0 Z" fill="#257de0"/>
+<text x="570.8" y="198" font-size="11" fill="#191919">1.4×</text>
+<path d="M515.0,202.0 H579.9 A4,4 0 0 1 583.9,206.0 V210.0 A4,4 0 0 1 579.9,214.0 H515.0 Z" fill="#f47230"/>
+<text x="588.9" y="212" font-size="11" fill="#191919">1.9×</text>
+<path d="M515.0,240.0 H630.6 A4,4 0 0 1 634.6,244.0 V248.0 A4,4 0 0 1 630.6,252.0 H515.0 Z" fill="#257de0"/>
+<text x="639.6" y="250" font-size="11" fill="#191919">3.3×</text>
+<path d="M515.0,254.0 H797.4 A4,4 0 0 1 801.4,258.0 V262.0 A4,4 0 0 1 797.4,266.0 H515.0 Z" fill="#f47230"/>
+<text x="806.4" y="264" font-size="11" fill="#191919">7.9×</text>
+<path d="M515.0,292.0 H634.2 A4,4 0 0 1 638.2,296.0 V300.0 A4,4 0 0 1 634.2,304.0 H515.0 Z" fill="#257de0"/>
+<text x="643.2" y="302" font-size="11" fill="#191919">3.4×</text>
+<path d="M515.0,306.0 H790.1 A4,4 0 0 1 794.1,310.0 V314.0 A4,4 0 0 1 790.1,318.0 H515.0 Z" fill="#f47230"/>
+<text x="799.1" y="316" font-size="11" fill="#191919">7.7×</text>
+<line x1="515" y1="126" x2="515" y2="334" stroke="#c2c2c2" stroke-width="1"/>
+<line x1="551.2" y1="126" x2="551.2" y2="334" stroke="#666666" stroke-width="1.5" stroke-dasharray="6 4"/>
+<text x="551.2" y="368" font-size="11" fill="#666666" text-anchor="middle">llvmpipe = 1×</text>
+<text x="0" y="404" font-size="11" fill="#666666">Best median of 3 runs of 100 frames each. All numbers and how they were measured: bench/RESULTS.md</text>
+</svg>

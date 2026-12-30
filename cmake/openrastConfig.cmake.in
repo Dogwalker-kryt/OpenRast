@@ -1,0 +1,9 @@
+# find_package(openrast) gives the target openrast::core: the library, its headers (include <openrast.hpp>) and
+# the compiler flags they need
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+
+include(${CMAKE_CURRENT_LIST_DIR}/openrastTargets.cmake)
+check_required_components(openrast)
